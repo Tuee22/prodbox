@@ -21,6 +21,7 @@ import Data.Bifunctor (first)
 import Data.ByteArray qualified as ByteArray
 import Data.ByteString qualified as ByteString
 import Data.ByteString.Lazy qualified as LazyByteString
+import Data.Either (isLeft, isRight)
 import Data.IORef (IORef, modifyIORef', newIORef, readIORef, writeIORef)
 import Data.List (nub, sort)
 import Data.Text (Text)
@@ -4670,6 +4671,38 @@ awsAdminRevocationOrderCases = describe "Sprint 5.51 IAM-first credential revoca
                  , RevokeTargetGeneration
                  , ObserveTargetAbsence
                  ]
+  it "revokes the Target generation only after IAM absence was observed for the mutation catalog" $ do
+    (present, presentEvents) <- runRevocationScript RevokeIamStillPresent
+    (unobservable, unobservableEvents) <- runRevocationScript RevokeIamUnobservable
+    (succeeded, succeededEvents) <- runRevocationScript RevocationSucceeds
+    assertMutationInvariant
+      "credentials.dependants_precede_retirement"
+      ( void present == Left AwsAdminIdentityStillPresent
+          && void unobservable == Left (AwsAdminIdentityAbsenceUnobservable "IAM unavailable")
+          && RevokeTargetGeneration `notElem` presentEvents
+          && RevokeTargetGeneration `notElem` unobservableEvents
+          && isRight succeeded
+          && succeededEvents
+            == [ DestroyIamIdentity
+               , WaitIamVisibility
+               , ObserveIamAbsence
+               , RevokeTargetGeneration
+               , ObserveTargetAbsence
+               ]
+      )
+  it "commits the IAM intent before any create effect for the mutation catalog" $ do
+    permit <- authorizedPermitFor permitIntent
+    let journal = initialAwsAdminExecutionJournal permit
+        key = must (mkProvisionedAccessKeyId "INTENTORDERKEY")
+        effectFirst = stepAwsAdminExecutionJournal (CommitAwsAdminCreatedKey key [] False) journal
+        attempt = stepAwsAdminExecutionJournal (CommitAwsAdminCreateAttempt [] False) journal
+    assertMutationInvariant
+      "credentials.intent_precedes_effect"
+      ( awsAdminExecutionJournalPhase journal == AwsAdminExecutionIntentCommitted False
+          && isLeft effectFirst
+          && fmap awsAdminExecutionJournalPhase attempt
+            == Right (AwsAdminExecutionCreateAttemptPrepared [] False)
+      )
   mapM_
     failedGateCase
     [ (RevokeDestroyFails, AwsAdminIdentityDestroyFailed "destroy failed", [DestroyIamIdentity])

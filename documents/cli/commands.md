@@ -14,6 +14,13 @@ The generated payload below remains unchanged. It describes actual old command n
 <!-- prodbox:command-registry.markdown:start -->
 | Command | Summary |
 |---------|---------|
+| `prodbox admin aws credentials status` | Observe the AWS credential state |
+| `prodbox admin aws credentials verify` | Prove the elevated test credential |
+| `prodbox admin aws credentials reconcile` | Create the generated AWS credential |
+| `prodbox admin aws credentials revoke` | Retire the generated AWS credential |
+| `prodbox admin services list` | List the platform component catalog |
+| `prodbox admin services status` | Observe the platform components of the selected deployment |
+| `prodbox admin services logs` | Show recent logs of one platform component |
 | `prodbox admin vault status` | Observe scoped Vault state |
 | `prodbox admin vault rotate-unlock-bundle` | Rotate the selected Vault unlock bundle |
 | `prodbox admin vault rotate-transit-key` | Rotate an allowlisted Vault Transit key |
@@ -88,6 +95,8 @@ The generated payload below remains unchanged. It describes actual old command n
 | `prodbox control broker-baseline` | Reconcile Vault's baseline through the Bootstrap Broker with the operator password |
 | `prodbox control lifecycle-status` | Read the local operation journal and report its admission verdict |
 | `prodbox control authority-deploy` | Deploy the Lifecycle Authority runtime into the test environment |
+| `prodbox control target-agent-deploy` | Deploy the Target Secret Agent runtime into the test environment |
+| `prodbox control authority-backup-deploy` | Deploy the Authority Backup adapter runtime into the test environment |
 | `prodbox control backup` | Back up the test environment's Vault and MinIO data inside its retained root |
 | `prodbox control restore` | Restore a backup of the test environment's Vault and MinIO data |
 | `prodbox control delete` | Remove a new test environment's recorded kind resources |

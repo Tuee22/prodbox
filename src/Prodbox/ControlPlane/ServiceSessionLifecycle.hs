@@ -37,10 +37,14 @@ import Control.Exception
   , try
   )
 import Control.Monad qualified
+import Crypto.Random (getRandomBytes)
+import Data.ByteString (ByteString)
+import Data.ByteString.Base64.URL qualified as Base64Url
 import Data.IORef (IORef, newIORef, readIORef, writeIORef)
 import Data.Maybe (isJust)
 import Data.Text (Text)
 import Data.Text qualified as Text
+import Data.Text.Encoding qualified as TextEncoding
 import Numeric.Natural (Natural)
 import Prodbox.ControlPlane.ServiceSessionJournal
   ( ServiceSessionBinding
@@ -74,8 +78,7 @@ import Prodbox.ControlPlane.VaultAccessorAudit
   , revokeAndProveVaultAccessorSubjectAbsent
   , vaultAccessorMatchesSubject
   )
-import Prodbox.Lifecycle.Lease (OwnerNonce)
-import Prodbox.Lifecycle.LeaseRuntime (generateSecureOwnerNonce)
+import Prodbox.Lifecycle.Lease (LeaseIdentityError, OwnerNonce, mkOwnerNonce)
 
 data ServiceSessionLoginBoundary login = ServiceSessionLoginBoundary
   { attemptServiceSessionLogin :: IO (Either Text login)
@@ -964,3 +967,11 @@ tryAny = try
 isAsyncException :: SomeException -> Bool
 isAsyncException exception =
   isJust (fromException exception :: Maybe AsyncException)
+
+-- | A fresh 256-bit owner nonce from the system's secure random source. It was
+-- the only part of the retired host-driven lease runtime that production used
+-- (ledger row B029), so it now lives beside its only callers.
+generateSecureOwnerNonce :: IO (Either LeaseIdentityError OwnerNonce)
+generateSecureOwnerNonce = do
+  randomBytes <- getRandomBytes 32 :: IO ByteString
+  pure (mkOwnerNonce (TextEncoding.decodeUtf8 (Base64Url.encodeUnpadded randomBytes)))

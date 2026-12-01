@@ -19,7 +19,9 @@ import Data.Aeson ((.=))
 import Data.Aeson qualified as Aeson
 import Data.ByteString qualified as ByteString
 import Data.ByteString.Char8 qualified as ByteString8
+import Data.IORef (newIORef, readIORef, writeIORef)
 import Data.List (isInfixOf, isPrefixOf, sort)
+import Data.Maybe (isJust)
 import Data.Text qualified as Text
 import Data.Word (Word16)
 import GHC.Clock (getMonotonicTimeNSec)
@@ -43,6 +45,7 @@ import Prodbox.Config.DeploymentScope
   , scopeRoot
   )
 import Prodbox.Config.KindPlan (renderKindConfig)
+import Prodbox.Control.AuthorityJournalClient (currentAuthorityInitialization)
 import Prodbox.Control.JournalStore
   ( appendIntent
   , appendSettlement
@@ -55,6 +58,7 @@ import Prodbox.Control.KindIntent
   , observeKindOwnerFamilyIntent
   )
 import Prodbox.Control.TestRunCleanup (registerSettledTestRun)
+import Prodbox.ControlPlane.AdmissionJournalMirror (JournalInitialization (..))
 import Prodbox.ControlPlane.ListenPort (authorityJournalReadPort, controlPlaneListenPort)
 import Prodbox.Lifecycle.AdmissionHistory
   ( AdmissionVerdict (..)
@@ -91,6 +95,7 @@ import System.Directory
   ( doesDirectoryExist
   , doesFileExist
   , listDirectory
+  , removeDirectory
   , renameDirectory
   , renameFile
   )
@@ -101,6 +106,10 @@ import System.IO.Error (isDoesNotExistError)
 import System.Posix.Directory qualified as PosixDirectory
 import System.Posix.Files (getSymbolicLinkStatus, setFileMode)
 import Text.Read (readMaybe)
+
+completedId :: JournalInitialization -> Maybe Text.Text
+completedId (JournalInitializationComplete identifier) = Just identifier
+completedId _ = Nothing
 
 runPhase03Scenario :: FilePath -> IO ExitCode
 runPhase03Scenario selected = do
@@ -315,9 +324,103 @@ scenario selected projection = do
       services2 <- public ["control", "services"]
       earlyDeploy <- public ["control", "authority-deploy"]
       let password = ByteString8.pack (take 24 (hex32 (randomBytes <> "operator-password")) ++ "\n")
-      initRun <- publicWithInput ["control", "broker-init"] password
-      unsealRun <- publicWithInput ["control", "broker-unseal"] password
-      baselineRun <- publicWithInput ["control", "broker-baseline"] password
+      -- A03-03 fault point: the instant any Authority records its genesis
+      -- operation in custody, tighten the journal directory so publishing is
+      -- refused. The arm-to-publish window includes a backing-store read, so a
+      -- 2 ms host poll lands inside it; a miss fails the observation honestly.
+      faultRef <- newIORef False
+      let armedDirectory = root </> "authority-journal"
+          restoreArmedMode = try (setFileMode armedDirectory 0o700) :: IO (Either IOException ())
+          armedFaultDirectory = armedDirectory
+          armedFaultMember = root </> "authority-journal-custody" </> "genesis-operation.cbor"
+          faultWatcher = do
+            armedNow <- doesFileExist armedFaultMember
+            if armedNow
+              then do
+                tightened <- try (setFileMode armedFaultDirectory 0o500) :: IO (Either IOException ())
+                writeIORef faultRef (tightened == Right ())
+              else threadDelay 2000 >> faultWatcher
+      (initRun, unsealRun, baselineRun, interruptedDeployResult) <-
+        Async.withAsync faultWatcher $ \watcher ->
+          do
+            Async.link watcher
+            initRun' <- publicWithInput ["control", "broker-init"] password
+            unsealRun' <- publicWithInput ["control", "broker-unseal"] password
+            baselineRun' <- publicWithInput ["control", "broker-baseline"] password
+            deploy' <- public ["control", "authority-deploy"]
+            pure (initRun', unsealRun', baselineRun', pure deploy')
+            `onException` void restoreArmedMode
+      faultFired <- readIORef faultRef
+      -- A03-03: the Authority recorded its genesis operation in custody but
+      -- could not publish the journal. The armed ID must never read as a fresh
+      -- journal, and resuming that exact ID must settle it.
+      let armedCustodyMember name = root </> "authority-journal-custody" </> name
+      -- Read the host-side facts while the fault holds, then restore the
+      -- directory mode: the client refuses an unbound (non-0700) directory.
+      genesisWhileArmed <- doesFileExist (armedDirectory </> "genesis.json")
+      armedMemberWhileArmed <- doesFileExist (armedCustodyMember "genesis-operation.cbor")
+      restoredMode <- restoreArmedMode
+      (_interruptedDeploy, armedObserved, statusArmed, deleteArmed, controlDeleteArmed, liveArmed) <-
+        (,,,,,)
+          <$> interruptedDeployResult
+          <*> currentAuthorityInitialization projection
+          <*> public ["control", "lifecycle-status"]
+          <*> public ["delete", "--yes"]
+          <*> public ["control", "delete", "--yes"]
+          <*> independentClusterReady (bootstrapRuntimeSocket projection) root cluster
+      let armedId = case armedObserved of
+            Right (JournalInitializationArmed identifier) -> Just (Text.unpack identifier)
+            _ -> Nothing
+          wrongInitId = case armedId of
+            Just identifier | identifier == replicate 32 '0' -> replicate 32 '1'
+            _ -> replicate 32 '0'
+          withArmedId action = maybe (pure (Left "no armed Authority operation was observed")) action armedId
+      initShown <- withArmedId (\identifier -> public ["operations", "show", identifier])
+      initForeign <- public ["operations", "resume", wrongInitId]
+      (initResumed, initResumedDuplicate) <- case armedId of
+        Just identifier ->
+          Async.concurrently
+            (public ["operations", "resume", identifier])
+            (public ["operations", "resume", identifier])
+        Nothing ->
+          pure
+            (Left "no armed Authority operation was observed", Left "no armed Authority operation was observed")
+      initCompleted <- currentAuthorityInitialization projection
+      initReplay <- withArmedId (\identifier -> public ["operations", "resume", identifier])
+      genesisAfterResume <- doesFileExist (armedDirectory </> "genesis.json")
+      completeMemberAfterResume <- doesFileExist (armedCustodyMember "genesis-operation-complete.cbor")
+      writeOutputLine
+        ( "interrupted initialization: withheld="
+            ++ show faultFired
+            ++ " interruptedDeploy="
+            ++ take 300 (textOf _interruptedDeploy)
+            ++ " armed="
+            ++ show armedObserved
+            ++ " status="
+            ++ take 300 (textOf statusArmed)
+            ++ " deleteFailed="
+            ++ show (failed deleteArmed)
+            ++ " genesisWhileArmed="
+            ++ show genesisWhileArmed
+            ++ " armedMember="
+            ++ show armedMemberWhileArmed
+            ++ " restored="
+            ++ show restoredMode
+            ++ " shown="
+            ++ take 200 (textOf initShown)
+            ++ " foreignFailed="
+            ++ show (failed initForeign)
+            ++ " resumed="
+            ++ take 300 (textOf initResumed)
+            ++ " completed="
+            ++ show initCompleted
+            ++ " replay="
+            ++ take 200 (textOf initReplay)
+            ++ " genesisAfter="
+            ++ show genesisAfterResume
+            ++ " completeMember="
+            ++ show completeMemberAfterResume
+        )
       deployRun <- public ["control", "authority-deploy"]
       podReady <-
         kubectl
@@ -398,6 +501,74 @@ scenario selected projection = do
       mirrorText <-
         try (ByteString.readFile (root </> "authority-journal" </> "admission.json"))
           :: IO (Either IOException ByteString.ByteString)
+      -- A03-04 adverse controls against the live Authority. Each fault is
+      -- restored exactly (bytes or directory identity) and the verdict must
+      -- return to the Authority's own never-admitted answer afterwards.
+      let mirrorFile = root </> "authority-journal" </> "admission.json"
+          journalAway = root </> "authority-journal.away"
+          journalLive = root </> "authority-journal"
+          restoreMirror original = try (ByteString.writeFile mirrorFile original) :: IO (Either IOException ())
+      corruptControl <- do
+        original <- try (ByteString.readFile mirrorFile) :: IO (Either IOException ByteString.ByteString)
+        case original of
+          Left _ -> pure Nothing
+          Right bytes -> do
+            wrote <-
+              try (ByteString.writeFile mirrorFile (ByteString.replicate (max 1 (ByteString.length bytes)) 0x7a))
+                :: IO (Either IOException ())
+            case wrote of
+              Left _ -> restoreMirror bytes >> pure Nothing
+              Right () -> do
+                (statusCorrupted, deleteCorrupted, controlDeleteCorrupted, liveCorrupted) <-
+                  ( (,,,)
+                      <$> public ["control", "lifecycle-status"]
+                      <*> public ["delete", "--yes"]
+                      <*> public ["control", "delete", "--yes"]
+                      <*> independentClusterReady (bootstrapRuntimeSocket projection) root cluster
+                  )
+                    `onException` void (restoreMirror bytes)
+                restored <- restoreMirror bytes
+                statusRepaired <- public ["control", "lifecycle-status"]
+                pure
+                  ( Just
+                      ( statusCorrupted
+                      , deleteCorrupted
+                      , controlDeleteCorrupted
+                      , liveCorrupted
+                      , restored == Right ()
+                      , statusRepaired
+                      )
+                  )
+      replacedRootControl <- do
+        moved <- try (renameDirectory journalLive journalAway) :: IO (Either IOException ())
+        case moved of
+          Left _ -> pure Nothing
+          Right () -> do
+            let putBack = do
+                  -- Only the empty stand-in this control created is removed.
+                  _ <- try (removeDirectory journalLive) :: IO (Either IOException ())
+                  try (renameDirectory journalAway journalLive) :: IO (Either IOException ())
+            created <-
+              try (PosixDirectory.createDirectory journalLive 0o700) :: IO (Either IOException ())
+            (statusReplaced, deleteReplaced, removeReplaced) <-
+              ( (,,)
+                  <$> public ["control", "lifecycle-status"]
+                  <*> public ["delete", "--yes"]
+                  <*> public ["control", "delete", "--yes"]
+              )
+                `onException` void putBack
+            restoredRoot <- putBack
+            statusRestoredRoot <- public ["control", "lifecycle-status"]
+            pure
+              ( Just
+                  ( created == Right ()
+                  , statusReplaced
+                  , deleteReplaced
+                  , removeReplaced
+                  , restoredRoot == Right ()
+                  , statusRestoredRoot
+                  )
+              )
       -- Case 4: Vault sealed under a running Authority. The Authority keeps its
       -- store credentials in memory, so it keeps answering; a restart while Vault
       -- is sealed cannot read them and must refuse, and unsealing lets it recover.
@@ -429,7 +600,12 @@ scenario selected projection = do
             | otherwise = do
                 result <- probe
                 if readyzOk result then pure result else threadDelay 4000000 >> waitFor (attempts - 1) probe
-      let mintToken account =
+      let waitNotReady attempts probe = do
+            result <- probe
+            if attempts <= (0 :: Int) || not (readyzOk result)
+              then pure result
+              else threadDelay 2000000 >> waitNotReady (attempts - 1) probe
+          mintToken account =
             kubectl
               [ "-n"
               , "lifecycle-authority"
@@ -469,7 +645,11 @@ scenario selected projection = do
             _ -> False
       sealCycle <- public ["control", "backup"]
       sealedHealth <- vaultHealth
-      readySealed <- readyzProbe
+      -- Readiness is a background observation (5 s period, 5 s budget, 20 s
+      -- staleness bound in RoleReadiness), so the first probe after sealing may
+      -- still read a fresh pre-seal cell. The claim is that the service stops
+      -- being ready within that bound, so poll for it rather than sample once.
+      readySealed <- waitNotReady 12 readyzProbe
       statusSealed <- public ["control", "lifecycle-status"]
       deletionPlanSealed <- public ["plan", "delete"]
       reconcilePlanSealed <- public ["plan", "reconcile"]
@@ -639,6 +819,11 @@ scenario selected projection = do
               , "authority.stale-host-projection-cannot-license-delete-or-control-removal"
               , "authority.control-removal-resumes-the-recorded-scope-without-the-api"
               , "control.concurrent-resume-preserves-the-original-control-identity"
+              , "authority.interrupted-initialization-stays-armed-and-never-fresh"
+              , "authority.interrupted-initialization-resumes-under-its-original-id"
+              , "authority.concurrent-duplicate-resume-leaves-one-completed-owner"
+              , "authority.corrupt-live-mirror-requires-recovery-and-blocks-delete"
+              , "authority.replaced-journal-directory-requires-recovery-and-blocks-removal"
               ]
               [ "NOT completed" `isInfixOf` textOf earlyDeploy
               , "authority-ready: ok" `isInfixOf` textOf deployRun
@@ -651,6 +836,29 @@ scenario selected projection = do
               , ok deployRun
               , ok cleanup3 && ok cleanupReplay
               , fst operationEvidence
+              , isJust armedId
+                  && "admitted-pending" `isInfixOf` textOf statusArmed
+                  && failed deleteArmed
+                  && failed controlDeleteArmed
+              , ok initShown && (ok initResumed || ok initResumedDuplicate) && ok initReplay && failed initForeign
+              , any ok [initResumed, initResumedDuplicate] && ok initReplay
+              , case corruptControl of
+                  Just (statusCorrupted, deleteCorrupted, controlDeleteCorrupted, _, restored, statusRepaired) ->
+                    failed statusCorrupted
+                      && failed deleteCorrupted
+                      && failed controlDeleteCorrupted
+                      && restored
+                      && ok statusRepaired
+                  Nothing -> False
+              , case replacedRootControl of
+                  Just (created, statusReplaced, deleteReplaced, removeReplaced, restoredRoot, statusRestoredRoot) ->
+                    created
+                      && failed statusReplaced
+                      && failed deleteReplaced
+                      && failed removeReplaced
+                      && restoredRoot
+                      && ok statusRestoredRoot
+                  Nothing -> False
               ]
               [ failed earlyDeploy && ok initRun && ok unsealRun && ok baselineRun
               , case podReady of
@@ -691,6 +899,43 @@ scenario selected projection = do
                     Nothing -> False
               , absent3 && retained3 && fenceMatches
               , snd operationEvidence
+              , isJust armedId
+                  && faultFired
+                  && armedMemberWhileArmed
+                  && not genesisWhileArmed
+                  && "admitted-pending" `isInfixOf` textOf statusArmed
+                  && maybe False (`isInfixOf` textOf statusArmed) armedId
+                  && not ("never-admitted" `isInfixOf` textOf statusArmed)
+                  && not (ok deleteArmed)
+                  && not (ok controlDeleteArmed)
+                  && liveArmed
+              , restoredMode == Right ()
+                  && fmap (fmap Text.unpack . completedId) initCompleted == Right armedId
+                  && genesisAfterResume
+                  && completeMemberAfterResume
+                  && "pending" `isInfixOf` textOf initShown
+                  && any (isInfixOf "completed" . textOf) [initResumed, initResumedDuplicate]
+              , fmap (fmap Text.unpack . completedId) initCompleted == Right armedId
+                  && completeMemberAfterResume
+                  && any ok [initResumed, initResumedDuplicate]
+              , case corruptControl of
+                  Just
+                    (statusCorrupted, deleteCorrupted, controlDeleteCorrupted, liveCorrupted, restored, statusRepaired) ->
+                      "recovery-required" `isInfixOf` textOf statusCorrupted
+                        && not (ok deleteCorrupted)
+                        && not (ok controlDeleteCorrupted)
+                        && liveCorrupted
+                        && restored
+                        && "never-admitted" `isInfixOf` textOf statusRepaired
+                  Nothing -> False
+              , case replacedRootControl of
+                  Just (_, statusReplaced, deleteReplaced, removeReplaced, restoredRoot, statusRestoredRoot) ->
+                    "recovery-required" `isInfixOf` textOf statusReplaced
+                      && not (ok deleteReplaced)
+                      && not (ok removeReplaced)
+                      && restoredRoot
+                      && "never-admitted" `isInfixOf` textOf statusRestoredRoot
+                  Nothing -> False
               ]
       let case4 =
             scenarioReport

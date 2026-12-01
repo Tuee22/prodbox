@@ -6,17 +6,24 @@
 -- and no credential material; Jobs remain separate, short-lived effects.
 module Prodbox.Lifecycle.CredentialProvisioner.Substrate
   ( CredentialProvisionerSubstrateBoundary (..)
+  , VaultEgress (..)
+  , homeVaultEgress
+  , kindScopeVaultEgress
+  , credentialProvisionerSubstrateManifestWith
+  , reconcileCredentialProvisionerSubstrateWith
   , CredentialProvisionerSubstrateError (..)
   , credentialProvisionerSubstrateManifest
   , credentialProvisionerSubstrateMatches
   , credentialProvisionerSubstrateObjectCount
   , productionCredentialProvisionerSubstrateBoundary
+  , productionCredentialProvisionerSubstrateBoundaryAt
   , reconcileCredentialProvisionerSubstrate
   )
 where
 
 import Data.Aeson (Value (..), eitherDecodeStrict', encode, object, (.=))
 import Data.Aeson.Key (Key)
+import Data.Aeson.Key qualified as Key
 import Data.Aeson.KeyMap qualified as KeyMap
 import Data.ByteString.Char8 qualified as ByteString
 import Data.ByteString.Lazy qualified as LazyByteString
@@ -51,7 +58,26 @@ credentialProvisionerSubstrateObjectCount :: Int
 credentialProvisionerSubstrateObjectCount = 9
 
 credentialProvisionerSubstrateManifest :: KubernetesApiEgressCoordinate -> Value
-credentialProvisionerSubstrateManifest apiCoordinate =
+credentialProvisionerSubstrateManifest = credentialProvisionerSubstrateManifestWith homeVaultEgress
+
+-- | Where the Jobs' NetworkPolicy lets them reach Vault. The home cluster runs
+-- Vault in its own namespace under the chart label; a kind scope runs it in the
+-- management namespace under its manifest's label.
+data VaultEgress = VaultEgress
+  { vaultEgressNamespace :: !Text
+  , vaultEgressLabelKey :: !Text
+  , vaultEgressLabelValue :: !Text
+  }
+  deriving stock (Eq, Show)
+
+homeVaultEgress :: VaultEgress
+homeVaultEgress = VaultEgress "vault" "app.kubernetes.io/name" "prodbox-vault"
+
+kindScopeVaultEgress :: VaultEgress
+kindScopeVaultEgress = VaultEgress "prodbox-management" "app" "vault"
+
+credentialProvisionerSubstrateManifestWith :: VaultEgress -> KubernetesApiEgressCoordinate -> Value
+credentialProvisionerSubstrateManifestWith vault apiCoordinate =
   object
     [ "apiVersion" .= ("v1" :: Text)
     , "kind" .= ("List" :: Text)
@@ -63,8 +89,8 @@ credentialProvisionerSubstrateManifest apiCoordinate =
            , controllerRoleBindingObject
            , authorityObserverRoleObject
            , authorityObserverRoleBindingObject
-           , awsAdminNetworkPolicyObject apiCoordinate
-           , externalMaterialNetworkPolicyObject
+           , awsAdminNetworkPolicyObject vault apiCoordinate
+           , externalMaterialNetworkPolicyObject vault
            ]
     ]
 
@@ -73,8 +99,16 @@ reconcileCredentialProvisionerSubstrate
   => KubernetesApiEgressCoordinate
   -> CredentialProvisionerSubstrateBoundary m
   -> m (Either CredentialProvisionerSubstrateError ())
-reconcileCredentialProvisionerSubstrate apiCoordinate boundary = do
-  let desired = credentialProvisionerSubstrateManifest apiCoordinate
+reconcileCredentialProvisionerSubstrate = reconcileCredentialProvisionerSubstrateWith homeVaultEgress
+
+reconcileCredentialProvisionerSubstrateWith
+  :: (Monad m)
+  => VaultEgress
+  -> KubernetesApiEgressCoordinate
+  -> CredentialProvisionerSubstrateBoundary m
+  -> m (Either CredentialProvisionerSubstrateError ())
+reconcileCredentialProvisionerSubstrateWith vault apiCoordinate boundary = do
+  let desired = credentialProvisionerSubstrateManifestWith vault apiCoordinate
   -- An apply response is provisional.  A lost response that landed is a
   -- success only when the independent observation sees the exact manifest.
   _ <- applyCredentialProvisionerSubstrate boundary desired
@@ -87,7 +121,18 @@ reconcileCredentialProvisionerSubstrate apiCoordinate boundary = do
 
 productionCredentialProvisionerSubstrateBoundary
   :: FilePath -> CredentialProvisionerSubstrateBoundary IO
-productionCredentialProvisionerSubstrateBoundary repoRoot =
+productionCredentialProvisionerSubstrateBoundary = productionCredentialProvisionerSubstrateBoundaryWith Nothing
+
+-- | The same boundary reaching a caller-supplied, already scope-bound kubectl
+-- environment (a kind scope's control kubeconfig) instead of the ambient one.
+productionCredentialProvisionerSubstrateBoundaryAt
+  :: [(String, String)] -> FilePath -> CredentialProvisionerSubstrateBoundary IO
+productionCredentialProvisionerSubstrateBoundaryAt environment =
+  productionCredentialProvisionerSubstrateBoundaryWith (Just environment)
+
+productionCredentialProvisionerSubstrateBoundaryWith
+  :: Maybe [(String, String)] -> FilePath -> CredentialProvisionerSubstrateBoundary IO
+productionCredentialProvisionerSubstrateBoundaryWith environment repoRoot =
   CredentialProvisionerSubstrateBoundary
     { applyCredentialProvisionerSubstrate = runApply
     , observeCredentialProvisionerSubstrate = runObservation
@@ -130,7 +175,7 @@ productionCredentialProvisionerSubstrateBoundary repoRoot =
         Subprocess
           { subprocessPath = "kubectl"
           , subprocessArguments = arguments
-          , subprocessEnvironment = Nothing
+          , subprocessEnvironment = environment
           , subprocessWorkingDirectory = Just repoRoot
           }
     pure (either (Left . fromString . show) Right attempted)
@@ -336,13 +381,13 @@ authorityObserverRoleBindingObject =
           ]
     ]
 
-awsAdminNetworkPolicyObject :: KubernetesApiEgressCoordinate -> Value
-awsAdminNetworkPolicyObject apiCoordinate =
+awsAdminNetworkPolicyObject :: VaultEgress -> KubernetesApiEgressCoordinate -> Value
+awsAdminNetworkPolicyObject vault apiCoordinate =
   networkPolicy
     "prodbox-credential-provisioner-aws-admin"
     "aws-admin"
     [ dnsEgress
-    , namespacedEgress "vault" "prodbox-vault" 8200
+    , vaultEgress vault
     , namespacedEgress
         "lifecycle-authority"
         "prodbox-lifecycle-authority"
@@ -370,12 +415,12 @@ kubernetesApiEgress coordinate =
     , "ports" .= [tcpPort (kubernetesApiEgressPort coordinate)]
     ]
 
-externalMaterialNetworkPolicyObject :: Value
-externalMaterialNetworkPolicyObject =
+externalMaterialNetworkPolicyObject :: VaultEgress -> Value
+externalMaterialNetworkPolicyObject vault =
   networkPolicy
     "prodbox-credential-provisioner-external-material"
     "external-acme-eab"
-    [dnsEgress, namespacedEgress "vault" "prodbox-vault" 8200]
+    [dnsEgress, vaultEgress vault]
 
 networkPolicy :: Text -> Text -> [Value] -> Value
 networkPolicy name schema egress =
@@ -418,8 +463,19 @@ dnsEgress =
     , "ports" .= [udpPort 53, tcpPort 53]
     ]
 
+vaultEgress :: VaultEgress -> Value
+vaultEgress vault =
+  labelledEgress
+    (vaultEgressNamespace vault)
+    (vaultEgressLabelKey vault)
+    (vaultEgressLabelValue vault)
+    8200
+
 namespacedEgress :: Text -> Text -> Int -> Value
-namespacedEgress namespace podName port =
+namespacedEgress namespace = labelledEgress namespace "app.kubernetes.io/name"
+
+labelledEgress :: Text -> Text -> Text -> Int -> Value
+labelledEgress namespace labelKey podName port =
   object
     [ "to"
         .= [ object
@@ -429,7 +485,7 @@ namespacedEgress namespace podName port =
                      ]
                , "podSelector"
                    .= object
-                     [ "matchLabels" .= object ["app.kubernetes.io/name" .= podName]
+                     [ "matchLabels" .= object [Key.fromText labelKey .= podName]
                      ]
                ]
            ]

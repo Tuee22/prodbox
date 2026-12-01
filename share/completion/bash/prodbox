@@ -10,7 +10,16 @@ _prodbox()
     key="${COMP_WORDS[@]:1:COMP_CWORD-1}"
     case "$key" in
       "admin")
-        words="vault"
+        words="aws services vault"
+        ;;
+      "admin aws")
+        words="credentials"
+        ;;
+      "admin aws credentials")
+        words="status verify reconcile revoke"
+        ;;
+      "admin services")
+        words="list status logs"
         ;;
       "admin vault")
         words="status rotate-unlock-bundle rotate-transit-key reset-ambiguous-initialization pki"
@@ -85,7 +94,7 @@ _prodbox()
         words="register"
         ;;
       "control")
-        words="status plan reconcile services unlock protected-unlock vault-status broker-init broker-unseal broker-baseline lifecycle-status authority-deploy backup restore delete import-artifact discard-artifact-staging inspect-node-archive inspect-image-attempt"
+        words="status plan reconcile services unlock protected-unlock vault-status broker-init broker-unseal broker-baseline lifecycle-status authority-deploy target-agent-deploy authority-backup-deploy backup restore delete import-artifact discard-artifact-staging inspect-node-archive inspect-image-attempt"
         ;;
       "plan")
         words="reconcile delete"

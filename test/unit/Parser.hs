@@ -19,6 +19,7 @@ import Prodbox.CLI.Command
   ( AdminActionCommand (..)
   , AdoptableLegacyStack (..)
   , AwsCommand (..)
+  , AwsCredentialsCommand (..)
   , AwsStackCommand (..)
   , BootstrapBrokerCommand (..)
   , BrokerLaunchOptions (..)
@@ -44,6 +45,7 @@ import Prodbox.CLI.Command
   , OperationCommand (..)
   , PerRunPruneTarget (..)
   , PlanOptions (..)
+  , ServicesCommand (..)
   , TestCommand (..)
   , TestScope (..)
   , UsersCommand (..)
@@ -403,6 +405,13 @@ commandPathOfRequest request =
         ShowOperation _ -> ["show"]
         ResumeOperation _ -> ["resume"]
         CancelOperation _ -> ["cancel"]
+    RunAwsCredentials ObserveAwsCredentials -> ["admin", "aws", "credentials", "status"]
+    RunAwsCredentials VerifyAwsCredentials -> ["admin", "aws", "credentials", "verify"]
+    RunAwsCredentials ReconcileAwsCredentials -> ["admin", "aws", "credentials", "reconcile"]
+    RunAwsCredentials RevokeAwsCredentials -> ["admin", "aws", "credentials", "revoke"]
+    RunServices ListServices -> ["admin", "services", "list"]
+    RunServices ObserveServices -> ["admin", "services", "status"]
+    RunServices (ServicesLogs _ _) -> ["admin", "services", "logs"]
     RunScopedVaultPki action ->
       [ "admin"
       , "vault"
@@ -422,6 +431,8 @@ commandPathOfRequest request =
       ]
     RunOrdinaryDelete -> ["delete"]
     RunControlAuthorityDeploy -> ["control", "authority-deploy"]
+    RunControlTargetAgentDeploy -> ["control", "target-agent-deploy"]
+    RunControlAuthorityBackupDeploy -> ["control", "authority-backup-deploy"]
     RunControlPlan -> ["control", "plan"]
     RunControlReconcile -> ["control", "reconcile"]
     RunControlServices -> ["control", "services"]

@@ -129,6 +129,7 @@ import Prodbox.Bootstrap.Broker.KubernetesWorker
   , readProjectedServiceAccountToken
   , renderVaultStorageIdentity
   , renderVaultStorageResetFailure
+  , vaultWorkloadShapeFromAddress
   )
 import Prodbox.Bootstrap.Broker.LeaseConfirmation
   ( LeaseConfirmationFailure (..)
@@ -403,7 +404,11 @@ productionBrokerEngine
   -> IO (Either String (BrokerEngine IO, BrokerReadinessCache))
 productionBrokerEngine settings = do
   storeResult <- productionBootstrapStoreBoundary settings
-  kubernetesResult <- productionKubernetesWorkerBoundary
+  kubernetesResult <-
+    either
+      (pure . Left)
+      productionKubernetesWorkerBoundary
+      (vaultWorkloadShapeFromAddress (brokerVaultAddress settings))
   ownerResult <- freshOwnerNonce
   clientsResult <- productionBrokerClients settings
   provisionerTokens <- newIORef Map.empty

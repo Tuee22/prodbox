@@ -8,15 +8,7 @@ where
 
 import Data.Aeson (eitherDecode, encode)
 import Data.ByteString qualified as BS
-import Data.IORef
-  ( IORef
-  , modifyIORef'
-  , newIORef
-  , readIORef
-  , writeIORef
-  )
 import Data.Text (Text)
-import Data.Text qualified as Text
 import Numeric.Natural (Natural)
 import Prodbox.ControlPlane.AuthorityObject
   ( AuthorityObjectCasRequest (..)
@@ -35,7 +27,6 @@ import Prodbox.Lifecycle.CheckpointAuthority
   , ModelBCodec (..)
   , ModelBLeaseGuard (..)
   , ModelBObservation (..)
-  , StoreLifetime (ClusterRetained)
   , checkpointAuthorityClusterId
   , mkChartLifetimeCoordinate
   , mkClusterRetainedCoordinate
@@ -52,7 +43,6 @@ import Prodbox.Lifecycle.Lease
   ( LeaseAcquireDecision (..)
   , LeaseCommitDecision (..)
   , LeaseIdentityError (..)
-  , LeaseOwnershipStatus (..)
   , LeasePolicyError (..)
   , LeasePolicyField (..)
   , LeaseProjectionCodecError (..)
@@ -87,13 +77,9 @@ import Prodbox.Lifecycle.Lease
   , fencedCommitOwnerNonce
   , fencingTokenValue
   , leaseAcquireDeadline
-  , leaseAcquireOwnerNonce
   , leaseGrantExpiresAt
   , leaseGrantFencingToken
   , leaseGrantSafeUseDeadline
-  , leaseKeyAccount
-  , leaseKeyRegion
-  , leaseKeyResource
   , leaseObjectCoordinate
   , leasePolicyGrantTtl
   , leasePolicyProviderVisibilityGrace
@@ -121,37 +107,10 @@ import Prodbox.Lifecycle.Lease
   , successorNotBefore
   )
 import Prodbox.Lifecycle.Lease qualified
-import Prodbox.Lifecycle.LeaseInterpreter
-  ( LeaseAcquisition (..)
-  , LeaseBoundedFailure (..)
-  , LeaseExecutionError (..)
-  , LeaseInterpreter (..)
-  , acquireLeaseDetailedWith
-  , acquireLeaseWith
-  , fencedCommitPermitWith
-  , leaseAcquisitionRecoveredPredecessor
-  , releaseLeaseWith
-  , runLeaseWorkWith
-  )
-import Prodbox.Lifecycle.LeaseRuntime
-  ( LeaseAcquireBootstrapError (..)
-  , LeaseIdentityDiscoveryError (..)
-  , LeaseRuntimeConfigError (..)
-  , LeaseSessionError (..)
-  , beginProductionLeaseAcquireWith
-  , discoverAwsSesLeaseKeyWith
-  , generateSecureOwnerNonce
-  , leaseScopedAwsCredentials
-  , leaseScopedAwsExpiresAt
-  , mintLeaseScopedAwsSessionWith
-  , mintedAwsSession
-  , mkProductionLeaseRuntime
-  )
 import Prodbox.Lifecycle.ModelBCasTransport
   ( ModelBTransport (..)
   , modelBCasAdapterOverTransport
   )
-import Prodbox.Settings (Credentials (..))
 import TestSupport
 
 lifecycleLeaseSuite :: SuiteBuilder ()
@@ -626,188 +585,6 @@ lifecycleLeaseSuite =
           fencingTokenValue (leaseGrantFencingToken (activeGrant nextProjection)) `shouldBe` 2
         other -> expectationFailure ("expected successor CAS, got " ++ show other)
 
-    it
-      "drives CAS conflict, re-observation, bounded action, commit, and release through a fake authority"
-      $ do
-        stateRef <- newFakeLeaseState (at 1000) ModelBMissing True
-        let interpreter = fakeLeaseInterpreter stateRef
-            request = acquireRequest 1000 ownerA
-            coordinate = expectRight (leaseObjectCoordinate authority key)
-        acquired <- acquireLeaseWith interpreter policy request
-        case acquired of
-          Left err -> expectationFailure ("acquisition failed: " ++ show err)
-          Right grant -> do
-            fencingTokenValue (leaseGrantFencingToken grant) `shouldBe` 1
-            actionResult <-
-              runLeaseWorkWith
-                interpreter
-                policy
-                coordinate
-                LeaseReconcileWork
-                grant
-                (\_ -> pure (Right ("bounded-ok" :: Text)))
-            actionResult `shouldBe` Right "bounded-ok"
-            permit <- fencedCommitPermitWith interpreter coordinate grant
-            permit `shouldSatisfy` isCommitPermitFor grant
-            releaseLeaseWith interpreter policy coordinate grant `shouldReturn` Right ()
-            finalState <- readIORef stateRef
-            case fakeLeaseObservation finalState of
-              ModelBObserved _ projection ->
-                leaseProjectionActiveGrant projection `shouldBe` Nothing
-              other -> expectationFailure ("expected released projection, got " ++ show other)
-            fakeLeaseCasAttempts finalState `shouldSatisfy` (>= 3)
-
-    it "returns the released predecessor needed for successor target recovery" $ do
-      let (_, projection, predecessor) = firstLease 1000 ownerA
-          coordinate = expectRight (leaseObjectCoordinate authority key)
-          released =
-            case decideLeaseRelease (at 1200) coordinate predecessor (observed "etag-1" projection) of
-              LeaseReleaseCompareAndSwap (ModelBReplace _ _ value) -> value
-              other -> error ("expected release CAS, got " ++ show other)
-      stateRef <- newFakeLeaseState (at 1951) (observed "etag-2" released) False
-      acquired <-
-        acquireLeaseDetailedWith
-          (fakeLeaseInterpreter stateRef)
-          policy
-          (acquireRequest 1951 ownerB)
-      case acquired of
-        Left err -> expectationFailure ("successor acquisition failed: " ++ show err)
-        Right acquisition -> do
-          leaseAcquisitionRecoveredPredecessor acquisition
-            `shouldBe` Just predecessor
-          fencingTokenValue
-            (leaseGrantFencingToken (leaseAcquisitionGrant acquisition))
-            `shouldBe` 2
-          finalState <- readIORef stateRef
-          case fakeLeaseObservation finalState of
-            ModelBObserved _ successor ->
-              leaseProjectionReleasedPredecessor successor `shouldBe` Nothing
-            other -> expectationFailure ("expected active successor, got " ++ show other)
-
-    it "reacquires immediately after voluntary release inside the default 35-minute bound" $ do
-      let firstRequest =
-            expectRight
-              (beginLeaseAcquire defaultSesLeasePolicy authority key ownerA (at 0))
-          firstProjection =
-            case decideLeaseAcquire
-              defaultSesLeasePolicy
-              (at 0)
-              firstRequest
-              Nothing
-              ModelBMissing of
-              LeaseAcquireCompareAndSwap (ModelBInitialize _ value) -> value
-              other -> error ("expected default first lease, got " ++ show other)
-          predecessor = activeGrant firstProjection
-          coordinate = expectRight (leaseObjectCoordinate authority key)
-          releasedAt = at 1000000
-          released =
-            case decideLeaseRelease
-              releasedAt
-              coordinate
-              predecessor
-              (observed "default-etag-1" firstProjection) of
-              LeaseReleaseCompareAndSwap (ModelBReplace _ _ value) -> value
-              other -> error ("expected default release, got " ++ show other)
-          successorRequest =
-            expectRight
-              ( beginLeaseAcquire
-                  defaultSesLeasePolicy
-                  authority
-                  key
-                  ownerB
-                  releasedAt
-              )
-          expectedFirstSample = at 1681000000
-          expectedSecondSample = at 1981000000
-      leaseAcquireDeadline successorRequest `shouldBe` at 2101000000
-      leaseRecoveryNotBefore
-        (expectJust (leaseProjectionRecoveryPredecessor defaultSesLeasePolicy released))
-        `shouldBe` expectedFirstSample
-      stateRef <- newFakeLeaseState releasedAt (observed "default-etag-2" released) False
-      acquired <-
-        acquireLeaseDetailedWith
-          (fakeLeaseInterpreter stateRef)
-          defaultSesLeasePolicy
-          successorRequest
-      case acquired of
-        Left err -> expectationFailure ("default successor acquisition failed: " ++ show err)
-        Right acquisition -> do
-          leaseAcquisitionRecoveredPredecessor acquisition
-            `shouldBe` Just predecessor
-          fencingTokenValue
-            (leaseGrantFencingToken (leaseAcquisitionGrant acquisition))
-            `shouldBe` 2
-      finalState <- readIORef stateRef
-      fakeLeaseNow finalState `shouldBe` expectedSecondSample
-      fakeLeaseNow finalState `shouldSatisfy` (< leaseAcquireDeadline successorRequest)
-
-    it "surfaces ownership loss from the bounded runner and refuses the action result" $ do
-      stateRef <- newFakeLeaseState (at 1000) ModelBMissing False
-      let interpreter = fakeLeaseInterpreter stateRef
-          request = acquireRequest 1000 ownerA
-          coordinate = expectRight (leaseObjectCoordinate authority key)
-      acquired <- acquireLeaseWith interpreter policy request
-      case acquired of
-        Left err -> expectationFailure ("acquisition failed: " ++ show err)
-        Right grant -> do
-          result <-
-            runLeaseWorkWith
-              interpreter
-              policy
-              coordinate
-              LeaseReconcileWork
-              grant
-              ( \_ -> do
-                  modifyIORef'
-                    stateRef
-                    (\state -> state {fakeLeaseObservation = ModelBUnobservable "lease-monitor-lost"})
-                  pure (Right ("must-not-escape" :: Text))
-              )
-          result
-            `shouldBe` Left
-              ( LeaseExecutionBoundedFailure
-                  ( LeaseBoundedOwnershipLost
-                      (LeaseAuthorityUnobservable "lease-monitor-lost")
-                  )
-              )
-
-    it "retries a transient endpoint-unready within the deadline, then succeeds on recovery" $ do
-      stateRef <- newFakeLeaseState (at 1000) ModelBMissing False
-      probeRef <-
-        newIORef
-          [ LeaseStillOwned
-          , LeaseLost (LeaseAuthorityEndpointUnready "minio-port-forward-blip")
-          , LeaseLost (LeaseAuthorityEndpointUnready "minio-port-forward-blip")
-          , LeaseStillOwned
-          ]
-      result <-
-        fakeRunBounded stateRef (at 5000) (scriptedOwnershipProbe probeRef) (pure ("committed" :: Text))
-      result `shouldBe` Right "committed"
-
-    it "fails closed when a transient endpoint-unready persists past the deadline" $ do
-      stateRef <- newFakeLeaseState (at 6000) ModelBMissing False
-      probeRef <-
-        newIORef
-          [ LeaseStillOwned
-          , LeaseLost (LeaseAuthorityEndpointUnready "minio-still-down")
-          ]
-      result <-
-        fakeRunBounded stateRef (at 5000) (scriptedOwnershipProbe probeRef) (pure ("committed" :: Text))
-      result
-        `shouldBe` Left (LeaseBoundedOwnershipLost (LeaseAuthorityEndpointUnready "minio-still-down"))
-
-    it "keeps a genuine ownership loss terminal without retry (fencing-safety pin)" $ do
-      stateRef <- newFakeLeaseState (at 1000) ModelBMissing False
-      probeRef <-
-        newIORef
-          [ LeaseStillOwned
-          , LeaseLost (LeaseGrantExpired (at 100) (at 200))
-          ]
-      result <-
-        fakeRunBounded stateRef (at 5000) (scriptedOwnershipProbe probeRef) (pure ("committed" :: Text))
-      result
-        `shouldBe` Left (LeaseBoundedOwnershipLost (LeaseGrantExpired (at 100) (at 200)))
-
     it "keeps retained authority and target sink coordinates non-interchangeable" $ do
       checkpointAuthorityClusterId authority `shouldBe` "home-control"
       targetSecretSinkIdentity targetSink `shouldBe` "aws-eks"
@@ -839,134 +616,6 @@ lifecycleLeaseSuite =
                 }
       modelBCompareAndSwap adapter (ModelBInitialize coordinate ("value" :: BS.ByteString))
         `shouldReturn` ModelBCasRefusedCorrupt "projection exceeds bound"
-
-    it "discovers the aws-ses lease key without returning raw admin material" $ do
-      let observeAccount credentials
-            | secret_access_key credentials == "raw-admin-secret" =
-                pure (Right "123456789012")
-            | otherwise = pure (Left "wrong credential")
-      discovered <- discoverAwsSesLeaseKeyWith observeAccount sampleAdminCredentials
-      case discovered of
-        Left err -> expectationFailure ("identity discovery failed: " ++ show err)
-        Right discoveredKey -> do
-          leaseKeyAccount discoveredKey `shouldBe` "123456789012"
-          leaseKeyRegion discoveredKey `shouldBe` (fixtureAwsRegion FixtureCaCentral1)
-          leaseKeyResource discoveredKey `shouldBe` "aws-ses"
-      discoverAwsSesLeaseKeyWith
-        (\_ -> pure (Right "1234-not-account"))
-        sampleAdminCredentials
-        `shouldReturn` Left (LeaseIdentityAccountMustBeTwelveDigits "1234-not-account")
-
-    it "starts production acquisition from a secure nonce and explicit authority time" $ do
-      generatedA <- generateSecureOwnerNonce
-      generatedB <- generateSecureOwnerNonce
-      generatedA `shouldSatisfy` isSecureNonce
-      generatedB `shouldSatisfy` isSecureNonce
-      generatedA `shouldNotBe` generatedB
-      started <-
-        beginProductionLeaseAcquireWith
-          (pure (Right ownerA))
-          (pure (Right (at 777)))
-          defaultSesLeasePolicy
-          authority
-          key
-      case started of
-        Left err -> expectationFailure ("production acquire bootstrap failed: " ++ show err)
-        Right request -> do
-          leaseAcquireOwnerNonce request `shouldBe` ownerA
-          leaseAcquireDeadline request `shouldBe` at 2100000777
-      beginProductionLeaseAcquireWith
-        (pure (Right ownerA))
-        (pure (Left "clock unavailable"))
-        defaultSesLeasePolicy
-        authority
-        key
-        `shouldReturn` Left (LeaseAcquireClockUnobservable "clock unavailable")
-
-    it "mints a temporally narrowed AWS session and rejects invalid STS lifetimes" $ do
-      requestedSeconds <- newIORef (0 :: Natural)
-      let permit = defaultLeaseUsePermit
-          requested = duration 3600000000
-          roleArn = "arn:aws:iam::123456789012:role/prodbox-ses-lease-session"
-          mintWithin observedRoleArn _ sessionName durationSeconds = do
-            observedRoleArn `shouldBe` roleArn
-            sessionName `shouldSatisfy` (Text.isPrefixOf "prodbox-lease-")
-            writeIORef requestedSeconds durationSeconds
-            pure
-              ( Right
-                  ( mintedAwsSession
-                      sampleMintedCredentials
-                      (at 3500000000)
-                  )
-              )
-      narrowed <-
-        mintLeaseScopedAwsSessionWith
-          (pure (Right (at 0)))
-          mintWithin
-          roleArn
-          defaultSesLeasePolicy
-          sampleAdminCredentials
-          permit
-          requested
-      readIORef requestedSeconds `shouldReturn` 3540
-      case narrowed of
-        Left err -> expectationFailure ("session narrowing failed: " ++ show err)
-        Right session -> do
-          leaseScopedAwsCredentials session `shouldBe` sampleMintedCredentials
-          leaseScopedAwsExpiresAt session `shouldBe` at 3500000000
-          show session `shouldNotContain` "minted-session-secret"
-      overlong <-
-        mintLeaseScopedAwsSessionWith
-          (pure (Right (at 0)))
-          ( \_ _ _ _ ->
-              pure
-                ( Right
-                    ( mintedAwsSession
-                        sampleMintedCredentials
-                        (at 3600000001)
-                    )
-                )
-          )
-          roleArn
-          defaultSesLeasePolicy
-          sampleAdminCredentials
-          permit
-          requested
-      case overlong of
-        Left err ->
-          err `shouldBe` LeaseSessionOutlivesGrant (at 3600000001) (at 3600000000)
-        Right _ -> expectationFailure "overlong STS response was accepted"
-      tooShort <-
-        mintLeaseScopedAwsSessionWith
-          (pure (Right (at 0)))
-          ( \_ _ _ _ ->
-              pure
-                ( Right
-                    ( mintedAwsSession
-                        sampleMintedCredentials
-                        (at 899999999)
-                    )
-                )
-          )
-          roleArn
-          defaultSesLeasePolicy
-          sampleAdminCredentials
-          permit
-          requested
-      tooShort
-        `shouldSatisfy` isSessionBeforeWorkDeadline
-
-    it "validates the production monitor poll interval" $ do
-      mkProductionLeaseRuntime
-        (pure (Right (at 0)))
-        ModelBCasAdapter
-          { modelBObserve = const (pure ModelBMissing)
-          , modelBCompareAndSwap = const (pure (ModelBCasUnobservable "unused"))
-          }
-        defaultSesLeasePolicy
-        0
-        (pure (ProviderQuiescent ()))
-        `shouldSatisfy` isInvalidPollInterval
 
 rawPolicy :: RawLeasePolicy
 rawPolicy =
@@ -1107,6 +756,26 @@ unobservable :: Natural -> Text -> TimedProviderObservation inventory
 unobservable observedAt detail =
   TimedProviderObservation (at observedAt) (ProviderUnobservable detail)
 
+expectRight :: (Show errorValue) => Either errorValue value -> value
+expectRight result =
+  case result of
+    Left err -> error ("unexpected Left: " ++ show err)
+    Right value -> value
+
+expectJust :: Maybe value -> value
+expectJust maybeValue =
+  case maybeValue of
+    Nothing -> error "unexpected Nothing"
+    Just value -> value
+
+isCodecDecodeFailure
+  :: Either LeaseProjectionCodecError Prodbox.Lifecycle.Lease.LeaseProjection
+  -> Bool
+isCodecDecodeFailure result =
+  case result of
+    Left (LeaseProjectionCodecDecodeFailed _) -> True
+    _ -> False
+
 -- The opaque deadline has no public constructor.  Re-derive it through the
 -- same production function so equality assertions still exercise the value.
 sessionDeadlineAt
@@ -1120,258 +789,3 @@ sessionDeadlineAt expected permit requested =
       | awsSessionExpiresAt deadline == at expected -> deadline
       | otherwise -> error "unexpected session deadline"
     Left refusal -> error ("unexpected session refusal: " ++ show refusal)
-
-expectRight :: (Show errorValue) => Either errorValue value -> value
-expectRight result =
-  case result of
-    Left err -> error ("unexpected Left: " ++ show err)
-    Right value -> value
-
-expectJust :: Maybe value -> value
-expectJust maybeValue =
-  case maybeValue of
-    Nothing -> error "unexpected Nothing"
-    Just value -> value
-
-data FakeLeaseState = FakeLeaseState
-  { fakeLeaseNow :: !Prodbox.Lifecycle.Lease.AuthorityTime
-  , fakeLeaseObservation
-      :: !(ModelBObservation Prodbox.Lifecycle.Lease.LeaseProjection)
-  , fakeLeaseNextVersion :: !Natural
-  , fakeLeaseConflictOnce :: !Bool
-  , fakeLeaseCasAttempts :: !Int
-  }
-
-newFakeLeaseState
-  :: Prodbox.Lifecycle.Lease.AuthorityTime
-  -> ModelBObservation Prodbox.Lifecycle.Lease.LeaseProjection
-  -> Bool
-  -> IO (IORef FakeLeaseState)
-newFakeLeaseState now observation conflictOnce =
-  newIORef
-    FakeLeaseState
-      { fakeLeaseNow = now
-      , fakeLeaseObservation = observation
-      , fakeLeaseNextVersion = 1
-      , fakeLeaseConflictOnce = conflictOnce
-      , fakeLeaseCasAttempts = 0
-      }
-
-fakeLeaseInterpreter :: IORef FakeLeaseState -> LeaseInterpreter IO [Text]
-fakeLeaseInterpreter stateRef =
-  LeaseInterpreter
-    { leaseInterpreterModelB = fakeLeaseAdapter stateRef
-    , leaseInterpreterAuthorityNow = Right . fakeLeaseNow <$> readIORef stateRef
-    , leaseInterpreterWaitUntil = \deadline ->
-        Right
-          <$> modifyIORef'
-            stateRef
-            (\state -> state {fakeLeaseNow = max deadline (fakeLeaseNow state)})
-    , leaseInterpreterRecoverQuiescence = \leasePolicy predecessor -> do
-        let visibility = leasePolicyProviderVisibilityGrace leasePolicy
-            firstObservedAt = leaseRecoveryNotBefore predecessor
-            finalObservedAt = addAuthorityDuration firstObservedAt visibility
-        modifyIORef'
-          stateRef
-          ( \current ->
-              current
-                { fakeLeaseNow = max finalObservedAt (fakeLeaseNow current)
-                }
-          )
-        pure
-          ( proveStableProviderQuiescenceFor
-              leasePolicy
-              predecessor
-              [ TimedProviderObservation firstObservedAt (ProviderQuiescent [])
-              , TimedProviderObservation finalObservedAt (ProviderQuiescent [])
-              ]
-          )
-    , leaseInterpreterRunBounded = fakeRunBounded stateRef
-    }
-
-fakeLeaseAdapter
-  :: IORef FakeLeaseState
-  -> ModelBCasAdapter 'ClusterRetained IO Prodbox.Lifecycle.Lease.LeaseProjection
-fakeLeaseAdapter stateRef =
-  ModelBCasAdapter
-    { modelBObserve = \_ -> fakeLeaseObservation <$> readIORef stateRef
-    , modelBCompareAndSwap = \request -> do
-        state <- readIORef stateRef
-        let stateWithAttempt =
-              state {fakeLeaseCasAttempts = fakeLeaseCasAttempts state + 1}
-        if fakeLeaseConflictOnce state
-          then do
-            writeIORef
-              stateRef
-              (stateWithAttempt {fakeLeaseConflictOnce = False})
-            pure (ModelBCasConflict (fakeLeaseObservation state))
-          else case fakeCasDesired request (fakeLeaseObservation state) of
-            Nothing -> do
-              writeIORef stateRef stateWithAttempt
-              pure (ModelBCasConflict (fakeLeaseObservation state))
-            Just desired -> do
-              let version =
-                    expectRight
-                      ( mkModelBObjectVersion
-                          ("fake-etag-" <> Text.pack (show (fakeLeaseNextVersion state)))
-                      )
-                  nextState =
-                    stateWithAttempt
-                      { fakeLeaseObservation = ModelBObserved version desired
-                      , fakeLeaseNextVersion = fakeLeaseNextVersion state + 1
-                      }
-              writeIORef stateRef nextState
-              pure (ModelBCasApplied version desired)
-    }
-
-fakeCasDesired
-  :: ModelBCasRequest l value
-  -> ModelBObservation current
-  -> Maybe value
-fakeCasDesired request observation =
-  case request of
-    ModelBInitialize _ desired ->
-      case observation of
-        ModelBMissing -> Just desired
-        _ -> Nothing
-    ModelBReplace _ expected desired ->
-      case observation of
-        ModelBObserved actual _
-          | actual == expected -> Just desired
-        _ -> Nothing
-    ModelBInitializeGuarded _ _ desired ->
-      case observation of
-        ModelBMissing -> Just desired
-        _ -> Nothing
-    ModelBReplaceGuarded _ expected _ desired ->
-      case observation of
-        ModelBObserved actual _
-          | actual == expected -> Just desired
-        _ -> Nothing
-
-fakeRunBounded
-  :: IORef FakeLeaseState
-  -> Prodbox.Lifecycle.Lease.AuthorityTime
-  -> IO LeaseOwnershipStatus
-  -> IO result
-  -> IO (Either LeaseBoundedFailure result)
-fakeRunBounded stateRef deadline ownershipProbe action = do
-  before <- ownershipProbe
-  case before of
-    LeaseLost refusal -> pure (Left (LeaseBoundedOwnershipLost refusal))
-    LeaseStillOwned -> do
-      result <- action
-      monitor result
- where
-  -- Mirrors the real 'Prodbox.Lifecycle.LeaseRuntime' monitor refinement: a
-  -- transient endpoint-unready is retried within the deadline (gate stays
-  -- closed), terminal only on budget exhaustion; EVERY other refusal is
-  -- terminal immediately (never retried) — the fencing-safety catch-all.
-  monitor result = do
-    after <- ownershipProbe
-    now <- fakeLeaseNow <$> readIORef stateRef
-    case after of
-      LeaseLost (LeaseAuthorityEndpointUnready detail)
-        | now > deadline ->
-            pure (Left (LeaseBoundedOwnershipLost (LeaseAuthorityEndpointUnready detail)))
-        | otherwise -> monitor result
-      LeaseLost refusal -> pure (Left (LeaseBoundedOwnershipLost refusal))
-      LeaseStillOwned
-        | now > deadline -> pure (Left (LeaseBoundedDeadlineExceeded deadline))
-        | otherwise -> pure (Right result)
-
--- | An ownership probe that replays a scripted sequence of statuses (one per
--- call), defaulting to 'LeaseStillOwned' once exhausted.
-scriptedOwnershipProbe :: IORef [LeaseOwnershipStatus] -> IO LeaseOwnershipStatus
-scriptedOwnershipProbe probeRef = do
-  scripted <- readIORef probeRef
-  case scripted of
-    (next : rest) -> writeIORef probeRef rest >> pure next
-    [] -> pure LeaseStillOwned
-
-isCommitPermitFor
-  :: Prodbox.Lifecycle.Lease.LeaseGrant
-  -> Either LeaseExecutionError Prodbox.Lifecycle.Lease.FencedCommitPermit
-  -> Bool
-isCommitPermitFor grant result =
-  case result of
-    Right permit -> fencedCommitFencingToken permit == leaseGrantFencingToken grant
-    Left _ -> False
-
-isCodecDecodeFailure
-  :: Either LeaseProjectionCodecError Prodbox.Lifecycle.Lease.LeaseProjection
-  -> Bool
-isCodecDecodeFailure result =
-  case result of
-    Left (LeaseProjectionCodecDecodeFailed _) -> True
-    _ -> False
-
-sampleAdminCredentials :: Credentials
-sampleAdminCredentials =
-  Credentials
-    { access_key_id = "AKIARAWADMINEXAMPLE"
-    , secret_access_key = "raw-admin-secret"
-    , session_token = Nothing
-    , region = (fixtureAwsRegion FixtureCaCentral1)
-    }
-
-sampleMintedCredentials :: Credentials
-sampleMintedCredentials =
-  Credentials
-    { access_key_id = "ASIAMINTEDEXAMPLE"
-    , secret_access_key = "minted-session-secret"
-    , session_token = Just "minted-session-token"
-    , region = (fixtureAwsRegion FixtureCaCentral1)
-    }
-
-defaultLeaseUsePermit :: Prodbox.Lifecycle.Lease.LeaseUsePermit
-defaultLeaseUsePermit =
-  let request =
-        expectRight
-          (beginLeaseAcquire defaultSesLeasePolicy authority key ownerA (at 0))
-      projection =
-        case decideLeaseAcquire
-          defaultSesLeasePolicy
-          (at 0)
-          request
-          Nothing
-          ModelBMissing of
-          LeaseAcquireCompareAndSwap (ModelBInitialize _ value) -> value
-          other -> error ("expected default lease initialize, got " ++ show other)
-      grant = activeGrant projection
-   in case authorizeLeaseWork
-        defaultSesLeasePolicy
-        (at 0)
-        LeaseReconcileWork
-        grant
-        (observed "default-etag" projection) of
-        LeaseUseAuthorized permit -> permit
-        other -> error ("expected default reconcile permit, got " ++ show other)
-
-isSecureNonce
-  :: Either LeaseIdentityError Prodbox.Lifecycle.Lease.OwnerNonce
-  -> Bool
-isSecureNonce result =
-  case result of
-    Left _ -> False
-    Right nonce -> Text.length (ownerNonceText nonce) == 43
-
-isInvalidPollInterval
-  :: Either LeaseRuntimeConfigError runtime -> Bool
-isInvalidPollInterval result =
-  case result of
-    Left LeaseRuntimePollIntervalMustBePositive -> True
-    _ -> False
-
-isSessionBeforeWorkDeadline
-  :: Either LeaseSessionError session -> Bool
-isSessionBeforeWorkDeadline result =
-  case result of
-    Left
-      ( LeaseSessionExpiresBeforeWorkDeadline
-          expiresAt
-          workDeadline
-        ) ->
-        expiresAt == at 899999999
-          && workDeadline == at 900000000
-    _ -> False

@@ -13,6 +13,8 @@ The target is retained local kind management with the same service set locally a
 
 Before you stop or ask a question, follow [AGENTS.md → Blockers](AGENTS.md#blockers-resolve-from-the-documents-before-stopping): search the documents first, and ask only what that section reserves to the user.
 
+Claude Code may run `chmod 600` on `test-secrets.dhall` as required so the fixture passes its safety check (operator decision 2026-11-28; see [AGENTS.md → Environment and credential isolation](AGENTS.md#environment-and-credential-isolation)). That authorizes the mode change only.
+
 Complete phase-owned disposable test cleanup without asking for routine approval. Use the supported recovery path first. The standing fallback authorization covers exact local test leftovers with proved ownership and settlement, including earlier failed runs. Preserve the failed evidence, record the hand action and independently verify its postcondition. AWS mutations stay on the prodbox surface. Follow the scope and safeguards in [AGENTS.md → Autonomous test cleanup](AGENTS.md#autonomous-test-cleanup).
 
 | Need | Canonical owner |

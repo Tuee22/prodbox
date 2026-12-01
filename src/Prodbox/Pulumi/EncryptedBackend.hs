@@ -13,7 +13,6 @@ module Prodbox.Pulumi.EncryptedBackend
   , CheckpointCommitDecision (..)
   , CheckpointObservability (..)
   , EncryptedBackendError (..)
-  , EncryptedBackendHooks (..)
   , LegacyPulumiBackend (..)
   , PulumiScratch (..)
   , PulumiStackRef (..)
@@ -26,7 +25,6 @@ module Prodbox.Pulumi.EncryptedBackend
   , hydrateScratchCheckpoint
   , observeStackCheckpoint
   , observeStackCheckpointAuthenticated
-  , observeStackCheckpointWith
   , pruneLogicalPulumiStack
   , removeLegacyPulumiStack
   , renderCheckpointObservability
@@ -37,17 +35,14 @@ module Prodbox.Pulumi.EncryptedBackend
   , withAuthenticatedObservedDecryptedStackEnvironment
   , withDecryptedStack
   , withDecryptedStackEnvironment
-  , withFencedDecryptedStackEnvironment
   , withMigratedDecryptedStackEnvironment
-  , withDecryptedStackWith
   )
 where
 
 import Control.Exception (IOException, SomeException, bracket, mask, throwIO, try)
 import Control.Monad qualified
 import Crypto.Hash.SHA256 qualified as SHA256
-import Data.Aeson (Value (Object), eitherDecodeStrict')
-import Data.Aeson.KeyMap qualified as KeyMap
+import Data.Aeson (Value, eitherDecodeStrict')
 import Data.ByteString (ByteString)
 import Data.ByteString qualified as BS
 import Data.ByteString.Char8 qualified as BS8
@@ -92,18 +87,8 @@ import Prodbox.Lifecycle.Authority.Submission
   ( OperationId
   , RequestDigest (RequestDigest)
   )
-import Prodbox.Lifecycle.CheckpointAuthority
-  ( ModelBCasAdapter (..)
-  , ModelBCasRequest (..)
-  , ModelBCasResult (..)
-  , ModelBObjectCoordinate
-  , ModelBObjectVersion
-  , ModelBObservation (..)
-  , StoreLifetime (ChartLifetime, ClusterRetained)
-  )
 import Prodbox.Lifecycle.Lease
   ( FencedCommitPermit
-  , modelBLeaseGuardFromPermit
   )
 import Prodbox.Lifecycle.PulumiCheckpoint
   ( CanonicalPulumiCheckpoint
@@ -138,9 +123,6 @@ import Prodbox.Subprocess
   ( ProcessOutput (..)
   , Subprocess (..)
   , captureSubprocessResult
-  )
-import Prodbox.Vault.Gate
-  ( VaultGateOutcome (..)
   )
 import System.Directory
   ( createDirectoryIfMissing
@@ -199,24 +181,6 @@ renderEncryptedBackendError err = case err of
   EncryptedBackendDeleteFailed detail -> "failed to delete encrypted Pulumi checkpoint: " ++ detail
   EncryptedBackendLegacyDeleteFailed detail ->
     "failed to delete legacy Pulumi checkpoint after encrypted migration: " ++ detail
-
-data EncryptedBackendHooks a = EncryptedBackendHooks
-  { encryptedBackendGate :: IO VaultGateOutcome
-  , encryptedBackendLoad :: PulumiStackRef -> IO (Either String (Maybe ByteString))
-  , encryptedBackendLoadLegacy :: PulumiStackRef -> IO (Either String (Maybe ByteString))
-  , encryptedBackendStore :: PulumiStackRef -> ByteString -> IO (Either String ())
-  , encryptedBackendDelete :: PulumiStackRef -> IO (Either String ())
-  , encryptedBackendDeleteLegacy :: PulumiStackRef -> IO (Either String ())
-  , encryptedBackendWithScratch
-      :: PulumiStackRef
-      -> (PulumiScratch -> IO (Either EncryptedBackendError a))
-      -> IO (Either EncryptedBackendError a)
-  }
-
-data LoadedCheckpoint = LoadedCheckpoint
-  { loadedCheckpointBytes :: Maybe ByteString
-  , loadedCheckpointFromLegacy :: Bool
-  }
 
 data AuthorityCheckpointClients = AuthorityCheckpointClients
   { authorityOperationClient :: !(AuthorityOperationClient IO)
@@ -385,87 +349,6 @@ withAuthenticatedFencedDecryptedStackEnvironment transport maybeLegacy stackRef 
         stackRef
         (\scratch -> action (fileBackendEnvironment scratch environment))
 
--- | Fenced variant for a long-lived desired-present transaction. The
--- checkpoint is loaded and conditionally replaced through the same retained
--- Model-B authority as the lease. Immediately before the checkpoint CAS the
--- caller revalidates current lease ownership; a stale writer therefore cannot
--- commit over a successor's checkpoint version.
-withFencedDecryptedStackEnvironment
-  :: ModelBCasAdapter 'ChartLifetime IO ByteString
-  -> ModelBObjectCoordinate 'ChartLifetime
-  -> ModelBObjectCoordinate 'ClusterRetained
-  -> Maybe LegacyPulumiBackend
-  -> PulumiStackRef
-  -> [(String, String)]
-  -> IO (Either String FencedCommitPermit)
-  -> ([(String, String)] -> IO (Either String a))
-  -> IO (Either EncryptedBackendError a)
-withFencedDecryptedStackEnvironment adapter coordinate leaseCoordinate maybeLegacy stackRef environment authorizeCommit action = do
-  loadedResult <- loadFencedCheckpoint adapter coordinate maybeLegacy stackRef
-  case loadedResult of
-    Left err -> pure (Left (EncryptedBackendLoadFailed err))
-    Right loaded ->
-      withRamScratch stackRef $ \scratch -> do
-        hydrateResult <- hydrateScratchCheckpoint scratch (fencedLoadedBytes loaded)
-        case hydrateResult of
-          Left err -> pure (Left (EncryptedBackendHydrateFailed err))
-          Right () -> do
-            -- Sprint 4.96: the effect may be cancelled, and what it already
-            -- built must still be committed before the scratch is released.
-            attempted <- tryScratchAction (action (fileBackendEnvironment scratch environment))
-            let actionResult = actionReturned attempted
-                rethrowing = rethrowAfterCommit attempted
-            collectResult <- collectScratchCheckpoint scratch
-            case collectResult of
-              Left err -> rethrowing (Left (EncryptedBackendCollectFailed err))
-              Right Nothing ->
-                rethrowing
-                  ( Left
-                      ( EncryptedBackendStoreFailed
-                          "fenced desired-present reconcile produced no checkpoint; conditional delete is not permitted"
-                      )
-                  )
-              Right (Just bytes) -> mask $ \_ -> do
-                authorization <- authorizeCommit
-                case authorization of
-                  Left err ->
-                    rethrowing
-                      ( Left
-                          ( EncryptedBackendStoreFailed
-                              ("fenced checkpoint commit refused: " ++ err)
-                          )
-                      )
-                  Right permit -> do
-                    let guard = modelBLeaseGuardFromPermit leaseCoordinate permit
-                    storeResult <-
-                      modelBCompareAndSwap
-                        adapter
-                        ( case fencedLoadedVersion loaded of
-                            Nothing -> ModelBInitializeGuarded coordinate guard bytes
-                            Just version -> ModelBReplaceGuarded coordinate version guard bytes
-                        )
-                    case storeResult of
-                      ModelBCasApplied _ _ ->
-                        finalizeFencedAction
-                          maybeLegacy
-                          stackRef
-                          (fencedLoadedFromLegacy loaded)
-                          actionResult
-                          >>= rethrowing
-                      ModelBCasConflict _ ->
-                        rethrowing
-                          ( Left
-                              ( EncryptedBackendStoreFailed
-                                  "fenced checkpoint CAS conflicted with a newer authority version"
-                              )
-                          )
-                      ModelBCasRefusedCorrupt detail ->
-                        rethrowing (Left (EncryptedBackendStoreFailed (Text.unpack detail)))
-                      ModelBCasEndpointUnready detail ->
-                        rethrowing (Left (EncryptedBackendStoreFailed (Text.unpack detail)))
-                      ModelBCasUnobservable detail ->
-                        rethrowing (Left (EncryptedBackendStoreFailed (Text.unpack detail)))
-
 withMigratedDecryptedStackEnvironment
   :: LifecycleAuthorityAuthentication
   -> FilePath
@@ -488,86 +371,6 @@ withDecryptedStackMigrating
 withDecryptedStackMigrating authentication _repoRoot stackRef legacy action =
   withAuthorityCheckpointTransport authentication stackRef $ \clients ->
     withAuthorityCheckpointStack clients (Just legacy) True (pure (Right ())) stackRef action
-
-data FencedLoadedCheckpoint = FencedLoadedCheckpoint
-  { fencedLoadedBytes :: !(Maybe ByteString)
-  , fencedLoadedVersion :: !(Maybe ModelBObjectVersion)
-  , fencedLoadedFromLegacy :: !Bool
-  }
-
-loadFencedCheckpoint
-  :: ModelBCasAdapter 'ChartLifetime IO ByteString
-  -> ModelBObjectCoordinate 'ChartLifetime
-  -> Maybe LegacyPulumiBackend
-  -> PulumiStackRef
-  -> IO (Either String FencedLoadedCheckpoint)
-loadFencedCheckpoint adapter coordinate maybeLegacy _stackRef = do
-  observation <- modelBObserve adapter coordinate
-  case observation of
-    ModelBMissing -> loadLegacy Nothing
-    ModelBCorrupt detail -> pure (Left ("fenced checkpoint is corrupt: " ++ Text.unpack detail))
-    ModelBEndpointUnready detail -> pure (Left (Text.unpack detail))
-    ModelBUnobservable detail -> pure (Left (Text.unpack detail))
-    ModelBObserved version bytes
-      | checkpointBytesUsable bytes ->
-          pure
-            ( Right
-                FencedLoadedCheckpoint
-                  { fencedLoadedBytes = Just bytes
-                  , fencedLoadedVersion = Just version
-                  , fencedLoadedFromLegacy = False
-                  }
-            )
-      | otherwise -> loadLegacy (Just version)
- where
-  loadLegacy expectedVersion =
-    case maybeLegacy of
-      Nothing ->
-        pure
-          ( Right
-              FencedLoadedCheckpoint
-                { fencedLoadedBytes = Nothing
-                , fencedLoadedVersion = expectedVersion
-                , fencedLoadedFromLegacy = False
-                }
-          )
-      Just legacy -> do
-        legacyResult <- exportLegacyPulumiCheckpoint legacy
-        pure $ case legacyResult of
-          Left err -> Left err
-          Right bytes ->
-            Right
-              FencedLoadedCheckpoint
-                { fencedLoadedBytes = bytes
-                , fencedLoadedVersion = expectedVersion
-                , fencedLoadedFromLegacy = maybe False (const True) bytes
-                }
-
-finalizeFencedAction
-  :: Maybe LegacyPulumiBackend
-  -> PulumiStackRef
-  -> Bool
-  -> Either String a
-  -> IO (Either EncryptedBackendError a)
-finalizeFencedAction maybeLegacy _stackRef migratedFromLegacy actionResult =
-  case actionResult of
-    Left err -> pure (Left (EncryptedBackendActionFailed err))
-    Right value
-      | not migratedFromLegacy -> pure (Right value)
-      | otherwise ->
-          case maybeLegacy of
-            Nothing ->
-              pure
-                ( Left
-                    ( EncryptedBackendLegacyDeleteFailed
-                        "fenced checkpoint recorded legacy migration without a legacy backend"
-                    )
-                )
-            Just legacy -> do
-              deleteResult <- removeLegacyPulumiStack legacy
-              pure $ case deleteResult of
-                Left err -> Left (EncryptedBackendLegacyDeleteFailed err)
-                Right () -> Right value
 
 withAuthorityCheckpointTransport
   :: LifecycleAuthorityAuthentication
@@ -1139,49 +942,6 @@ sha256Hex = Text.pack . concatMap byteHex . BS.unpack . SHA256.hash
     let rendered = showHex byte ""
      in if length rendered == 1 then '0' : rendered else rendered
 
-withDecryptedStackWith
-  :: EncryptedBackendHooks a
-  -> PulumiStackRef
-  -> (PulumiScratch -> IO (Either String a))
-  -> IO (Either EncryptedBackendError a)
-withDecryptedStackWith hooks stackRef action = do
-  gateResult <- encryptedBackendGate hooks
-  case gateResult of
-    VaultGateRefuse message -> pure (Left (EncryptedBackendVaultRefused message))
-    VaultGateProceed -> do
-      loadResult <- loadHydratableCheckpoint hooks stackRef
-      case loadResult of
-        Left err -> pure (Left (EncryptedBackendLoadFailed err))
-        Right loaded ->
-          encryptedBackendWithScratch hooks stackRef $ \scratch -> do
-            hydrateResult <- hydrateScratchCheckpoint scratch (loadedCheckpointBytes loaded)
-            case hydrateResult of
-              Left err -> pure (Left (EncryptedBackendHydrateFailed err))
-              Right () -> do
-                -- Sprint 4.96: same exception route as the two transactions
-                -- above, so the module has no surviving returns-path-only
-                -- commit for a rule to be true of only sometimes.
-                attempted <- tryScratchAction (action scratch)
-                let actionResult = actionReturned attempted
-                    rethrowing = rethrowAfterCommit attempted
-                collectResult <- collectScratchCheckpoint scratch
-                case collectResult of
-                  Left err -> rethrowing (Left (EncryptedBackendCollectFailed err))
-                  Right Nothing -> mask $ \_ -> do
-                    deleteResult <- encryptedBackendDelete hooks stackRef
-                    case deleteResult of
-                      Left err -> rethrowing (Left (EncryptedBackendDeleteFailed err))
-                      Right () ->
-                        finalizeAction hooks stackRef (loadedCheckpointFromLegacy loaded) actionResult
-                          >>= rethrowing
-                  Right (Just bytes) -> mask $ \_ -> do
-                    storeResult <- encryptedBackendStore hooks stackRef bytes
-                    case storeResult of
-                      Left err -> rethrowing (Left (EncryptedBackendStoreFailed err))
-                      Right () ->
-                        finalizeAction hooks stackRef (loadedCheckpointFromLegacy loaded) actionResult
-                          >>= rethrowing
-
 -- | Sprint 7.21: read-only observability query for a per-run stack's
 -- encrypted checkpoint. Production entry point used by the residue path
 -- ('Prodbox.Infra.StackOutputs.observeEncryptedStackCheckpoint') so the
@@ -1292,125 +1052,6 @@ pruneLogicalPulumiStack authentication _repoRoot stackRef disposition =
         pure (Left (EncryptedBackendDeleteFailed (Text.unpack detail)))
       Right (PulumiCheckpointUnobservable detail) ->
         pure (Left (EncryptedBackendDeleteFailed (Text.unpack detail)))
-
--- | Hooks-driven read-only observability query (testable seam). Runs the
--- Vault gate, loads the encrypted-or-legacy checkpoint bytes, and applies
--- the pure 'classifyCheckpointBytes'. No scratch hydration, no Pulumi
--- subprocess, no store\/delete — so observing a stack never mutates its
--- backend state.
-observeStackCheckpointWith
-  :: EncryptedBackendHooks a
-  -> PulumiStackRef
-  -> IO (Either EncryptedBackendError CheckpointObservability)
-observeStackCheckpointWith hooks stackRef = do
-  gateResult <- encryptedBackendGate hooks
-  case gateResult of
-    VaultGateRefuse message -> pure (Left (EncryptedBackendVaultRefused message))
-    VaultGateProceed -> do
-      loadResult <- loadEncryptedOrLegacyCheckpoint hooks stackRef
-      pure $ case loadResult of
-        Left err -> Left (EncryptedBackendLoadFailed err)
-        Right loaded -> Right (classifyCheckpointBytes (loadedCheckpointBytes loaded))
-
--- | OBSERVE-path load: return the raw Model-B object as-loaded (so the residue
--- observation can classify it as Empty/Corrupt/Present via
--- 'classifyCheckpointBytes'); fall back to the legacy backend only when the
--- Model-B object is positively ABSENT. Does NOT fall back on a present-but-
--- unusable object — observation must report the object's true state.
-loadEncryptedOrLegacyCheckpoint
-  :: EncryptedBackendHooks a -> PulumiStackRef -> IO (Either String LoadedCheckpoint)
-loadEncryptedOrLegacyCheckpoint = loadEncryptedOrLegacyCheckpointWith False
-
--- | HYDRATE-path load: as above, but ALSO fall back to the legacy backend when
--- the Model-B object is present-but-UNUSABLE — blank
--- (zero-length / all whitespace, the Sprint 7.21 `CheckpointEmpty` case),
--- non-blank-but-unparseable (`CheckpointCorrupt`, e.g. a truncated JSON left by
--- an interrupted store), or in the @pulumi stack export@ wire format rather than
--- the file-backend on-disk format ('checkpointBytesUsable'). Raw-hydrating such
--- an object onto the scratch state path makes pulumi fail with
--- @failed to load checkpoint: unexpected end of JSON input@. For aws-ses this
--- recovers the real state from the legacy S3 backend (so the S3 → Model-B migrate
--- can complete); for stacks whose legacy also yields nothing it produces a clean
--- fresh scratch (fresh up) rather than a truncated-checkpoint crash. (Recovery
--- semantics for the reconcile LOAD path — distinct from the per-run DESTROY gate,
--- which fail-closed REFUSES on corrupt per §3.1, since destroying-on-cannot-observe
--- is the unsafe direction; and distinct from the observe path above, which must
--- report the object's true classification.)
-loadHydratableCheckpoint
-  :: EncryptedBackendHooks a -> PulumiStackRef -> IO (Either String LoadedCheckpoint)
-loadHydratableCheckpoint = loadEncryptedOrLegacyCheckpointWith True
-
-loadEncryptedOrLegacyCheckpointWith
-  :: Bool -> EncryptedBackendHooks a -> PulumiStackRef -> IO (Either String LoadedCheckpoint)
-loadEncryptedOrLegacyCheckpointWith fallbackOnUnusable hooks stackRef = do
-  encryptedResult <- encryptedBackendLoad hooks stackRef
-  case encryptedResult of
-    Left err -> pure (Left err)
-    Right (Just checkpoint)
-      | not fallbackOnUnusable || checkpointBytesUsable checkpoint ->
-          pure
-            ( Right
-                LoadedCheckpoint
-                  { loadedCheckpointBytes = Just checkpoint
-                  , loadedCheckpointFromLegacy = False
-                  }
-            )
-    _ -> do
-      legacyResult <- encryptedBackendLoadLegacy hooks stackRef
-      pure $ case legacyResult of
-        Left err -> Left err
-        Right checkpoint ->
-          Right
-            LoadedCheckpoint
-              { loadedCheckpointBytes = checkpoint
-              , loadedCheckpointFromLegacy = maybe False (const True) checkpoint
-              }
-
--- | Sprint 7.23: a Model-B object is a usable checkpoint to RAW-HYDRATE onto
--- the scratch file-backend state path iff it is (a) 'CheckpointPresent'
--- (non-blank, decodes as JSON) AND (b) in the file-backend on-disk format
--- ('collectScratchCheckpoint' round-trips that format), NOT the
--- @pulumi stack export@ wire format. A first-touch legacy migration that
--- stored the @{ "version", "deployment" }@ EXPORT format (rather than the
--- @{ "version", "checkpoint" }@ on-disk format) leaves a Model-B object that
--- decodes fine as JSON but makes @pulumi up@ fail with
--- @failed to load checkpoint: unexpected end of JSON input@ when raw-written to
--- the state path. Treating such a foreign-format object as unusable makes
--- 'loadEncryptedOrLegacyCheckpoint' fall back (to the legacy backend, or to a
--- clean fresh scratch that the ensure cycle re-imports from live resources),
--- and the subsequent 'collectScratchCheckpoint' re-stores the correct on-disk
--- format — self-healing the object.
-checkpointBytesUsable :: ByteString -> Bool
-checkpointBytesUsable bytes = case classifyCheckpointBytes (Just bytes) of
-  CheckpointPresent -> not (isPulumiExportFormat bytes)
-  _ -> False
-
--- | True when the bytes are a top-level JSON object carrying a @deployment@ key
--- but no @checkpoint@ key — the signature of the @pulumi stack export@ wire
--- format, distinct from the file-backend on-disk @checkpoint@ wrapper.
-isPulumiExportFormat :: ByteString -> Bool
-isPulumiExportFormat bytes =
-  case eitherDecodeStrict' bytes :: Either String Value of
-    Right (Object o) -> KeyMap.member "deployment" o && not (KeyMap.member "checkpoint" o)
-    _ -> False
-
-finalizeAction
-  :: EncryptedBackendHooks a
-  -> PulumiStackRef
-  -> Bool
-  -> Either String a
-  -> IO (Either EncryptedBackendError a)
-finalizeAction hooks stackRef migratedFromLegacy actionResult =
-  case actionResult of
-    Left err -> pure (Left (EncryptedBackendActionFailed err))
-    Right value ->
-      if not migratedFromLegacy
-        then pure (Right value)
-        else do
-          deleteLegacyResult <- encryptedBackendDeleteLegacy hooks stackRef
-          pure $ case deleteLegacyResult of
-            Left err -> Left (EncryptedBackendLegacyDeleteFailed err)
-            Right () -> Right value
 
 hydrateScratchCheckpoint :: PulumiScratch -> Maybe ByteString -> IO (Either String ())
 hydrateScratchCheckpoint scratch checkpoint = do

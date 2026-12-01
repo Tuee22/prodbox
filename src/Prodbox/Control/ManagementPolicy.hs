@@ -48,7 +48,7 @@ managementPolicyTemplate =
     , "spec:"
     , "  podSelector: {matchLabels: {prodbox.io/plane: management}}"
     , "  policyTypes: [Ingress]"
-    , "  ingress: [{from: [{podSelector: {matchLabels: {prodbox.io/management-client: \"true\"}}}, {namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: bootstrap-broker}}}, {namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: lifecycle-authority}}}]}]"
+    , "  ingress: [{from: [{podSelector: {matchLabels: {prodbox.io/management-client: \"true\"}}}, {namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: bootstrap-broker}}}, {namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: lifecycle-authority}}}, {namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: target-secret-agent}}}, {namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: credential-provisioner}}}, {namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: authority-backup}}}]}]"
     ]
 
 managementPolicyManifest :: String -> ByteString.ByteString

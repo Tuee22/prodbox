@@ -95,6 +95,12 @@ deployBroker socket root node clusterId docker kubectl = do
     Right paths -> do
       copyFile executable (context </> "prodbox")
       mapM_ (\tool -> copyFile tool (context </> takeFileName tool)) gpgBinaries
+      -- The Jobs that reach AWS verify TLS, and the minimal base carries no
+      -- trust store, so the host's bundle is copied in like the gpg libraries.
+      copyFile hostCaBundle (context </> "ca-certificates.crt")
+      -- The Credential Provisioner worker drives the Target worker Job through
+      -- kubectl from inside its own Pod; the host's is a static binary.
+      copyFile hostKubectl (context </> "kubectl")
       createDirectoryIfMissing False (context </> "libraries")
       mapM_ (\path -> copyFile path (context </> "libraries" </> takeFileName path)) paths
       ByteString.writeFile
@@ -105,6 +111,8 @@ deployBroker socket root node clusterId docker kubectl = do
               , "COPY prodbox /usr/bin/prodbox"
               , "COPY gpg gpg-agent gpgconf /usr/bin/"
               , "COPY libraries/ /usr/lib/x86_64-linux-gnu/"
+              , "COPY ca-certificates.crt /etc/ssl/certs/ca-certificates.crt"
+              , "COPY kubectl /usr/bin/kubectl"
               , "ENTRYPOINT [\"/usr/bin/prodbox\"]"
               ]
         )
@@ -156,6 +164,12 @@ deployBroker socket root node clusterId docker kubectl = do
         Right (code, _, err) ->
           pure [ServiceStep "runtime-image" False ("docker build exit " ++ show code ++ ": " ++ take 200 err)]
         Left failure -> pure [ServiceStep "runtime-image" False failure]
+
+hostKubectl :: FilePath
+hostKubectl = "/usr/bin/kubectl"
+
+hostCaBundle :: FilePath
+hostCaBundle = "/etc/ssl/certs/ca-certificates.crt"
 
 -- | The libraries @gpg@ links against, from the host's loader listing.
 gpgLibraries :: IO (Either String [FilePath])
@@ -212,6 +226,28 @@ brokerRbac =
     , "kind: ServiceAccount"
     , "metadata: {name: prodbox-bootstrap-broker-client, namespace: " ++ brokerNamespace ++ "}"
     , "---"
+    , "apiVersion: v1"
+    , "kind: ServiceAccount"
+    , "metadata: {name: prodbox-control-plane-operator, namespace: " ++ brokerNamespace ++ "}"
+    , "automountServiceAccountToken: false"
+    , "---"
+    , "apiVersion: rbac.authorization.k8s.io/v1"
+    , "kind: Role"
+    , "metadata: {name: prodbox-control-plane-operator-self-tokenrequest, namespace: "
+        ++ brokerNamespace
+        ++ "}"
+    , "rules: [{apiGroups: [\"\"], resources: [serviceaccounts/token], resourceNames: [prodbox-control-plane-operator], verbs: [create]}]"
+    , "---"
+    , "apiVersion: rbac.authorization.k8s.io/v1"
+    , "kind: RoleBinding"
+    , "metadata: {name: prodbox-control-plane-operator-self-tokenrequest, namespace: "
+        ++ brokerNamespace
+        ++ "}"
+    , "roleRef: {apiGroup: rbac.authorization.k8s.io, kind: Role, name: prodbox-control-plane-operator-self-tokenrequest}"
+    , "subjects: [{kind: ServiceAccount, name: prodbox-control-plane-operator, namespace: "
+        ++ brokerNamespace
+        ++ "}]"
+    , "---"
     , "apiVersion: rbac.authorization.k8s.io/v1"
     , "kind: ClusterRole"
     , "metadata: {name: " ++ brokerNamespace ++ "-bootstrap-broker-tokenreview}"
@@ -256,6 +292,23 @@ brokerRbac =
     , "metadata: {name: bootstrap-secret-worker-self-observer, namespace: " ++ brokerNamespace ++ "}"
     , "roleRef: {apiGroup: rbac.authorization.k8s.io, kind: Role, name: bootstrap-secret-worker-self-observer}"
     , "subjects: [{kind: ServiceAccount, name: prodbox-bootstrap-secret-worker, namespace: "
+        ++ brokerNamespace
+        ++ "}]"
+    , "---"
+    , "apiVersion: rbac.authorization.k8s.io/v1"
+    , "kind: Role"
+    , "metadata: {name: bootstrap-broker-vault-pristine-reset, namespace: " ++ managementNamespace ++ "}"
+    , "rules:"
+    , -- Kubernetes cannot constrain create by resourceName, so the Broker's closed
+      -- reset interpreter is the boundary for the one fixed-name reset Pod.
+      "- {apiGroups: [\"\"], resources: [pods], verbs: [create]}"
+    , "- {apiGroups: [\"\"], resources: [pods], resourceNames: [vault, bootstrap-vault-pristine-reset], verbs: [get, delete]}"
+    , "---"
+    , "apiVersion: rbac.authorization.k8s.io/v1"
+    , "kind: RoleBinding"
+    , "metadata: {name: bootstrap-broker-vault-pristine-reset, namespace: " ++ managementNamespace ++ "}"
+    , "roleRef: {apiGroup: rbac.authorization.k8s.io, kind: Role, name: bootstrap-broker-vault-pristine-reset}"
+    , "subjects: [{kind: ServiceAccount, name: prodbox-bootstrap-broker, namespace: "
         ++ brokerNamespace
         ++ "}]"
     ]

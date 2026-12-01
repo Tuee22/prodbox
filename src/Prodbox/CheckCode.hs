@@ -8,6 +8,8 @@ module Prodbox.CheckCode
   , checkTlaModelRegistration
   , checkTypedGuardConsumption
   , checkSealedConstructors
+  , checkInternalModuleFamilies
+  , checkRetiredSymbols
   , checkFacadeWithholdings
   , FacadeWithholding (..)
   , facadeWithholdingRegistry
@@ -263,6 +265,14 @@ import Prodbox.CLI.Spec
 import Prodbox.Capacity.Allocation qualified as Allocation
 import Prodbox.Capacity.Config (defaultResourcePlan)
 import Prodbox.Capacity.MeasuredProfile (certifyMeasuredProfiles)
+import Prodbox.CheckInternalFamilies
+  ( internalModuleFamilyRegistry
+  , internalModuleFamilyViolations
+  )
+import Prodbox.CheckRetiredSymbols
+  ( retiredSymbolRegistry
+  , retiredSymbolViolations
+  )
 import Prodbox.Config.Tier0
   ( decodeProjectConfigDhall
   , isCanonicalUnauthoredProjectConfigDhall
@@ -2872,6 +2882,8 @@ haskellStyleViolations repoRoot = do
   evidenceSealFindings <- forceViolationFindings (checkProviderEvidenceSeal repoRoot)
   wireFidelityFindings <- forceViolationFindings (checkWireFidelity repoRoot)
   sealedConstructorFindings <- forceViolationFindings (checkSealedConstructors repoRoot)
+  internalFamilyFindings <- forceViolationFindings (checkInternalModuleFamilies repoRoot)
+  retiredSymbolFindings <- forceViolationFindings (checkRetiredSymbols repoRoot)
   facadeWithholdingFindings <- forceViolationFindings (checkFacadeWithholdings repoRoot)
   workerImagePullFindings <- forceViolationFindings (checkWorkerImagePullReferenceOwner repoRoot)
   testNamespaceFindings <- forceViolationFindings (checkTestNamespaceBoundary repoRoot)
@@ -2918,6 +2930,8 @@ haskellStyleViolations repoRoot = do
         ++ evidenceSealFindings
         ++ wireFidelityFindings
         ++ sealedConstructorFindings
+        ++ internalFamilyFindings
+        ++ retiredSymbolFindings
         ++ facadeWithholdingFindings
     )
 
@@ -5508,11 +5522,13 @@ data SealedConstructorOrigin
 -- the facade and the origin both.
 --
 -- __The bound on a facade row is worth stating.__  It bounds the /public/
--- boundary only.  The declaring internal module exports its constructors to
--- whatever imports it, and nothing in this repository restricts who does: 18
--- modules import @CascadeEvidence.Internal@ directly today.  So a facade row
--- holds \"not mintable through the public API\", which is what the facade's own
--- Haddock claims, and not \"not mintable in this package\".
+-- boundary only.  The declaring internal module exports its constructors to its
+-- importers, and since ledger row B074 who may import it is a stated, gated
+-- rule (see "Prodbox.CheckInternalFamilies"): the module's own namespace
+-- subtree plus a registered, shrink-only list of cross-family importers.  So a
+-- facade row holds \"not mintable through the public API\", and an @Internal@
+-- module holds \"not importable outside its registered family\"; neither is
+-- \"not mintable in this package\".
 sealedConstructorRegistry :: [SealedConstructorType]
 sealedConstructorRegistry =
   [ SealedConstructorType
@@ -5995,6 +6011,42 @@ checkSealedConstructors repoRoot = do
       contents <- readFileStrict (repoRoot </> relativePath)
       pure (relativePath, contents)
   pure (sort (concatMap (sealedConstructorViolations corpus) sealedConstructorRegistry))
+
+-- | Ledger row B074 (IO). The @...Internal@ family rule over @src/@; see
+-- "Prodbox.CheckInternalFamilies".
+checkInternalModuleFamilies :: FilePath -> IO [String]
+checkInternalModuleFamilies repoRoot = do
+  repoPaths <- listRepoOwnedPaths repoRoot
+  let scanned =
+        nub
+          [ path
+          | path <- repoPaths
+          , "src/" `isPrefixOf` path
+          , ".hs" `isSuffixOf` path
+          ]
+  corpus <-
+    forM scanned $ \relativePath -> do
+      contents <- readFileStrict (repoRoot </> relativePath)
+      pure (relativePath, contents)
+  pure (internalModuleFamilyViolations corpus internalModuleFamilyRegistry)
+
+-- | Ledger row B029 (IO). Retired persistence helpers must not return; see
+-- "Prodbox.CheckRetiredSymbols".
+checkRetiredSymbols :: FilePath -> IO [String]
+checkRetiredSymbols repoRoot = do
+  repoPaths <- listRepoOwnedPaths repoRoot
+  let scanned =
+        nub
+          [ path
+          | path <- repoPaths
+          , ".hs" `isSuffixOf` path
+          , "src/" `isPrefixOf` path || "test/" `isPrefixOf` path
+          ]
+  corpus <-
+    forM scanned $ \relativePath -> do
+      contents <- readFileStrict (repoRoot </> relativePath)
+      pure (relativePath, contents)
+  pure (retiredSymbolViolations retiredSymbolRegistry corpus)
 
 -- | Sprint 5.47 (IO). The wire-fidelity rule over @src/@.
 checkWireFidelity :: FilePath -> IO [String]

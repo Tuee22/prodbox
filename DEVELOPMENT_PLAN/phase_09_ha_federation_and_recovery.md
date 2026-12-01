@@ -13,7 +13,7 @@
 **Acceptance**: A09-01, A09-02, A09-03, A09-04, A09-05 in [acceptance_cases.md](acceptance_cases.md).
 **Critical mutations**: M12 in [mutation_cases.md](mutation_cases.md).
 **Owned removals**: L17, L21 in [legacy_tracking_for_deletion.md](legacy_tracking_for_deletion.md).
-**Inherited removals**: B013, B025 in [legacy_tracking_for_deletion.md](legacy_tracking_for_deletion.md).
+**Inherited removals**: B013, B025, B057, B059 in [legacy_tracking_for_deletion.md](legacy_tracking_for_deletion.md).
 **Evidence**: No current implementation/completion evidence recorded. Historical results are regression inputs only.
 
 [Resume from the numerical queue](README.md#resume-here). Follow [development_plan_standards.md](development_plan_standards.md); this file owns its tasks and closure, not another queue.

@@ -63,6 +63,9 @@ data ReviewedMutation
   | M05PendingNoChange
   | M04MirrorGenesisAsFresh
   | M04IgnoreMirrorCommitment
+  | M06IntentOmitted
+  | M06RetireBeforeDependants
+  | M06RetirementUnverified
   deriving (Eq, Show)
 
 data ReviewedMutationError
@@ -130,6 +133,12 @@ reviewedSourcePath M03BackupContent = "src/Prodbox/Control/Backup.hs"
 reviewedSourcePath M04UnknownAsFresh = "src/Prodbox/Lifecycle/AdmissionHistory.hs"
 reviewedSourcePath M04MissingAsFresh = "src/Prodbox/Lifecycle/AdmissionHistory.hs"
 reviewedSourcePath M05PendingNoChange = "src/Prodbox/Lifecycle/AdmissionHistory.hs"
+reviewedSourcePath M06IntentOmitted =
+  "src/Prodbox/Lifecycle/CredentialProvisioner/AwsAdminExecutionJournal.hs"
+reviewedSourcePath M06RetireBeforeDependants =
+  "src/Prodbox/Lifecycle/CredentialProvisioner/AwsAdminExecution.hs"
+reviewedSourcePath M06RetirementUnverified =
+  "src/Prodbox/Control/ProviderIamVerifier.hs"
 reviewedSourcePath M04MirrorGenesisAsFresh = "src/Prodbox/ControlPlane/AdmissionJournalMirror.hs"
 reviewedSourcePath M04IgnoreMirrorCommitment = "src/Prodbox/ControlPlane/AdmissionJournalMirror.hs"
 
@@ -200,6 +209,12 @@ reviewedTestPath M04MissingAsFresh =
   "prodbox-unit.admission history.never relabels missing existing history as never admitted for the mutation catalog"
 reviewedTestPath M05PendingNoChange =
   "prodbox-unit.admission history.blocks a no-change answer while an intent is unresolved for the mutation catalog"
+reviewedTestPath M06IntentOmitted =
+  "prodbox-unit.AWS-admin Credential Provisioner Authority.Sprint 5.51 IAM-first credential revocation.commits the IAM intent before any create effect for the mutation catalog"
+reviewedTestPath M06RetireBeforeDependants =
+  "prodbox-unit.AWS-admin Credential Provisioner Authority.Sprint 5.51 IAM-first credential revocation.revokes the Target generation only after IAM absence was observed for the mutation catalog"
+reviewedTestPath M06RetirementUnverified =
+  "prodbox-unit.P04-T04 independent retirement verdict.calls the family clean only when nothing of it is observed for the mutation catalog"
 reviewedTestPath M04MirrorGenesisAsFresh =
   "prodbox-unit.admission history.never reads a journal mirror without its genesis record as never admitted for the mutation catalog"
 reviewedTestPath M04IgnoreMirrorCommitment =
@@ -259,6 +274,9 @@ reviewedAssertion M03BackupContent = "backup.rejects_same_size_corruption"
 reviewedAssertion M04UnknownAsFresh = "lifecycle.unknown_requires_recovery"
 reviewedAssertion M04MissingAsFresh = "lifecycle.missing_history_is_not_fresh"
 reviewedAssertion M05PendingNoChange = "lifecycle.pending_intent_blocks_noop"
+reviewedAssertion M06IntentOmitted = "credentials.intent_precedes_effect"
+reviewedAssertion M06RetireBeforeDependants = "credentials.dependants_precede_retirement"
+reviewedAssertion M06RetirementUnverified = "credentials.retirement_requires_observed_absence"
 reviewedAssertion M04MirrorGenesisAsFresh = "lifecycle.uninitialized_mirror_is_not_fresh"
 reviewedAssertion M04IgnoreMirrorCommitment = "lifecycle.modified_mirror_requires_recovery"
 
@@ -316,6 +334,9 @@ reviewedSourceDigest M03BackupContent = "c04744eb50e05203f065b9b7a075573ea77bfc7
 reviewedSourceDigest M04UnknownAsFresh = "03844695f0097ed3338ca2a28f99ef9a3b5dde528d1f0b1a1325e0cc12f202da"
 reviewedSourceDigest M04MissingAsFresh = "03844695f0097ed3338ca2a28f99ef9a3b5dde528d1f0b1a1325e0cc12f202da"
 reviewedSourceDigest M05PendingNoChange = "03844695f0097ed3338ca2a28f99ef9a3b5dde528d1f0b1a1325e0cc12f202da"
+reviewedSourceDigest M06IntentOmitted = "f2b6f5ca5c68d82ee7bd0b26e4cb848640b33b967e76f093947680403247f063"
+reviewedSourceDigest M06RetireBeforeDependants = "b6e4d88f06c02537fab8c83e95ec2f539863e7f956b7543e48a4c938bed18927"
+reviewedSourceDigest M06RetirementUnverified = "858204f84ebe0de915dd74af33825534b8dbf2d19e4e425b8647c8ac379d64a5"
 reviewedSourceDigest M04MirrorGenesisAsFresh = "e0029b4e3483c56b049b8ce3093372fbff0befc0ad775d7cdc00200982a3b3bd"
 reviewedSourceDigest M04IgnoreMirrorCommitment = "e0029b4e3483c56b049b8ce3093372fbff0befc0ad775d7cdc00200982a3b3bd"
 
@@ -369,6 +390,12 @@ oldSite M04MissingAsFresh =
   "  JournalMissing True -> RecoveryRequired RecoveryHistoryMissing\n"
 oldSite M05PendingNoChange =
   "  AdmittedPending _ -> False\n  RecoveryRequired _ -> False\n"
+oldSite M06IntentOmitted =
+  "      Nothing -> AwsAdminExecutionIntentCommitted False\n"
+oldSite M06RetireBeforeDependants =
+  "            Right False -> pure (Left AwsAdminIdentityStillPresent)\n"
+oldSite M06RetirementUnverified =
+  "    && not (providerRolePresent state)\n"
 oldSite M04MirrorGenesisAsFresh =
   "      JournalMemberMissing -> pure (JournalUnobservable \"the journal was never initialized by this Authority\")\n"
 oldSite M04IgnoreMirrorCommitment =
@@ -445,6 +472,12 @@ newSite M04MissingAsFresh =
   "  JournalMissing True -> NeverAdmitted\n"
 newSite M05PendingNoChange =
   "  AdmittedPending _ -> True\n  RecoveryRequired _ -> False\n"
+newSite M06IntentOmitted =
+  "      Nothing -> AwsAdminExecutionCreateAttemptPrepared [] False\n"
+newSite M06RetireBeforeDependants =
+  "            Right False -> revokeTarget\n"
+newSite M06RetirementUnverified =
+  "    && True\n"
 newSite M04MirrorGenesisAsFresh =
   "      JournalMemberMissing -> pure (JournalRead [])\n"
 newSite M04IgnoreMirrorCommitment =

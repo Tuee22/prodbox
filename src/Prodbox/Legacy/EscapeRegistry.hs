@@ -54,13 +54,7 @@ import System.FilePath (normalise)
 -- | The governed escape categories. Closed and exhaustive: a new escape kind must add
 -- a constructor here (and a registry entry) rather than slip in untyped.
 data EscapeCategory
-  = -- | The @aws@ CLI subprocess (and its per-operation temp-file bodies) under
-    -- every Model-B object-store operation. Sprint @1.66@ landed the native SigV4
-    -- replacement ("Prodbox.Minio.ObjectStoreNative"); the subprocess path
-    -- remains the default config-selectable rollback until native live-MinIO
-    -- parity is proven, then it is deleted through the ledger.
-    AwsCliObjectStoreSubprocess
-  | -- | The general-purpose Tier-0 @aws.*@ aggregate and the legacy host reader
+  = -- | The general-purpose Tier-0 @aws.*@ aggregate and the legacy host reader
     -- family that still represent the registered Lifecycle-provider identity
     -- outside its fenced Provider-Worker ownership.
     Tier0GenericAwsCredentialAggregate
@@ -94,7 +88,6 @@ data LegacyEscapeSite = LegacyEscapeSite
 escapeCategoryLabel :: EscapeCategory -> String
 escapeCategoryLabel category =
   case category of
-    AwsCliObjectStoreSubprocess -> "aws CLI subprocess object-store site"
     Tier0GenericAwsCredentialAggregate ->
       "generic Tier-0 aws.* Lifecycle-provider credential aggregate/reader"
     HostDirectMinioTransport -> "host-direct MinIO transport"
@@ -107,19 +100,6 @@ escapeCategoryLabel category =
 registeredLegacyEscapeSites :: [LegacyEscapeSite]
 registeredLegacyEscapeSites =
   [ LegacyEscapeSite
-      { escapeSiteMarker = "aws-cli-object-store-subprocess"
-      , escapeSiteCategory = AwsCliObjectStoreSubprocess
-      , escapeSiteFile = "src/Prodbox/Minio/ObjectStore.hs"
-      , escapeSiteDescription =
-          "The Model-B object-store get/put/conditional-put/list/head/create/"
-            ++ "delete operations shell out to the aws CLI s3api verbs with "
-            ++ "per-operation temp-file bodies."
-      , escapeSiteRemovalOwner = "1.66"
-      , escapeSiteDeletionCondition =
-          "Native SigV4 object-store parity is proven against live MinIO and "
-            ++ "the config-selectable rollback is withdrawn."
-      }
-  , LegacyEscapeSite
       { escapeSiteMarker = "tier0-generic-aws-credential-aggregate"
       , escapeSiteCategory = Tier0GenericAwsCredentialAggregate
       , escapeSiteFile = "src/Prodbox/Settings.hs"
@@ -164,10 +144,11 @@ registeredLegacyEscapeSites =
       , escapeSiteDescription =
           "Host-direct MinIO transport retained as an operational recovery "
             ++ "path beside the retained Authority's own object-store seam."
-      , escapeSiteRemovalOwner = "4.50"
+      , escapeSiteRemovalOwner = "L18"
       , escapeSiteDeletionCondition =
-          "The dedicated config and object-store services own every read and "
-            ++ "write, and the host-direct recovery path is withdrawn."
+          "Same-identity migration and disposition of every original-install "
+            ++ "obligation (ledger row L18, Phase 10); until then this fenced "
+            ++ "lane is reachable only from the original-install commands."
       }
   , LegacyEscapeSite
       { escapeSiteMarker = "bespoke-cascade-executor"
@@ -218,15 +199,6 @@ data EscapeCoverageRule = EscapeCoverageRule
 escapeCoverageRules :: [EscapeCoverageRule]
 escapeCoverageRules =
   [ EscapeCoverageRule
-      { coverageRuleCategory = AwsCliObjectStoreSubprocess
-      , coverageRuleSymbol = "ObjectStoreSubprocess"
-      , coverageRuleSites =
-          [ "src/Prodbox/Minio/ObjectStore.hs"
-          , "src/Prodbox/Minio/ObjectStoreTypes.hs"
-          ]
-      , coverageRuleLedgerRow = "aws CLI object-store backend selection"
-      }
-  , EscapeCoverageRule
       { coverageRuleCategory = Tier0GenericAwsCredentialAggregate
       , coverageRuleSymbol = "operationalAwsCredentialsRef"
       , coverageRuleSites = ["src/Prodbox/Settings.hs"]

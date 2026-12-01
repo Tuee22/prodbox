@@ -47,6 +47,7 @@ module Prodbox.Lifecycle.CredentialProvisioner.ProductionIam
   , openProductionIamSession
   , openProductionIamSessionWithSender
   , ensureProductionIamPrerequisites
+  , ensureProductionIamPrerequisitesWith
   , observeProductionAccessKeyInventory
   , deleteProductionAccessKey
   , createProductionAccessKey
@@ -714,7 +715,13 @@ openProductionIamSessionWithSender iamProgram credentials sender = do
 
 ensureProductionIamPrerequisites
   :: ProductionIamSession -> IO (Either ProductionIamError ())
-ensureProductionIamPrerequisites session = do
+ensureProductionIamPrerequisites = ensureProductionIamPrerequisitesWith (threadDelay roleCreationPauseMicros)
+
+-- | The same, with the pause between role-creation retries supplied, so a test
+-- reproduces the refusal without waiting for it.
+ensureProductionIamPrerequisitesWith
+  :: IO () -> ProductionIamSession -> IO (Either ProductionIamError ())
+ensureProductionIamPrerequisitesWith pause session = do
   bucketResult <- ensureProgramBucket session
   case bucketResult of
     Left err -> pure (Left err)
@@ -722,10 +729,21 @@ ensureProductionIamPrerequisites session = do
       userResult <- ensureUserPolicyAndTags session
       case userResult of
         Left err -> pure (Left err)
-        Right () -> ensureProgramRole session
+        Right () -> ensureProgramRole pause session
 
-ensureProgramRole :: ProductionIamSession -> IO (Either ProductionIamError ())
-ensureProgramRole session = case internalCredentialIamRole (productionIamProgram session) of
+-- | IAM validates a trust policy's principal against its own replicated state,
+-- so a role created moments after its user can be refused
+-- @MalformedPolicyDocument@ until the user is visible. The refusal is retried
+-- for a bounded time; a policy that stays malformed still fails with the same
+-- error.
+roleCreationAttempts :: Int
+roleCreationAttempts = 10
+
+roleCreationPauseMicros :: Int
+roleCreationPauseMicros = 3000000
+
+ensureProgramRole :: IO () -> ProductionIamSession -> IO (Either ProductionIamError ())
+ensureProgramRole pause session = case internalCredentialIamRole (productionIamProgram session) of
   Nothing -> pure (Right ())
   Just role -> do
     roleResult <- ensureRole role
@@ -740,13 +758,20 @@ ensureProgramRole session = case internalCredentialIamRole (productionIamProgram
       Left err -> pure (Left (awsFailure "observe Lifecycle-provider role" err))
       Right IamRoleAbsent -> do
         created <-
-          createRole client (programRoleName role) (programRoleTrustPolicy role)
+          createRoleRetrying roleCreationAttempts (programRoleName role) (programRoleTrustPolicy role)
         case created of
           Left err
             | not (isEntityAlreadyExists err) ->
                 pure (Left (awsFailure "create Lifecycle-provider role" err))
           _ -> reconcileTrust role
       Right IamRolePresent {} -> reconcileTrust role
+  createRoleRetrying remaining name trust = do
+    attempted <- createRole client name trust
+    case attempted of
+      Left err
+        | isMalformedPolicyDocument err && remaining > 1 ->
+            pause >> createRoleRetrying (remaining - 1) name trust
+      _ -> pure attempted
   reconcileTrust role = do
     updated <-
       updateAssumeRolePolicy
@@ -1501,6 +1526,11 @@ validateField label maximumLength validCharacter raw =
         || Text.any (not . validCharacter) value
         then Left (ProductionIamFieldInvalid (label <> " is invalid"))
         else Right value
+
+isMalformedPolicyDocument :: AwsClientError -> Bool
+isMalformedPolicyDocument err = case err of
+  AwsServiceError fault -> awsFaultCode fault == "MalformedPolicyDocument"
+  _ -> False
 
 isEntityAlreadyExists :: AwsClientError -> Bool
 isEntityAlreadyExists err = case err of

@@ -201,6 +201,15 @@ Disposition `Preserved` retains capability with the common context/engine. `Repl
 | C175 | `prodbox admin vault rotate-unlock-bundle` | `prodbox admin vault rotate-unlock-bundle` | Preserved | 3 | Maintenance | `--verbose`, `--version`, `--generation`, `--operation-id`, `--config` | `--generation`, `--operation-id` |
 | C176 | `prodbox admin vault rotate-transit-key` | `prodbox admin vault rotate-transit-key KEY` | Preserved | 3 | Maintenance | `--verbose`, `--version`, `--generation`, `--operation-id`, `--config` | `--generation`, `--operation-id` |
 | C177 | `prodbox admin vault reset-ambiguous-initialization` | `prodbox admin vault reset-ambiguous-initialization` | Preserved | 3 | Maintenance | `--verbose`, `--version`, `--generation`, `--operation-id`, `--yes`, `--config` | `--generation`, `--operation-id`, `--yes` |
+| C178 | `prodbox admin aws credentials status` | `prodbox admin aws credentials status` | Preserved | 4 | Maintenance | `--verbose`, `--version`, `--config` | — |
+| C179 | `prodbox admin services list` | `prodbox admin services list` | Preserved | 6 | Maintenance | `--verbose`, `--version`, `--config` | — |
+| C180 | `prodbox admin services status` | `prodbox admin services status` | Preserved | 6 | Maintenance | `--verbose`, `--version`, `--config` | — |
+| C181 | `prodbox admin services logs` | `prodbox admin services logs` | Preserved | 6 | Maintenance | `--verbose`, `--version`, `--tail`, `--config` | — |
+| C182 | `prodbox admin aws credentials verify` | `prodbox admin aws credentials verify` | Preserved | 4 | Maintenance | `--verbose`, `--version`, `--config` | — |
+| C183 | `prodbox control target-agent-deploy` | `prodbox control target-agent-deploy` | Preserved | 4 | Operator | `--verbose`, `--version`, `--config` | — |
+| C184 | `prodbox control authority-backup-deploy` | `prodbox control authority-backup-deploy` | Preserved | 4 | Operator | `--verbose`, `--version`, `--config` | — |
+| C185 | `prodbox admin aws credentials reconcile` | `prodbox admin aws credentials reconcile` | Preserved | 4 | Maintenance | `--verbose`, `--version`, `--config` | — |
+| C186 | `prodbox admin aws credentials revoke` | `prodbox admin aws credentials revoke` | Preserved | 4 | Maintenance | `--verbose`, `--version`, `--config` | — |
 
 ## Option disposition
 

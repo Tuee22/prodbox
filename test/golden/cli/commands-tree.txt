@@ -1,4 +1,23 @@
 prodbox
+  admin
+    aws
+      credentials
+        status
+        verify
+        reconcile
+        revoke
+    services
+      list
+      status
+      logs
+    vault
+      status
+      rotate-unlock-bundle
+      rotate-transit-key
+      reset-ambiguous-initialization
+      pki
+        status
+        issue-test-cert
   admin-action
     run
   aws
@@ -90,6 +109,8 @@ prodbox
     broker-baseline
     lifecycle-status
     authority-deploy
+    target-agent-deploy
+    authority-backup-deploy
     backup
     restore
     delete
@@ -98,6 +119,15 @@ prodbox
     inspect-node-archive
     inspect-image-attempt
   delete
+  status
+  plan
+    reconcile
+    delete
+  operations
+    list
+    show
+    resume
+    cancel
   config
     setup
     show

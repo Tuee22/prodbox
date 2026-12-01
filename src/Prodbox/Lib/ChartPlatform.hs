@@ -24,6 +24,7 @@ module Prodbox.Lib.ChartPlatform
   , kubernetesApiEgressChartNames
   , recoveryObserverRbacChartNames
   , readKubernetesApiEgressCoordinate
+  , readKubernetesApiEgressCoordinateAt
   , parseKubernetesApiEgressCoordinate
   , classifyPublicEdgePreserve
   , classifyPublicEdgeTlsRetainResponse
@@ -72,6 +73,7 @@ module Prodbox.Lib.ChartPlatform
   , valuesForLifecycleAuthorityWithRpcBirth
   , valuesForProviderWorker
   , valuesForAuthorityBackup
+  , valuesForAuthorityBackupAt
   , valuesForTlsRetention
   , valuesForTargetSecretAgent
   )
@@ -3290,6 +3292,19 @@ valuesForAuthorityBackup
   -> Either String Value
 valuesForAuthorityBackup settings clusterId namespace rootChart maybeRuntimeImage = do
   (bucket, region) <- dedicatedAdapterBackend settings
+  valuesForAuthorityBackupAt bucket region clusterId namespace rootChart maybeRuntimeImage
+
+-- | The same values from an explicit backend (bucket and region), for a kind
+-- scope that takes them from its fixture and not from home settings.
+valuesForAuthorityBackupAt
+  :: Text.Text
+  -> Text.Text
+  -> Text.Text
+  -> String
+  -> String
+  -> Maybe ResolvedCustomImage
+  -> Either String Value
+valuesForAuthorityBackupAt bucket region clusterId namespace rootChart maybeRuntimeImage = do
   let prefix = "authority-backup-store/" <> Text.strip clusterId
   valuesForControlPlaneRole
     RpcBirthConfigLegacy
@@ -4699,9 +4714,20 @@ kubernetesApiEgressValues coordinate =
 
 -- | Observe the Kubernetes API egress coordinate from @endpoints/kubernetes@.
 readKubernetesApiEgressCoordinate :: IO (Either String KubernetesApiEgressCoordinate)
-readKubernetesApiEgressCoordinate = do
+readKubernetesApiEgressCoordinate = readKubernetesApiEgressCoordinateWith Nothing
+
+-- | The same observation through a caller-supplied, already scope-bound kubectl
+-- environment (a kind scope's control kubeconfig), never the ambient one.
+readKubernetesApiEgressCoordinateAt
+  :: [(String, String)] -> IO (Either String KubernetesApiEgressCoordinate)
+readKubernetesApiEgressCoordinateAt environment = readKubernetesApiEgressCoordinateWith (Just environment)
+
+readKubernetesApiEgressCoordinateWith
+  :: Maybe [(String, String)] -> IO (Either String KubernetesApiEgressCoordinate)
+readKubernetesApiEgressCoordinateWith environment = do
   observed <-
-    runCaptured
+    runCapturedIn
+      environment
       "kubectl get kubernetes API Endpoints address and port"
       "kubectl"
       [ "get"
@@ -5694,13 +5720,17 @@ repairStorageHostDir path = do
                 Right () -> runCommandExpectSuccess "sudo chmod" "sudo" ["chmod", "0777", path]
 
 runCaptured :: String -> FilePath -> [String] -> IO (Either String ProcessOutput)
-runCaptured action subprocessPath args = do
+runCaptured = runCapturedIn Nothing
+
+runCapturedIn
+  :: Maybe [(String, String)] -> String -> FilePath -> [String] -> IO (Either String ProcessOutput)
+runCapturedIn environment action subprocessPath args = do
   result <-
     captureSubprocessResult
       Subprocess
         { subprocessPath = subprocessPath
         , subprocessArguments = args
-        , subprocessEnvironment = Nothing
+        , subprocessEnvironment = environment
         , subprocessWorkingDirectory = Nothing
         }
   pure $ case result of

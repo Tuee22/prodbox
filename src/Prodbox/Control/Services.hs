@@ -35,10 +35,17 @@ import Data.Aeson.Types qualified as AesonTypes
 import Data.ByteString qualified as ByteString
 import Data.ByteString.Char8 qualified as ByteString8
 import Data.ByteString.Lazy qualified as LazyByteString
+import Data.ByteString.Lazy.Char8 qualified as LazyByteString8
 import Data.List (isInfixOf)
 import Data.Text qualified as Text
 import GHC.Clock (getMonotonicTimeNSec)
 import Prodbox.Aws.SigV4 (hexSha256)
+import Prodbox.Bootstrap.VaultManagementPod
+  ( vaultDigest
+  , vaultManagementPodManifest
+  , vaultReference
+  , vaultTagged
+  )
 import Prodbox.Config.BootstrapProjection
   ( BootstrapProjection
   , bootstrapRootGeneration
@@ -118,11 +125,6 @@ renderServicesOutcome (ServicesOutcome steps) =
       | step <- steps
       ]
   )
-
-vaultReference, vaultDigest, vaultTagged :: String
-vaultReference = "docker.io/hashicorp/vault"
-vaultDigest = "sha256:8f1ba670da547c6af67be55609bd285c3ee3d8b73f88021adbfc43c82ca409e8"
-vaultTagged = vaultReference ++ ":1.18.3"
 
 mcReference :: String
 mcReference = "docker.io/prodbox/mc-bootstrap:RELEASE.2024-11-21T17-21-54Z-source-v1"
@@ -748,26 +750,7 @@ servicesManifest =
       , "    - {name: MINIO_READER_USER, valueFrom: {secretKeyRef: {name: minio-unlock-reader-credential, key: user}}}"
       , "    - {name: MINIO_READER_PASSWORD, valueFrom: {secretKeyRef: {name: minio-unlock-reader-credential, key: password}}}"
       , "---"
-      , "apiVersion: v1"
-      , "kind: Pod"
-      , "metadata: {name: vault, namespace: "
-          ++ managementNamespace
-          ++ ", labels: {prodbox.io/plane: management, app: vault}}"
-      , "spec:"
-      , "  serviceAccountName: vault"
-      , "  securityContext: {runAsUser: 1000, runAsGroup: 1000}"
-      , "  containers:"
-      , "  - name: vault"
-      , "    image: " ++ vaultTagged
-      , "    imagePullPolicy: Never"
-      , "    command: [vault, server, -config=/vault/config/vault.hcl]"
-      , "    resources: {requests: {cpu: 100m, memory: 128Mi}, limits: {cpu: \"1\", memory: 512Mi}}"
-      , "    env: [{name: HOME, value: /tmp}]"
-      , "    volumeMounts: [{name: data, mountPath: /vault/file}, {name: config, mountPath: /vault/config}]"
-      , "    readinessProbe: {httpGet: {path: \"/v1/sys/health?standbyok=true&sealedcode=204&uninitcode=204\", port: 8200}, periodSeconds: 2}"
-      , "  volumes:"
-      , "  - {name: data, hostPath: {path: /var/lib/prodbox/vault-data, type: Directory}}"
-      , "  - {name: config, configMap: {name: vault-config}}"
+      , LazyByteString8.unpack (Aeson.encode vaultManagementPodManifest)
       ]
 
 -- | Direct, read-only component status for @control status@: Vault's

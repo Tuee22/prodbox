@@ -868,9 +868,9 @@ data LeaseRefusal
   | LeaseAuthorityUnobservable !Text
   | -- | The authority object-store endpoint was transiently unreachable (a
     -- not-yet-ready port-forward / NodePort), distinct from a genuine
-    -- authority-loss: it is retryable within the lease readiness budget and the
-    -- bounded-runner monitor keeps the gate closed while retrying (see
-    -- 'Prodbox.Lifecycle.LeaseRuntime').  Every other refusal stays terminal.
+    -- authority-loss: it is retryable within the lease readiness budget, with
+    -- the gate kept closed while retrying (the host-driven runner that did the
+    -- retrying was retired, ledger row B029).  Every other refusal stays terminal.
     LeaseAuthorityEndpointUnready !Text
   | LeaseCoordinateMismatch !Text !Text
   | LeaseKeyMismatch !LeaseKey !LeaseKey

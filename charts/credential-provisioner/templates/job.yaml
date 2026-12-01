@@ -61,6 +61,7 @@ spec:
       serviceAccountName: {{ include "credential-provisioner.serviceAccount" . }}
       automountServiceAccountToken: false
       restartPolicy: Never
+      terminationGracePeriodSeconds: 0
       securityContext:
         runAsNonRoot: true
         runAsUser: 65532

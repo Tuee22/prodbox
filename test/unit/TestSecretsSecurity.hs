@@ -38,6 +38,11 @@ testSecretsSecuritySuite = describe "Sprint 5.53 private harness fixture boundar
   it "keeps a missing fixture distinct from a refused fixture" $
     withSystemTempDirectory "prodbox-secret-file" $ \root ->
       loadTestSecrets root `shouldReturn` Nothing
+  it "withholds a Dhall error's quoted source when decoding fails" $
+    withFixture $ \root -> do
+      writeFile (testSecretsPath root) "{ vault_operator_password = \"leaked-sentinel-value\" , bad = }"
+      setFileMode (testSecretsPath root) 0o600
+      loadTestSecrets root >>= expectWithheldDecodeFailure
   mapM_ privateModeCase [0o400, 0o600, 0o700]
   mapM_ exposedModeCase [0o644, 0o640, 0o604, 0o601, 0o660]
   it "refuses an otherwise private file owned by another effective identity" $
@@ -127,6 +132,13 @@ withFixture body = withSystemTempDirectory "prodbox-secret-file" $ \root -> do
     "let TestSecrets = ./test-secrets-types.dhall in TestSecrets.default"
   setFileMode (testSecretsPath root) 0o600
   body root
+
+expectWithheldDecodeFailure :: Maybe (Either String value) -> Expectation
+expectWithheldDecodeFailure result = case result of
+  Just (Left detail) -> do
+    detail `shouldContain` "failed to decode test-secrets.dhall"
+    detail `shouldNotContain` "leaked-sentinel-value"
+  _ -> expectationFailure "expected a decode failure"
 
 shouldRefuse :: Maybe (Either String value) -> Expectation
 shouldRefuse result = case result of

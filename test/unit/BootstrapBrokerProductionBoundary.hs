@@ -733,6 +733,19 @@ bootstrapBrokerProductionBoundarySuite = do
       decide (bodyFor (fenceAtGeneration 6)) `shouldBe` Right "rv-123"
       decide (bodyFor (fenceAtGeneration 8)) `shouldSatisfy` isLeft
       decide (bodyFor (fenceAtStorageGeneration "vault-pv-generation-b" 6)) `shouldSatisfy` isLeft
+      -- The reset handoff: once the other generation's Lease is positively
+      -- expired (a later wall clock than its 300 s TTL) it may be replaced by
+      -- the successor's fence, and still not while it is live.
+      let decideLater =
+            bootstrapLeaseReplacementResourceVersion
+              namespace
+              (monotonicInstantFromMicros 100)
+              (addUTCTime 400 wallNow)
+              canonicalFence
+          otherGeneration = fenceAtStorageGeneration "vault-pv-generation-b" 6
+      decideLater (bodyFor otherGeneration) `shouldBe` Right "rv-123"
+      decideLater (bodyFor (fenceAtStorageGeneration "vault-pv-generation-b" 8)) `shouldBe` Right "rv-123"
+      decideLater (bodyFor alternateFence) `shouldSatisfy` isLeft
       decide (bodyFor alternateFence) `shouldSatisfy` isLeft
       decide ByteString.empty `shouldSatisfy` isLeft
       decide

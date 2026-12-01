@@ -23,6 +23,12 @@ module Prodbox.Bootstrap.Broker.KubernetesWorker
   , controllerImageObservationDetail
   , VaultStorageIdentity
   , renderVaultStorageIdentity
+  , VaultWorkloadShape (..)
+  , vaultWorkloadShapeFromAddress
+  , vaultBarePodIdentityFromResponse
+  , vaultResetPodManifest
+  , validateResetPod
+  , vaultStorageIdentityNode
   , VaultStorageResetFailure (..)
   , renderVaultStorageResetFailure
   , vaultScaleDesiredReplicasFromResponse
@@ -84,6 +90,7 @@ import Data.Aeson
   , (.:?)
   , (.=)
   )
+import Data.Aeson.Key (Key)
 import Data.ByteString (ByteString)
 import Data.ByteString qualified as ByteString
 import Data.Char (isAscii, isAsciiLower, isControl, isDigit, isSpace)
@@ -210,8 +217,14 @@ import Prodbox.Bootstrap.Broker.Types
   , resetReplacementPristine
   , rootInitStorageGeneration
   )
+import Prodbox.Bootstrap.VaultManagementPod
+  ( vaultManagementDataHostPath
+  , vaultManagementPodManifest
+  , vaultManagementPodName
+  )
 import Prodbox.Capacity.Config qualified as Capacity
 import Prodbox.Capacity.Render qualified as CapacityRender
+import Prodbox.Control.ManagementPolicy (managementNamespace)
 import Prodbox.ControlPlane.AuthorityClock (operationDeadlineMicros)
 import Prodbox.ControlPlane.Deadline
   ( Deadline
@@ -368,8 +381,9 @@ maximumKubernetesRequestMicros :: Natural
 maximumKubernetesRequestMicros = 5 * 1000 * 1000
 
 productionKubernetesWorkerBoundary
-  :: IO (Either String KubernetesWorkerBoundary)
-productionKubernetesWorkerBoundary = do
+  :: VaultWorkloadShape
+  -> IO (Either String KubernetesWorkerBoundary)
+productionKubernetesWorkerBoundary shape = do
   namespaceResult <- readProjectedNamespace
   managerResult <- inClusterManager
   pure $ do
@@ -604,10 +618,43 @@ productionKubernetesWorkerBoundary = do
               Left detail -> Left detail
               Right (code, body) -> workerRequestFromSelfResponse namespace operation code body
         , kubernetesObserveVaultStorageIdentity =
-            observeVaultStorageIdentity manager
+            observeVaultStorageIdentity shape manager
         , kubernetesResetVaultStorage =
-            resetVaultStorage manager namespace
+            resetVaultStorage shape manager namespace
         }
+
+-- | Which workload owns Vault's storage. The audited reset's effect depends on
+-- it: the RKE2-era shape is a StatefulSet over a PVC, the retained-kind shape is
+-- a bare Pod on a node-local hostPath (see "Prodbox.Bootstrap.VaultManagementPod").
+-- It is derived from the configured Vault address, never probed, so an
+-- unrecognised namespace refuses instead of guessing a destructive target.
+data VaultWorkloadShape
+  = VaultStatefulSetPvc
+  | VaultBarePodHostPath
+  deriving stock (Eq, Show)
+
+vaultWorkloadShapeFromAddress :: Text -> Either String VaultWorkloadShape
+vaultWorkloadShapeFromAddress address =
+  case Text.splitOn "." host of
+    (_service : namespace : _)
+      | namespace == vaultWorkloadNamespace -> Right VaultStatefulSetPvc
+      | namespace == Text.pack managementNamespace -> Right VaultBarePodHostPath
+    _ -> Left "the Vault address names no supported Vault workload namespace"
+ where
+  afterScheme = case Text.splitOn "://" address of
+    [_scheme, rest] -> rest
+    _ -> address
+  host = Text.takeWhile (\c -> c /= ':' && c /= '/') afterScheme
+
+shapeNamespace :: VaultWorkloadShape -> Text
+shapeNamespace shape = case shape of
+  VaultStatefulSetPvc -> vaultWorkloadNamespace
+  VaultBarePodHostPath -> Text.pack managementNamespace
+
+shapePodName :: VaultWorkloadShape -> Text
+shapePodName shape = case shape of
+  VaultStatefulSetPvc -> vaultPodName
+  VaultBarePodHostPath -> vaultManagementPodName
 
 vaultWorkloadNamespace :: Text
 vaultWorkloadNamespace = "vault"
@@ -637,31 +684,37 @@ vaultResetPvcUidAnnotation :: Text
 vaultResetPvcUidAnnotation = "bootstrap.prodbox.dev/reset-pvc-uid"
 
 observeVaultStorageIdentity
-  :: Manager
+  :: VaultWorkloadShape
+  -> Manager
   -> Deadline
   -> IO (Either Text VaultStorageIdentity)
-observeVaultStorageIdentity manager deadline = do
+observeVaultStorageIdentity shape manager deadline = do
   observed <-
     requestKubernetes
       manager
       deadline
       "GET"
-      vaultPvcUrl
+      ( case shape of
+          VaultStatefulSetPvc -> vaultPvcUrl
+          VaultBarePodHostPath -> vaultPodUrl shape
+      )
       Nothing
-  pure $ case observed of
-    Left detail -> Left detail
-    Right (200, body) -> vaultStorageIdentityFromResponse body
-    Right _ -> Left "Vault data PVC identity observation was refused"
+  pure $ case (shape, observed) of
+    (_, Left detail) -> Left detail
+    (VaultStatefulSetPvc, Right (200, body)) -> vaultStorageIdentityFromResponse body
+    (VaultBarePodHostPath, Right (200, body)) -> vaultBarePodIdentityFromResponse body
+    _ -> Left "Vault data storage identity observation was refused"
 
 resetVaultStorage
-  :: Manager
+  :: VaultWorkloadShape
+  -> Manager
   -> Text
   -> Deadline
   -> ArtifactDigest
   -> PristineResetProof
   -> IO (Either VaultStorageResetFailure VaultStorageIdentity)
-resetVaultStorage manager brokerNamespace deadline action proof = do
-  identityResult <- observeVaultStorageIdentity manager deadline
+resetVaultStorage shape manager brokerNamespace deadline action proof = do
+  identityResult <- observeVaultStorageIdentity shape manager deadline
   digestObservation <-
     observeControllerImage
       ControllerObservedForWorkerLaunch
@@ -683,16 +736,17 @@ resetVaultStorage manager brokerNamespace deadline action proof = do
       | not (rootResetIdentityMatches action proof (renderVaultStorageIdentity identity)) ->
           pure (Left VaultResetIdentityChanged)
     (Right identity, Right pullReference) -> do
-      scaledDown <- setVaultScale manager deadline 0
+      scaledDown <- vaultWorkloadDown shape manager deadline
       case scaledDown of
         Left _ -> pure (Left VaultResetScaleDownUnavailable)
         Right () -> do
-          absent <- awaitNamedPodAbsence manager deadline vaultPodUrl
+          absent <- awaitNamedPodAbsence manager deadline (vaultPodUrl shape)
           case absent of
             Left _ -> pure (Left VaultResetVaultPodAbsenceUnavailable)
             Right () -> do
               resetPod <-
                 ensureVaultResetPod
+                  shape
                   manager
                   deadline
                   identity
@@ -705,7 +759,7 @@ resetVaultStorage manager brokerNamespace deadline action proof = do
                     deleteNamedPod
                       manager
                       deadline
-                      vaultResetPodUrl
+                      (vaultResetPodUrl shape)
                       resetPodUid
                   case deleted of
                     Left _ -> pure (Left VaultResetPodDeleteUnavailable)
@@ -714,22 +768,66 @@ resetVaultStorage manager brokerNamespace deadline action proof = do
                         awaitNamedPodAbsence
                           manager
                           deadline
-                          vaultResetPodUrl
+                          (vaultResetPodUrl shape)
                       case resetAbsent of
                         Left _ -> pure (Left VaultResetPodAbsenceUnavailable)
                         Right () -> do
-                          identityReadBack <-
-                            observeVaultStorageIdentity manager deadline
+                          -- The PVC shape re-reads the claim. The bare-Pod shape has
+                          -- no object that outlives the Pod, so its read-back is the
+                          -- reset Pod itself: `validateResetPod` has already required
+                          -- it to run on the identity's node over exactly the
+                          -- identity's hostPath and to have Succeeded with exit 0.
+                          identityReadBack <- case shape of
+                            VaultStatefulSetPvc ->
+                              observeVaultStorageIdentity shape manager deadline
+                            VaultBarePodHostPath -> pure (Right identity)
                           case identityReadBack of
                             Right observedIdentity
                               | observedIdentity == identity -> do
-                                  scaledUp <- setVaultScale manager deadline 1
+                                  scaledUp <- vaultWorkloadUp shape manager deadline
                                   pure $ case scaledUp of
                                     Left _ -> Left VaultResetScaleUpUnavailable
                                     Right () -> Right identity
                             Right _ ->
                               pure (Left VaultResetIdentityChanged)
                             Left _ -> pure (Left VaultResetIdentityReadBackUnavailable)
+
+-- | Take Vault's workload down: scale the StatefulSet to zero, or delete the
+-- bare Pod under a UID precondition (an already-absent Pod is the goal state).
+vaultWorkloadDown
+  :: VaultWorkloadShape -> Manager -> Deadline -> IO (Either Text ())
+vaultWorkloadDown shape manager deadline = case shape of
+  VaultStatefulSetPvc -> setVaultScale manager deadline 0
+  VaultBarePodHostPath -> do
+    observed <- requestKubernetes manager deadline "GET" (vaultPodUrl shape) Nothing
+    case observed of
+      Left detail -> pure (Left detail)
+      Right (404, _) -> pure (Right ())
+      Right (200, body) -> case vaultBarePodWire body of
+        Left detail -> pure (Left detail)
+        Right wire -> deleteNamedPod manager deadline (vaultPodUrl shape) (barePodUid wire)
+      Right _ -> pure (Left "Vault Pod observation was refused")
+
+-- | Bring Vault's workload back. The bare Pod is recreated from the one manifest
+-- the host's service reconcile also applies; an existing Pod (409) means an
+-- earlier attempt already recreated it.
+vaultWorkloadUp
+  :: VaultWorkloadShape -> Manager -> Deadline -> IO (Either Text ())
+vaultWorkloadUp shape manager deadline = case shape of
+  VaultStatefulSetPvc -> setVaultScale manager deadline 1
+  VaultBarePodHostPath -> do
+    created <-
+      requestKubernetes
+        manager
+        deadline
+        "POST"
+        (vaultPodsUrl shape)
+        (Just vaultManagementPodManifest)
+    pure $ case created of
+      Left detail -> Left detail
+      Right (201, _) -> Right ()
+      Right (409, _) -> Right ()
+      Right _ -> Left "Vault Pod recreation was refused"
 
 observeControllerImage
   :: ControllerSelfObservationScope
@@ -786,26 +884,27 @@ setVaultScale manager deadline replicas = do
     Right _ -> pure (Left "Vault StatefulSet scale observation was refused")
 
 ensureVaultResetPod
-  :: Manager
+  :: VaultWorkloadShape
+  -> Manager
   -> Deadline
   -> VaultStorageIdentity
   -> WorkerImagePullReference
   -> PristineResetProof
   -> IO (Either VaultStorageResetFailure Text)
-ensureVaultResetPod manager deadline identity pullReference proof = do
+ensureVaultResetPod shape manager deadline identity pullReference proof = do
   created <-
     requestKubernetes
       manager
       deadline
       "POST"
-      vaultPodsUrl
-      (Just (vaultResetPodManifest identity pullReference proof))
+      (vaultPodsUrl shape)
+      (Just (vaultResetPodManifest shape identity pullReference proof))
   case created of
     Left _ -> pure (Left VaultResetPodCreateUnavailable)
     Right (201, body) -> awaitResetPod body
     Right (409, _) -> do
       observed <-
-        requestKubernetes manager deadline "GET" vaultResetPodUrl Nothing
+        requestKubernetes manager deadline "GET" (vaultResetPodUrl shape) Nothing
       case observed of
         Left _ -> pure (Left VaultResetPodRecoveryUnavailable)
         Right (200, body) -> awaitResetPod body
@@ -813,7 +912,7 @@ ensureVaultResetPod manager deadline identity pullReference proof = do
     Right (status, _) -> pure (Left (VaultResetPodCreateRefused status))
  where
   awaitResetPod initialBody =
-    case validateResetPod identity pullReference proof initialBody of
+    case validateResetPod shape identity pullReference proof initialBody of
       Left _ -> pure (Left VaultResetPodResponseInvalid)
       Right (uid, "Succeeded", Just 0) -> pure (Right uid)
       Right (_, "Failed", _) -> pure (Left VaultResetPodFailed)
@@ -826,7 +925,7 @@ ensureVaultResetPod manager deadline identity pullReference proof = do
       else do
         threadDelay 100000
         observed <-
-          requestKubernetes manager deadline "GET" vaultResetPodUrl Nothing
+          requestKubernetes manager deadline "GET" (vaultResetPodUrl shape) Nothing
         case observed of
           Left _ -> pure (Left VaultResetPodObservationUnavailable)
           Right (200, body) -> awaitResetPod body
@@ -888,66 +987,93 @@ vaultScaleManifest resourceVersion replicas =
     ]
 
 vaultResetPodManifest
-  :: VaultStorageIdentity
+  :: VaultWorkloadShape
+  -> VaultStorageIdentity
   -> WorkerImagePullReference
   -> PristineResetProof
   -> Value
-vaultResetPodManifest identity pullReference proof =
+vaultResetPodManifest shape identity pullReference proof =
   object
     [ "apiVersion" .= ("v1" :: Text)
     , "kind" .= ("Pod" :: Text)
     , "metadata"
         .= object
           [ "name" .= vaultResetPodName
-          , "namespace" .= vaultWorkloadNamespace
+          , "namespace" .= shapeNamespace shape
           , "annotations" .= vaultResetAnnotations identity proof
           ]
     , "spec"
         .= object
-          [ "automountServiceAccountToken" .= False
-          , "restartPolicy" .= ("Never" :: Text)
-          , "terminationGracePeriodSeconds" .= (0 :: Natural)
-          , "containers"
-              .= [ object
-                     [ "name" .= vaultResetContainerName
-                     , "image" .= renderWorkerImagePullReference pullReference
-                     , "imagePullPolicy" .= ("IfNotPresent" :: Text)
-                     , "command" .= (["/bin/sh", "-ec"] :: [Text])
-                     , "args"
-                         .= ( [ "find /vault/data -mindepth 1 -maxdepth 1 -exec rm -rf -- {} +"
-                              ]
-                                :: [Text]
-                            )
-                     , "resources"
-                         .= object
-                           [ "requests"
-                               .= object
-                                 [ "cpu" .= ("100m" :: Text)
-                                 , "memory" .= ("64Mi" :: Text)
-                                 ]
-                           , "limits"
-                               .= object
-                                 [ "cpu" .= ("100m" :: Text)
-                                 , "memory" .= ("64Mi" :: Text)
-                                 ]
-                           ]
-                     , "volumeMounts"
-                         .= [ object
-                                [ "name" .= ("vault-data" :: Text)
-                                , "mountPath" .= ("/vault/data" :: Text)
-                                ]
+          ( resetPodNodePin shape identity
+              ++ [ "automountServiceAccountToken" .= False
+                 , "restartPolicy" .= ("Never" :: Text)
+                 , "terminationGracePeriodSeconds" .= (0 :: Natural)
+                 , "containers"
+                     .= [ object
+                            [ "name" .= vaultResetContainerName
+                            , "image" .= renderWorkerImagePullReference pullReference
+                            , "imagePullPolicy" .= ("IfNotPresent" :: Text)
+                            , "command" .= (["/bin/sh", "-ec"] :: [Text])
+                            , "args"
+                                .= ( [ "find /vault/data -mindepth 1 -maxdepth 1 -exec rm -rf -- {} +"
+                                     ]
+                                       :: [Text]
+                                   )
+                            , "resources"
+                                .= object
+                                  [ "requests"
+                                      .= object
+                                        [ "cpu" .= ("100m" :: Text)
+                                        , "memory" .= ("64Mi" :: Text)
+                                        ]
+                                  , "limits"
+                                      .= object
+                                        [ "cpu" .= ("100m" :: Text)
+                                        , "memory" .= ("64Mi" :: Text)
+                                        ]
+                                  ]
+                            , "volumeMounts"
+                                .= [ object
+                                       [ "name" .= ("vault-data" :: Text)
+                                       , "mountPath" .= ("/vault/data" :: Text)
+                                       ]
+                                   ]
                             ]
-                     ]
+                        ]
+                 , "volumes"
+                     .= [ object
+                            [ "name" .= ("vault-data" :: Text)
+                            , resetVolumeSource shape
+                            ]
+                        ]
                  ]
-          , "volumes"
-              .= [ object
-                     [ "name" .= ("vault-data" :: Text)
-                     , "persistentVolumeClaim"
-                         .= object ["claimName" .= vaultDataPvcName]
-                     ]
-                 ]
-          ]
+          )
     ]
+
+-- | The bare-Pod reset runs on the node that holds the identity's hostPath;
+-- the PVC shape lets the claim place it.
+resetPodNodePin :: VaultWorkloadShape -> VaultStorageIdentity -> [(Key, Value)]
+resetPodNodePin shape identity = case (shape, vaultStorageIdentityNode identity) of
+  (VaultBarePodHostPath, Just node) -> ["nodeName" .= node]
+  _ -> []
+
+resetVolumeSource :: VaultWorkloadShape -> (Key, Value)
+resetVolumeSource shape = case shape of
+  VaultStatefulSetPvc ->
+    "persistentVolumeClaim" .= object ["claimName" .= vaultDataPvcName]
+  VaultBarePodHostPath ->
+    "hostPath"
+      .= object
+        [ "path" .= vaultManagementDataHostPath
+        , "type" .= ("Directory" :: Text)
+        ]
+
+-- | The node recorded in a bare-Pod identity (`hostpath:NODE:PATH`).
+vaultStorageIdentityNode :: VaultStorageIdentity -> Maybe Text
+vaultStorageIdentityNode (VaultStorageIdentity identity) =
+  case Text.splitOn ":" identity of
+    ["hostpath", node, _path] | not (Text.null node) -> Just node
+    _ -> Nothing
 
 vaultResetAnnotations
   :: VaultStorageIdentity -> PristineResetProof -> Map Text Text
@@ -1010,18 +1136,18 @@ vaultPvcUrl =
     ++ "/persistentvolumeclaims/"
     ++ Text.unpack vaultDataPvcName
 
-vaultPodsUrl :: String
-vaultPodsUrl =
+vaultPodsUrl :: VaultWorkloadShape -> String
+vaultPodsUrl shape =
   secretApiBaseUrl
     ++ "/api/v1/namespaces/"
-    ++ Text.unpack vaultWorkloadNamespace
+    ++ Text.unpack (shapeNamespace shape)
     ++ "/pods"
 
-vaultPodUrl :: String
-vaultPodUrl = vaultPodsUrl ++ "/" ++ Text.unpack vaultPodName
+vaultPodUrl :: VaultWorkloadShape -> String
+vaultPodUrl shape = vaultPodsUrl shape ++ "/" ++ Text.unpack (shapePodName shape)
 
-vaultResetPodUrl :: String
-vaultResetPodUrl = vaultPodsUrl ++ "/" ++ Text.unpack vaultResetPodName
+vaultResetPodUrl :: VaultWorkloadShape -> String
+vaultResetPodUrl shape = vaultPodsUrl shape ++ "/" ++ Text.unpack vaultResetPodName
 
 bootstrapLeaseUrl :: Text -> String
 bootstrapLeaseUrl namespace =
@@ -1365,9 +1491,18 @@ bootstrapLeaseReplacementResourceVersion namespace now wallNow fence body = do
  where
   legacyReplacement =
     case bootstrapLeaseFromResponse namespace now wallNow now 200 body of
-      BootstrapLeaseObserved binding _ _
+      -- A storage reset advances the generation, and fence numbers are only
+      -- comparable inside one generation, so the old Lease cannot be compared with
+      -- the successor's. The handoff is permitted only when the old Lease is
+      -- positively expired (no live holder can remain) and the durable store,
+      -- the authority for the fence, has already admitted the new generation's
+      -- fence. The write stays a resource-versioned replacement, so a concurrent
+      -- renewal fails it. A live Lease of another generation still refuses.
+      BootstrapLeaseObserved binding leaseDeadline version
         | bootstrapLeaseStorageGeneration binding /= bootstrapFenceStorageGeneration fence ->
-            Left "Kubernetes Lease storage generation requires an authenticated handoff"
+            if deadlineExpired now leaseDeadline
+              then Right version
+              else Left "Kubernetes Lease storage generation requires an authenticated handoff"
       BootstrapLeaseObserved binding _ version ->
         case compare (bootstrapLeaseFenceGeneration binding) (bootstrapFenceGeneration fence) of
           LT -> Right version
@@ -1974,6 +2109,71 @@ vaultStorageIdentityFromResponse body = do
   firstCreateString (requireBoundedText "metadata.uid" 128 (vaultPvcUid wire))
   Right (VaultStorageIdentity (vaultPvcUid wire))
 
+data VaultBarePodWire = VaultBarePodWire
+  { barePodApiVersion :: !Text
+  , barePodKind :: !Text
+  , barePodName :: !Text
+  , barePodNamespace :: !Text
+  , barePodUid :: !Text
+  , barePodNodeName :: !Text
+  , barePodVolumes :: ![BarePodVolumeWire]
+  }
+
+-- | A Pod volume's name and, when it is a hostPath volume, its path.
+data BarePodVolumeWire = BarePodVolumeWire !Text !(Maybe Text)
+
+instance FromJSON VaultBarePodWire where
+  parseJSON = withObject "Vault Pod" $ \root -> do
+    metadata <- root .: "metadata"
+    spec <- root .: "spec"
+    VaultBarePodWire
+      <$> root .:? "apiVersion" .!= "v1"
+      <*> root .:? "kind" .!= "Pod"
+      <*> metadata .: "name"
+      <*> metadata .: "namespace"
+      <*> metadata .: "uid"
+      <*> spec .:? "nodeName" .!= ""
+      <*> spec .:? "volumes" .!= []
+
+instance FromJSON BarePodVolumeWire where
+  parseJSON = withObject "Vault Pod volume" $ \value -> do
+    name <- value .: "name"
+    host <- value .:? "hostPath"
+    path <- traverse (withObject "Vault Pod hostPath" (.: "path")) host
+    pure (BarePodVolumeWire name path)
+
+vaultBarePodWire :: ByteString -> Either Text VaultBarePodWire
+vaultBarePodWire body = do
+  wire <-
+    either
+      (const (Left "Vault Pod response is invalid"))
+      Right
+      (eitherDecodeStrict' body)
+  requireCreateEqual "apiVersion" "v1" (barePodApiVersion wire)
+  requireCreateEqual "kind" "Pod" (barePodKind wire)
+  requireCreateEqual "metadata.name" vaultManagementPodName (barePodName wire)
+  requireCreateEqual "metadata.namespace" (Text.pack managementNamespace) (barePodNamespace wire)
+  firstCreateString (requireBoundedText "metadata.uid" 128 (barePodUid wire))
+  Right wire
+
+-- | The identity of a bare-Pod Vault's storage: the node it is scheduled on and
+-- the hostPath directory it mounts as its data volume. It deliberately excludes
+-- the Pod's UID, which changes when the reset recreates the Pod.
+vaultBarePodIdentityFromResponse
+  :: ByteString -> Either Text VaultStorageIdentity
+vaultBarePodIdentityFromResponse body = do
+  wire <- vaultBarePodWire body
+  let node = barePodNodeName wire
+  if Text.null node || Text.any (\c -> c == ':' || isSpace c || isControl c) node
+    then Left "Vault Pod is not scheduled on a usable node"
+    else Right ()
+  firstCreateString (requireBoundedText "spec.nodeName" 253 node)
+  case [path | BarePodVolumeWire "data" (Just path) <- barePodVolumes wire] of
+    [path]
+      | path == vaultManagementDataHostPath ->
+          Right (VaultStorageIdentity ("hostpath:" <> node <> ":" <> path))
+    _ -> Left "Vault Pod data volume is not the retained hostPath directory"
+
 data ResetPodWire = ResetPodWire
   { resetPodApiVersion :: !Text
   , resetPodKind :: !Text
@@ -1983,6 +2183,7 @@ data ResetPodWire = ResetPodWire
   , resetPodAnnotations :: !(Map Text Text)
   , resetPodContainers :: ![ResetContainerWire]
   , resetPodVolumes :: ![ResetVolumeWire]
+  , resetPodNodeName :: !(Maybe Text)
   , resetPodPhase :: !Text
   , resetPodContainerStatuses :: ![ContainerStatusWire]
   }
@@ -2008,8 +2209,13 @@ data ResetVolumeMountWire = ResetVolumeMountWire
 
 data ResetVolumeWire = ResetVolumeWire
   { resetVolumeName :: !Text
-  , resetVolumeClaimName :: !Text
+  , resetVolumeWireSource :: !ResetVolumeSourceWire
   }
+  deriving stock (Eq, Show)
+
+data ResetVolumeSourceWire
+  = ResetClaimSource !Text
+  | ResetHostPathSource !Text
   deriving stock (Eq, Show)
 
 instance FromJSON ResetPodWire where
@@ -2026,6 +2232,7 @@ instance FromJSON ResetPodWire where
       <*> metadata .: "annotations"
       <*> spec .: "containers"
       <*> spec .: "volumes"
+      <*> spec .:? "nodeName"
       <*> pure (resetPodStatusPhase status)
       <*> pure (resetPodStatusContainerStatuses status)
 
@@ -2052,18 +2259,25 @@ instance FromJSON ResetVolumeMountWire where
 
 instance FromJSON ResetVolumeWire where
   parseJSON = withObject "Vault reset volume" $ \value -> do
-    claim <- value .: "persistentVolumeClaim"
-    ResetVolumeWire
-      <$> value .: "name"
-      <*> claim .: "claimName"
+    name <- value .: "name"
+    claim <- value .:? "persistentVolumeClaim"
+    host <- value .:? "hostPath"
+    source <- case (claim, host) of
+      (Just claimValue, Nothing) ->
+        ResetClaimSource <$> withObject "Vault reset claim" (.: "claimName") claimValue
+      (Nothing, Just hostValue) ->
+        ResetHostPathSource <$> withObject "Vault reset hostPath" (.: "path") hostValue
+      _ -> fail "Vault reset volume must name exactly one storage source"
+    pure (ResetVolumeWire name source)
 
 validateResetPod
-  :: VaultStorageIdentity
+  :: VaultWorkloadShape
+  -> VaultStorageIdentity
   -> WorkerImagePullReference
   -> PristineResetProof
   -> ByteString
   -> Either Text (Text, Text, Maybe Int)
-validateResetPod identity pullReference proof body = do
+validateResetPod shape identity pullReference proof body = do
   wire <-
     either
       (const (Left "Vault reset Pod response is invalid"))
@@ -2074,7 +2288,7 @@ validateResetPod identity pullReference proof body = do
   requireCreateEqual "metadata.name" vaultResetPodName (resetPodName wire)
   requireCreateEqual
     "metadata.namespace"
-    vaultWorkloadNamespace
+    (shapeNamespace shape)
     (resetPodNamespace wire)
   firstCreateString (requireBoundedText "metadata.uid" 128 (resetPodUid wire))
   requireCreateEqual
@@ -2105,9 +2319,19 @@ validateResetPod identity pullReference proof body = do
     [ResetVolumeMountWire "vault-data" "/vault/data"]
     (resetContainerVolumeMounts container)
   requireCreateEqual
-    "reset PVC volume"
-    [ResetVolumeWire "vault-data" vaultDataPvcName]
+    "reset storage volume"
+    [ ResetVolumeWire
+        "vault-data"
+        ( case shape of
+            VaultStatefulSetPvc -> ResetClaimSource vaultDataPvcName
+            VaultBarePodHostPath -> ResetHostPathSource vaultManagementDataHostPath
+        )
+    ]
     (resetPodVolumes wire)
+  case shape of
+    VaultBarePodHostPath ->
+      requireCreateEqual "reset node" (vaultStorageIdentityNode identity) (resetPodNodeName wire)
+    VaultStatefulSetPvc -> Right ()
   termination <- case resetPodContainerStatuses wire of
     [] -> Right Nothing
     [sole]

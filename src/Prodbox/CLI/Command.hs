@@ -49,6 +49,8 @@ module Prodbox.CLI.Command
   , VaultMaintenanceCommand (..)
   , VaultOperationConfirmation (..)
   , VaultPkiCommand (..)
+  , AwsCredentialsCommand (..)
+  , ServicesCommand (..)
   , WorkloadCommand (..)
   , WorkloadOptions (..)
   , validateCoverage
@@ -91,9 +93,13 @@ data CommandRequest
   | RunPlanReconcile
   | RunOperations !OperationCommand
   | RunScopedVaultPki !VaultPkiCommand
+  | RunAwsCredentials !AwsCredentialsCommand
+  | RunServices !ServicesCommand
   | RunScopedVaultMaintenance !VaultMaintenanceCommand
   | RunOrdinaryDelete
   | RunControlAuthorityDeploy
+  | RunControlTargetAgentDeploy
+  | RunControlAuthorityBackupDeploy
   | RunControlPlan
   | RunControlReconcile
   | RunControlServices
@@ -127,6 +133,22 @@ data OperationCommand
   deriving (Eq, Show)
 
 data VaultPkiCommand = ObserveVaultPki | IssueVaultTestCertificate
+  deriving (Eq, Show)
+
+-- | Read-only view of the generated operational AWS credential. Creating,
+-- revoking and showing its scoped policy need the elevated ingress and the
+-- Provisioner, which are not delivered yet, so those verbs are not offered.
+data AwsCredentialsCommand
+  = ObserveAwsCredentials
+  | VerifyAwsCredentials
+  | ReconcileAwsCredentials
+  | RevokeAwsCredentials
+  deriving (Eq, Show)
+
+-- | Diagnostics for the platform components. Only the catalog listing exists;
+-- desired-state reconcile and delete need the specification and Authority
+-- request path and are not offered.
+data ServicesCommand = ListServices | ObserveServices | ServicesLogs !String !Int
   deriving (Eq, Show)
 
 data VaultOperationConfirmation = VaultOperationConfirmation

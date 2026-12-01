@@ -222,6 +222,24 @@ library
         Prodbox.Capacity.Types
         Prodbox.Tls.CertScope
         Prodbox.CheckCode
+        Prodbox.CheckInternalFamilies
+        Prodbox.CheckRetiredSymbols
+        Prodbox.PublicChartPins
+        Prodbox.PublicImagePins
+        Prodbox.Control.PlatformImages
+        Prodbox.Control.PlatformCatalog
+        Prodbox.Control.PlatformHelm
+        Prodbox.Control.PlatformObserve
+        Prodbox.Control.PlatformReconcile
+        Prodbox.Control.PlatformRegistry
+        Prodbox.Control.PlatformSelection
+        Prodbox.Control.ProviderIamVerifier
+        Prodbox.Control.RuntimeImagePublication
+        Prodbox.Control.ScopeAuthorityGenesis
+        Prodbox.Control.ScopeCredentialProvisioning
+        Prodbox.Control.ScopeVaultAlias
+        Prodbox.Control.ScopeVaultTransport
+        Prodbox.Control.TargetAgentDeploy
         Prodbox.CLI.Charts
         Prodbox.CLI.Command
         Prodbox.CLI.Docs
@@ -276,6 +294,7 @@ library
         Prodbox.Control.KindKubeconfigInstall
         Prodbox.Control.KindNodeBootstrap
         Prodbox.Control.KubernetesReadiness
+        Prodbox.Bootstrap.VaultManagementPod
         Prodbox.Control.ManagementPolicy
         Prodbox.Control.ManagementRestore
         Prodbox.Control.NetworkEnforcement
@@ -308,6 +327,8 @@ library
         Prodbox.Control.OperatorInput
         Prodbox.Control.ProtectedUnlock
         Prodbox.Control.BrokerClientCommand
+        Prodbox.Control.AuthorityBackupDeploy
+        Prodbox.Control.AwsCredentialFlow
         Prodbox.Control.AuthorityDeploy
         Prodbox.Control.AuthorityJournalClient
         Prodbox.Control.BrokerDeploy
@@ -830,8 +851,6 @@ library
         Prodbox.Lifecycle.FederatedVault
         Prodbox.Lifecycle.K8sDrain
         Prodbox.Lifecycle.Lease
-        Prodbox.Lifecycle.LeaseInterpreter
-        Prodbox.Lifecycle.LeaseRuntime
         Prodbox.Lifecycle.LiveResidue
         Prodbox.Lifecycle.Preconditions
         Prodbox.Lifecycle.PulumiCheckpoint

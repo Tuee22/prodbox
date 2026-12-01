@@ -543,8 +543,15 @@ loadTestSecrets repoRoot = do
       case decoded :: Either SomeException TestSecrets of
         Left err -> case fromException err :: Maybe SomeAsyncException of
           Just _ -> throwIO err
-          Nothing -> pure (Just (Left ("failed to decode test-secrets.dhall: " <> show err)))
+          Nothing -> pure (Just (Left (testSecretsDecodeFailure err)))
         Right testSecrets -> pure (Just (Right testSecrets))
+
+-- | A Dhall failure quotes the source line it stopped at, and a fixture line
+-- holds a secret, so the message names only the failure class and never the
+-- exception text. Check the file with the Dhall tool on a copy to see where.
+testSecretsDecodeFailure :: SomeException -> String
+testSecretsDecodeFailure _ =
+  "failed to decode test-secrets.dhall (details withheld: the fixture holds secrets and a Dhall error quotes its source)"
 
 readFixtureContents :: Handle -> IO Text
 readFixtureContents handle = do

@@ -150,6 +150,49 @@ any callback. Compiled isolated results remain open.
 | `M01-authority-fence` | `dc9db941adcb13581209d04773c281d4a1764eab3872465a80a1aee838eb9d67` | `825d2d635bd2ca7ded99deaaeb93663619fa8b19374cfa9f89fdce69ed0ccbb0` | `eb1c75551a5df9af8ba8a73765c1cc8d20c4bf695bc6c3c4b0fe768add2ba765` |
 | `M01-receipt-only-removal` | `bc0b010a6ab203cf5d7bf4e74316f3583a2807acb42c512469f2cd9becc76381` | `bf867be7e1e25664db38ce949183ff2e0e2e4aeead6ebaaf1d8a21738fbeb71d` | `5648c4f2f2aa1cea82f097b72800595531710876a1082f14f7adc3f658879160` |
 
+### Phase 4 assertion bindings
+
+The reviewed M06 candidates are three source-bound changes: two to the
+AWS-admin Credential Provisioner and one to the ordinary-delete verifier. All
+are exercised offline only; none receives AWS credentials, elevated fixture
+input or a production root. M06a and M06b cover the journal-ordering and
+IAM-before-Vault halves of M06. M06c covers the resource-before-IAM half in the
+ordinary-delete extension (P04-T04): the independent verdict that decides
+whether a retirement may be reported done.
+
+M06a is bound to `prodbox-unit.AWS-admin Credential Provisioner Authority.Sprint 5.51 IAM-first credential revocation.commits the IAM intent before any create effect for the mutation catalog`
+and `credentials.intent_precedes_effect` in
+`src/Prodbox/Lifecycle/CredentialProvisioner/AwsAdminExecutionJournal.hs`
+(source SHA-256 `f2b6f5ca5c68d82ee7bd0b26e4cb848640b33b967e76f093947680403247f063`).
+It starts a fresh execution journal at the prepared-create phase instead of the
+committed-intent phase, so a create effect would be reachable without a recorded
+intent. The patch SHA-256 is
+`076ef35732902af690b449ae9cdf1c9230c2f6dbf2557e1da86dab0c9249c7a4` and the
+candidate SHA-256 is
+`3219d124ee5f26f50a6476a47cb83c747f8f3d95c19ce550a033990a3278689b`.
+
+M06b is bound to `prodbox-unit.AWS-admin Credential Provisioner Authority.Sprint 5.51 IAM-first credential revocation.revokes the Target generation only after IAM absence was observed for the mutation catalog`
+and `credentials.dependants_precede_retirement` in
+`src/Prodbox/Lifecycle/CredentialProvisioner/AwsAdminExecution.hs`
+(source SHA-256 `b6e4d88f06c02537fab8c83e95ec2f539863e7f956b7543e48a4c938bed18927`).
+It proceeds to revoke the Vault Target generation when the IAM identity is still
+present instead of refusing. The patch SHA-256 is
+`0784a7aed659d26d432dcfb36586874193cf6539ec27df4219b9a4a6fa0a1bf9` and the
+candidate SHA-256 is
+`2d42e0bc41926646e13bf5e277160b350d656a5bab519bd6a4903995ecee8e0b`.
+
+M06c is bound to `prodbox-unit.P04-T04 independent retirement verdict.calls the family clean only when nothing of it is observed for the mutation catalog`
+and `credentials.retirement_requires_observed_absence` in
+`src/Prodbox/Control/ProviderIamVerifier.hs`
+(source SHA-256 `858204f84ebe0de915dd74af33825534b8dbf2d19e4e425b8647c8ac379d64a5`).
+It makes the verdict ignore a Lifecycle-provider IAM role that still exists, so
+`delete` would report the credential retired while a role remains in AWS. The
+patch SHA-256 is `a110977d8b16ed6fb403554e03644debf2906b0c9afc85112ab8eb074e61f913`
+and the candidate SHA-256 is
+`bd2c20691f9fd34ee7089fe833d3a580e8b517d539fe56a58e7b15f52302dc6c`.
+
+Run them with `test run mutations:phase-04` or individually as `M06a`, `M06b` and `M06c`.
+
 ### Phase 3 assertion bindings
 
 The reviewed M04 and M05 variants are three source-bound candidates in

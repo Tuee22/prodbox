@@ -302,6 +302,21 @@ credentialProvisionerSuite =
         `shouldReturn` Left ProductionIamBucketReadBackMismatch
       readIORef requests `shouldReturn` ["HEAD"]
 
+    it "retries a role creation IAM refuses as malformed until the new user is visible" $ do
+      (session, refusalsLeft, pauses) <- malformedRoleSession 2
+      ensureProductionIamPrerequisitesWith (modifyIORef' pauses (+ 1)) session
+        `shouldReturn` Right ()
+      readIORef refusalsLeft `shouldReturn` 0
+      readIORef pauses `shouldReturn` (2 :: Int)
+
+    it "gives up after a bounded number of refusals with the same error" $ do
+      (session, _, pauses) <- malformedRoleSession 1000
+      result <- ensureProductionIamPrerequisitesWith (modifyIORef' pauses (+ 1)) session
+      case result of
+        Left (ProductionIamAwsFailed "create Lifecycle-provider role" _) -> pure ()
+        other -> expectationFailure ("expected the role-creation failure, got " ++ show other)
+      readIORef pauses `shouldReturn` (9 :: Int)
+
     it "creates and exactly reads back the Lifecycle-provider role and policies" $ do
       trustRef <- newIORef Nothing
       userPolicyRef <- newIORef Nothing
@@ -1628,6 +1643,48 @@ roleFixtureOutcomeWithTrustReadBack transformTrust trustRef userPolicyRef rolePo
       <> "<AssumeRolePolicyDocument>"
       <> urlEncode True (encodeUtf8 trust)
       <> "</AssumeRolePolicyDocument></Role></GetRoleResult></GetRoleResponse>"
+
+-- | A Lifecycle-provider session whose first @refusals@ CreateRole calls IAM
+-- refuses as malformed, the way it refused a trust policy naming a user created
+-- moments earlier, and which then behaves as the fixture does.
+malformedRoleSession :: Int -> IO (ProductionIamSession, IORef Int, IORef Int)
+malformedRoleSession refusals = do
+  trustRef <- newIORef Nothing
+  userPolicyRef <- newIORef Nothing
+  rolePolicyRef <- newIORef Nothing
+  refusalsLeft <- newIORef refusals
+  pauses <- newIORef 0
+  let iamProgram =
+        must
+          ( mkLifecycleProviderIamProgram
+              (fixtureAwsRegion FixtureUsWest2)
+              "123456789012"
+              "prodbox-lifecycle-provider"
+          )
+      sender request = case formValue "Action" request of
+        Just "CreateRole" -> do
+          left <- readIORef refusalsLeft
+          if left > 0
+            then do
+              writeIORef refusalsLeft (left - 1)
+              pure
+                ( Right
+                    ( HttpOutcome
+                        400
+                        []
+                        "<Error><Code>MalformedPolicyDocument</Code><Message>Invalid principal in policy</Message></Error>"
+                    )
+                )
+            else Right <$> roleFixtureOutcome trustRef userPolicyRef rolePolicyRef request
+        _ -> Right <$> roleFixtureOutcome trustRef userPolicyRef rolePolicyRef request
+      session =
+        must
+          ( openProductionIamSessionWithSender
+              iamProgram
+              (adminCredentials (fixtureAwsRegion FixtureUsWest2))
+              sender
+          )
+  pure (session, refusalsLeft, pauses)
 
 formValue :: ByteString.ByteString -> SignedHttpRequest -> Maybe Text
 formValue field request =

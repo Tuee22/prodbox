@@ -28,14 +28,20 @@ import Options.Applicative
   , showHelpOnEmpty
   , showHelpOnError
   )
+import Prodbox.Aws.AdminCredentials (acquireAdminAwsCredentials)
+import Prodbox.Aws.CredentialHandle (baseCredentialHandleFromSettings)
+import Prodbox.Aws.Native.Sts qualified as NativeSts
+import Prodbox.Aws.Native.Wire (httpSend)
 import Prodbox.CLI.Command
-  ( BootstrapBrokerCommand (..)
+  ( AwsCredentialsCommand (..)
+  , BootstrapBrokerCommand (..)
   , CommandListingFormat (..)
   , CommandRequest (..)
   , ConfigCommand (..)
   , GatewayCommand (..)
   , NativeCommand (..)
   , OperationCommand (..)
+  , ServicesCommand (..)
   , TestCommand (..)
   , TestScope (..)
   , VaultMaintenanceCommand (..)
@@ -87,6 +93,7 @@ import Prodbox.Control.ArtifactImport
   , discardBootstrapArtifactStaging
   , importBootstrapArtifact
   )
+import Prodbox.Control.AuthorityBackupDeploy (deployAuthorityBackup)
 import Prodbox.Control.AuthorityDeploy (deployAuthority, deployAuthorityWithAdmission)
 import Prodbox.Control.AuthorityJournalClient
   ( AdmissionSource (..)
@@ -95,6 +102,12 @@ import Prodbox.Control.AuthorityJournalClient
   , currentAdmission
   , currentAuthorityInitialization
   , observeAuthorityRemoval
+  )
+import Prodbox.Control.AwsCredentialFlow
+  ( deleteLifecycleProviderCredential
+  , lineageFilePath
+  , reconcileLifecycleProviderCredential
+  , revokeLifecycleProviderCredential
   )
 import Prodbox.Control.Backup (backupServices, renderBackupOutcome, restoreServices)
 import Prodbox.Control.BrokerClientCommand (brokerVaultStatus)
@@ -213,6 +226,24 @@ import Prodbox.Control.NodeImageOperation
   , observeRecoveredConnectedNodeImage
   )
 import Prodbox.Control.OperatorInput (readSecretLine)
+import Prodbox.Control.PlatformCatalog
+  ( allPlatformComponents
+  , componentName
+  , lookupComponent
+  , renderServiceCatalog
+  )
+import Prodbox.Control.PlatformObserve
+  ( ComponentObservation (..)
+  , observeComponent
+  , observeComponentLogs
+  , renderServiceStatus
+  )
+import Prodbox.Control.PlatformSelection
+  ( PlatformSelection
+  , readPlatformSelection
+  , renderSelectionError
+  , selectedComponents
+  )
 import Prodbox.Control.ProtectedUnlock (protectedUnlock, renderProtectedOutcome)
 import Prodbox.Control.Reconcile (ReconcileOutcome (..), prepareNewOwnerFamilyOperation)
 import Prodbox.Control.ServiceSupport (ServiceStep (..))
@@ -229,10 +260,16 @@ import Prodbox.Control.Status
   , renderControlObservation
   , renderControlStatusError
   )
+import Prodbox.Control.TargetAgentDeploy (deployTargetAgent)
 import Prodbox.Control.TestRunCleanup (resumeTestRunCleanup, retireSettledTestRun)
 import Prodbox.Control.Unlock (renderUnlockOutcome, unlockVault)
 import Prodbox.ControlPlane.AdmissionJournalMirror (JournalInitialization (..))
 import Prodbox.Error (fatalError)
+import Prodbox.Vault.Host
+  ( TestSecrets (pulumi_state_backend_bucket_name, pulumi_state_backend_region)
+  , loadTestSecrets
+  )
+
 import Prodbox.Lifecycle.AdmissionHistory
   ( AdmissionVerdict (..)
   , renderVerdict
@@ -254,6 +291,7 @@ import Prodbox.TestRunner
   , runSelectedPhaseTwoScenario
   , validatePhaseOneOptions
   )
+import System.Directory (doesFileExist)
 import System.Environment (getArgs, getProgName)
 import System.Exit (ExitCode (ExitFailure), exitSuccess, exitWith)
 import System.FilePath ((</>))
@@ -319,9 +357,14 @@ runSelectedCommand selected request = case request of
   RunPlanReconcile -> runPlanReconcile selected
   RunOperations action -> runOperations selected action
   RunScopedVaultPki action -> runScopedVaultPki selected action
+  RunAwsCredentials VerifyAwsCredentials -> runAwsCredentialsVerify
+  RunAwsCredentials action -> runAwsCredentials selected action
+  RunServices action -> runServices (Just selected) action
   RunScopedVaultMaintenance action -> runScopedVaultMaintenance selected action
   RunOrdinaryDelete -> runOrdinaryDelete selected
   RunControlAuthorityDeploy -> runControlAuthorityDeploy selected
+  RunControlTargetAgentDeploy -> runControlTargetAgentDeploy selected
+  RunControlAuthorityBackupDeploy -> runControlAuthorityBackupDeploy selected
   RunControlPlan -> runControlPlan selected
   RunControlReconcile -> runControlReconcile selected
   RunControlServices -> runControlServices selected
@@ -381,9 +424,15 @@ runCommandRequest request =
     RunPlanReconcile -> resolveTier0ConfigPath "." >>= runPlanReconcile
     RunOperations action -> resolveTier0ConfigPath "." >>= (\selected -> runOperations selected action)
     RunScopedVaultPki action -> resolveTier0ConfigPath "." >>= (\selected -> runScopedVaultPki selected action)
+    RunAwsCredentials VerifyAwsCredentials -> runAwsCredentialsVerify
+    RunAwsCredentials action -> resolveTier0ConfigPath "." >>= (\selected -> runAwsCredentials selected action)
+    RunServices ListServices -> runServices Nothing ListServices
+    RunServices action -> resolveTier0ConfigPath "." >>= (\selected -> runServices (Just selected) action)
     RunScopedVaultMaintenance action -> resolveTier0ConfigPath "." >>= (\selected -> runScopedVaultMaintenance selected action)
     RunOrdinaryDelete -> resolveTier0ConfigPath "." >>= runOrdinaryDelete
     RunControlAuthorityDeploy -> resolveTier0ConfigPath "." >>= runControlAuthorityDeploy
+    RunControlTargetAgentDeploy -> resolveTier0ConfigPath "." >>= runControlTargetAgentDeploy
+    RunControlAuthorityBackupDeploy -> resolveTier0ConfigPath "." >>= runControlAuthorityBackupDeploy
     RunControlPlan -> resolveTier0ConfigPath "." >>= runControlPlan
     RunControlReconcile -> resolveTier0ConfigPath "." >>= runControlReconcile
     RunControlServices -> resolveTier0ConfigPath "." >>= runControlServices
@@ -482,6 +531,59 @@ runControlAuthorityDeploy selected = do
             else
               failWith ("The Authority deployment is incomplete; nothing was repaired by hand.\n" ++ rendered)
 
+runControlTargetAgentDeploy :: FilePath -> IO ()
+runControlTargetAgentDeploy selected = do
+  bootstrap <- readBootstrapProjection selected
+  case bootstrap of
+    Left failure -> failWith ("Cannot read control bootstrap: " ++ show failure)
+    Right projection
+      | scopeEnvironment (bootstrapScope projection) /= Test ->
+          failWith "Control target-agent-deploy currently supports only test identities."
+      | otherwise -> do
+          steps <- deployTargetAgent projection
+          let rendered = concatMap renderServiceStepLine steps
+          if all serviceStepOk steps
+            then writeOutput ("The Target Secret Agent runtime is deployed.\n" ++ rendered)
+            else
+              failWith
+                ("The Target Secret Agent deployment is incomplete; nothing was repaired by hand.\n" ++ rendered)
+
+runControlAuthorityBackupDeploy :: FilePath -> IO ()
+runControlAuthorityBackupDeploy selected = do
+  bootstrap <- readBootstrapProjection selected
+  fixture <- loadTestSecrets "."
+  case (bootstrap, fixture) of
+    (Left failure, _) -> failWith ("Cannot read control bootstrap: " ++ show failure)
+    (_, Nothing) ->
+      failWith
+        "Control authority-backup-deploy needs a test-secrets.dhall fixture for the backup bucket and region."
+    (_, Just (Left refusal)) -> failWith refusal
+    (Right projection, Just (Right secrets))
+      | scopeEnvironment (bootstrapScope projection) /= Test ->
+          failWith "Control authority-backup-deploy currently supports only test identities."
+      | otherwise -> do
+          steps <-
+            deployAuthorityBackup
+              projection
+              (Text.strip (pulumi_state_backend_bucket_name secrets))
+              (Text.strip (pulumi_state_backend_region secrets))
+          let rendered = concatMap renderServiceStepLine steps
+          if all serviceStepOk steps
+            then writeOutput ("The Authority Backup adapter runtime is deployed.\n" ++ rendered)
+            else
+              failWith
+                ("The Authority Backup deployment is incomplete; nothing was repaired by hand.\n" ++ rendered)
+
+renderServiceStepLine :: ServiceStep -> String
+renderServiceStepLine step =
+  "  "
+    ++ serviceStepName step
+    ++ ": "
+    ++ (if serviceStepOk step then "ok" else "NOT completed")
+    ++ " - "
+    ++ serviceStepDetail step
+    ++ "\n"
+
 withLifecycleScope :: FilePath -> (BootstrapProjection -> IO ()) -> IO ()
 withLifecycleScope selected action = do
   bootstrap <- readBootstrapProjection selected
@@ -544,12 +646,21 @@ runOrdinaryDelete selected = withLifecycleScope selected $ \projection -> do
     held <- stable
     pure (if held then Just assessment else Nothing)
   case observed of
-    Right (KindLeaseCompleted (Just DeletionSatisfied)) ->
-      writeOutput
-        "Nothing to delete: no cloud capability was ever admitted for this deployment. The kind environment, local services, trust and journal are retained.\n"
-    Right (KindLeaseCompleted (Just DeletionNeedsAdapter)) ->
-      failWith
-        "Refused: this deployment admitted a capability whose deletion is not delivered by this binary yet; nothing was changed.\n"
+    Right (KindLeaseCompleted (Just DeletionSatisfied)) -> do
+      -- The Authority journal does not yet record Provisioner operations, so a
+      -- credential this scope created can sit behind a "never admitted" verdict.
+      -- The scope's own lineage file is the durable record that one is owed.
+      owed <- doesFileExist (lineageFilePath projection)
+      if owed && scopeEnvironment (bootstrapScope projection) == Test
+        then retireOwedCredential projection
+        else
+          writeOutput
+            "Nothing to delete: no cloud capability was ever admitted for this deployment. The kind environment, local services, trust and journal are retained.\n"
+    Right (KindLeaseCompleted (Just DeletionNeedsAdapter))
+      | scopeEnvironment (bootstrapScope projection) == Test -> retireOwedCredential projection
+      | otherwise ->
+          failWith
+            "Refused: this deployment admitted a capability whose deletion is not delivered by this binary yet; nothing was changed.\n"
     Right (KindLeaseCompleted (Just (DeletionNeedsSettlement unresolved))) ->
       failWith
         ( "Refused: deletion needs a settled, known operation history. "
@@ -561,6 +672,19 @@ runOrdinaryDelete selected = withLifecycleScope selected $ \projection -> do
     Right (KindLeaseCompleted (Just DeletionRestoreUnconfirmed)) ->
       failWith "Refused: the retained management restore state requires recovery."
     _ -> failWith "Refused: the selected control lease or operation history could not be confirmed."
+
+-- | Retire the scope's generated credential and say what is retained.
+retireOwedCredential :: BootstrapProjection -> IO ()
+retireOwedCredential projection = do
+  retired <- deleteLifecycleProviderCredential projection "."
+  case retired of
+    Left failure -> failWith ("Deletion stopped: " ++ failure)
+    Right steps ->
+      writeOutput
+        ( "Deleted the deployment's generated AWS credential.\n"
+            ++ concatMap renderServiceStepLine steps
+            ++ "Retained, by design: the management cluster, its services, the Authority journal and the Authority backup custody (its IAM principal and S3 copy retire only through decommission, which is not part of ordinary delete).\n"
+        )
 
 runPlanDelete :: FilePath -> IO ()
 runPlanDelete selected = withLifecycleScope selected $ \projection -> do
@@ -581,6 +705,125 @@ runLifecycleStatus selected = withLifecycleScope selected $ \projection -> do
   readiness <- observeKubernetesReadiness projection
   writeOutput (renderKubernetesReadiness readiness)
   failOnUnobservableAdmission verdict
+
+-- | @admin aws credentials status@: a read-only view of the generated
+-- operational AWS credential. It reads the Authority's admission history and
+-- states only what that proves: a never-admitted deployment holds no AWS
+-- credential obligation; anything else is reported with its verdict and the
+-- limit of this command.
+runAwsCredentials :: FilePath -> AwsCredentialsCommand -> IO ()
+runAwsCredentials _ VerifyAwsCredentials = runAwsCredentialsVerify
+runAwsCredentials selected ReconcileAwsCredentials = withLifecycleScope selected (runAwsCredentialFlow reconcileLifecycleProviderCredential)
+runAwsCredentials selected RevokeAwsCredentials = withLifecycleScope selected (runAwsCredentialFlow revokeLifecycleProviderCredential)
+runAwsCredentials selected ObserveAwsCredentials = withLifecycleScope selected $ \projection -> do
+  (verdict, source) <- currentAdmission projection
+  writeOutput (renderAdmissionRead verdict source)
+  -- The journal does not yet record Provisioner operations; the scope's lineage
+  -- file is the durable record that a credential was created here.
+  owed <- doesFileExist (lineageFilePath projection)
+  writeOutput
+    ( if owed
+        then
+          "AWS credentials: this scope recorded a generated Lifecycle-provider credential lineage, so one may exist in AWS and its Vault Target. `admin aws credentials revoke` or `delete --yes` retires it. The journal above does not yet record Provisioner operations.\n"
+        else renderAwsCredentialObligation verdict
+    )
+  failOnUnobservableAdmission verdict
+
+-- | Run one scope-bound credential flow for a test identity and render its steps.
+runAwsCredentialFlow
+  :: (BootstrapProjection -> FilePath -> IO (Either String [ServiceStep]))
+  -> BootstrapProjection
+  -> IO ()
+runAwsCredentialFlow flow projection
+  | scopeEnvironment (bootstrapScope projection) /= Test =
+      failWith "admin aws credentials reconcile and revoke currently support only test identities."
+  | otherwise = do
+      outcome <- flow projection "."
+      case outcome of
+        Left failure -> failWith failure
+        Right steps -> writeOutput (concatMap renderServiceStepLine steps)
+
+-- | @admin aws credentials verify@: take the elevated credential through the
+-- ephemeral ingress (fixture, then prompt) and make one read-only STS identity
+-- call. It reports the account and principal kind it proves and discards the
+-- credential; nothing is written anywhere and no AWS resource is touched.
+runAwsCredentialsVerify :: IO ()
+runAwsCredentialsVerify =
+  acquireAdminAwsCredentials "."
+    >>= either failWith verifyElevated
+ where
+  verifyElevated credentials =
+    case baseCredentialHandleFromSettings credentials of
+      Left err -> failWith ("elevated credential refused: " ++ show err)
+      Right handle ->
+        NativeSts.getCallerIdentity (NativeSts.newStsClient handle httpSend)
+          >>= either (failWith . ("STS identity read failed: " ++) . show) (writeOutput . renderVerified)
+  renderVerified identity =
+    unlines
+      [ "Elevated credential: accepted by the ingress and proved by one STS identity read"
+      , "Account: " ++ Text.unpack (NativeSts.callerIdentityAccount identity)
+      , "Principal: " ++ Text.unpack (NativeSts.callerIdentityArn identity)
+      , "No credential was stored; no AWS resource was changed."
+      ]
+
+-- | @admin services list@: the platform component catalog of this build. It
+-- reads no deployment, so it needs no selected configuration.
+runServices :: Maybe FilePath -> ServicesCommand -> IO ()
+runServices _ ListServices = writeOutput renderServiceCatalog
+runServices Nothing ObserveServices = failWith "admin services status needs a selected deployment"
+runServices Nothing (ServicesLogs _ _) = failWith "admin services logs needs a selected deployment"
+runServices (Just selected) (ServicesLogs requested tailLines) =
+  withLifecycleScope selected (runServicesLogs requested tailLines)
+runServices (Just selected) ObserveServices =
+  withLifecycleScope selected $ \projection ->
+    readPlatformSelection selected
+      >>= either (failWith . renderSelectionError) (runServicesStatus projection)
+
+-- | @admin services status@ once the selection is known: observe every catalog
+-- component and read it against whether the selection wants it.
+runServicesStatus :: BootstrapProjection -> PlatformSelection -> IO ()
+runServicesStatus projection selection = do
+  let kubeconfig = scopeRoot (bootstrapScope projection) </> "control" </> "kubeconfig"
+      wanted = selectedComponents selection
+  observed <-
+    traverse
+      (\component -> (,,) component (component `elem` wanted) <$> observeComponent kubeconfig component)
+      allPlatformComponents
+  writeOutput (renderServiceStatus observed)
+  case [reason | (_, _, Unobservable reason) <- observed] of
+    [] -> pure ()
+    _ -> exitWith (ExitFailure 1)
+
+-- | @admin services logs@: validate the request first (name and range), then read.
+runServicesLogs :: String -> Int -> BootstrapProjection -> IO ()
+runServicesLogs requested tailLines projection =
+  case (lookupComponent requested, tailLines >= 1 && tailLines <= 1000) of
+    (Nothing, _) ->
+      failWith
+        ( "Unknown component "
+            ++ show requested
+            ++ "; the catalog has: "
+            ++ unwords (map componentName allPlatformComponents)
+        )
+    (_, False) -> failWith "--tail must be between 1 and 1000"
+    (Just component, True) -> do
+      result <-
+        observeComponentLogs
+          (scopeRoot (bootstrapScope projection) </> "control" </> "kubeconfig")
+          component
+          tailLines
+      either failWith writeOutput result
+
+renderAwsCredentialObligation :: AdmissionVerdict -> String
+renderAwsCredentialObligation verdict = case verdict of
+  NeverAdmitted ->
+    "AWS credentials: none. This deployment has not admitted a cloud capability, so no elevated input was used and no generated credential exists.\n"
+  AdmittedPending _ ->
+    "AWS credentials: not established. Operations are unresolved; settle them with `operations resume` before relying on credential state.\n"
+  AdmittedSettled ->
+    "AWS credentials: admitted operations have settled. This build cannot observe the generated credential family, so it is not reported as present or absent.\n"
+  RecoveryRequired _ ->
+    "AWS credentials: not established. The admission history needs recovery first.\n"
 
 runControlLifecycleStatus :: FilePath -> IO ()
 runControlLifecycleStatus selected = withLifecycleScope selected $ \projection -> do

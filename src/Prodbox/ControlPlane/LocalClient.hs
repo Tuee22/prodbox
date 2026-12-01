@@ -29,6 +29,7 @@ module Prodbox.ControlPlane.LocalClient
   , renderLocalLifecycleAuthorityError
   , withLocalLifecycleAuthorityClient
   , withLocalLifecycleAuthorityAuthenticatedTransport
+  , withLocalLifecycleAuthorityAuthenticatedTransportAt
   , withOperationLifecycleAuthorityAuthenticatedTransport
   , OperationLifecycleAuthorityChannel
   , withOperationLifecycleAuthorityChannel
@@ -61,6 +62,7 @@ module Prodbox.ControlPlane.LocalClient
   , retryAuthorityBackupForwardWith
   , withLocalAuthorityBackupClient
   , withLocalAuthorityBackupAuthenticatedTransport
+  , withLocalAuthorityBackupAuthenticatedTransportAt
   , LocalTlsRetentionError (..)
   , renderLocalTlsRetentionError
   , withLocalTlsRetentionClient
@@ -243,16 +245,31 @@ withLocalLifecycleAuthorityClientUsing buildClient action = do
   case kubeconfigResult of
     Left detail -> pure (Left (LocalLifecycleAuthorityKubeconfigFailed detail))
     Right kubeconfig -> do
-      portResult <- reserveLoopbackPort
-      case portResult of
-        Left detail ->
-          pure (Left (LocalLifecycleAuthorityPortReservationFailed detail))
-        Right localPort -> do
-          environment <- homeKubectlEnvironment kubeconfig
-          bracket
-            (startForward environment localPort)
-            cleanupForward
-            (runWithForward localPort)
+      environment <- homeKubectlEnvironment kubeconfig
+      withLocalLifecycleAuthorityClientAtEnvironment buildClient environment action
+
+-- | As 'withLocalLifecycleAuthorityClientUsing', but reaching the Authority
+-- through a caller-supplied, already scope-bound kubectl environment instead of
+-- resolving the home kubeconfig. The caller owns that environment's custody.
+withLocalLifecycleAuthorityClientAtEnvironment
+  :: ( Int
+       -> Either
+            ControlPlaneClientError
+            (ControlPlaneClient 'LifecycleAuthorityRuntime)
+     )
+  -> [(String, String)]
+  -> (ControlPlaneClient 'LifecycleAuthorityRuntime -> IO value)
+  -> IO (Either LocalLifecycleAuthorityError value)
+withLocalLifecycleAuthorityClientAtEnvironment buildClient environment action = do
+  portResult <- reserveLoopbackPort
+  case portResult of
+    Left detail ->
+      pure (Left (LocalLifecycleAuthorityPortReservationFailed detail))
+    Right localPort ->
+      bracket
+        (startForward environment localPort)
+        cleanupForward
+        (runWithForward localPort)
  where
   runWithForward _ (Left err) = pure (Left err)
   runWithForward localPort (Right _) = do
@@ -269,6 +286,18 @@ withLocalLifecycleAuthorityClientUsing buildClient action = do
 -- authenticated transport.  Signer, scope, epoch, deadline, and durable nonce
 -- ownership are explicit caller inputs; this boundary never invents them from
 -- host state.
+withLocalLifecycleAuthorityAuthenticatedTransportAt
+  :: [(String, String)]
+  -> AuthenticatedTransportBounds
+  -> AuthenticatedClientProviders IO
+  -> (AuthenticatedClientTransport 'LifecycleAuthorityRuntime -> IO value)
+  -> IO (Either LocalLifecycleAuthorityError value)
+withLocalLifecycleAuthorityAuthenticatedTransportAt environment bounds providers action =
+  withLocalLifecycleAuthorityClientAtEnvironment
+    lifecycleAuthorityClient
+    environment
+    (action . mkAuthenticatedClientTransport bounds providers)
+
 withLocalLifecycleAuthorityAuthenticatedTransport
   :: AuthenticatedTransportBounds
   -> AuthenticatedClientProviders IO
@@ -776,18 +805,28 @@ withLocalAuthorityBackupClient action = do
   case kubeconfigResult of
     Left detail -> pure (Left (LocalAuthorityBackupKubeconfigFailed detail))
     Right kubeconfig -> do
-      portResult <- reserveLoopbackPort
-      case portResult of
-        Left detail ->
-          pure (Left (LocalAuthorityBackupPortReservationFailed detail))
-        Right localPort -> do
-          environment <- homeKubectlEnvironment kubeconfig
-          retryAuthorityBackupForwardWith
-            readinessAttempts
-            (threadDelay 250000)
-            (startAuthorityBackupForward environment localPort)
-            cleanupAuthorityBackupForward
-            (runWithAuthorityBackupForward localPort)
+      environment <- homeKubectlEnvironment kubeconfig
+      withLocalAuthorityBackupClientAtEnvironment environment action
+
+-- | As 'withLocalAuthorityBackupClient', but reaching the adapter through a
+-- caller-supplied, already scope-bound kubectl environment (a kind scope's
+-- control kubeconfig). The caller owns that environment's custody.
+withLocalAuthorityBackupClientAtEnvironment
+  :: [(String, String)]
+  -> (ControlPlaneClient 'AuthorityBackupRuntime -> IO value)
+  -> IO (Either LocalAuthorityBackupError value)
+withLocalAuthorityBackupClientAtEnvironment environment action = do
+  portResult <- reserveLoopbackPort
+  case portResult of
+    Left detail ->
+      pure (Left (LocalAuthorityBackupPortReservationFailed detail))
+    Right localPort ->
+      retryAuthorityBackupForwardWith
+        readinessAttempts
+        (threadDelay 250000)
+        (startAuthorityBackupForward environment localPort)
+        cleanupAuthorityBackupForward
+        (runWithAuthorityBackupForward localPort)
  where
   runWithAuthorityBackupForward localPort process =
     continueAuthorityBackupForwardAfterStartupWith
@@ -838,6 +877,17 @@ retryAuthorityBackupForwardWith attemptBudget delay acquire release use =
   runStarted started = case started of
     Left err -> pure (Left err)
     Right process -> use process
+
+withLocalAuthorityBackupAuthenticatedTransportAt
+  :: [(String, String)]
+  -> AuthenticatedTransportBounds
+  -> AuthenticatedClientProviders IO
+  -> (AuthenticatedClientTransport 'AuthorityBackupRuntime -> IO value)
+  -> IO (Either LocalAuthorityBackupError value)
+withLocalAuthorityBackupAuthenticatedTransportAt environment bounds providers action =
+  withLocalAuthorityBackupClientAtEnvironment
+    environment
+    (action . mkAuthenticatedClientTransport bounds providers)
 
 withLocalAuthorityBackupAuthenticatedTransport
   :: AuthenticatedTransportBounds

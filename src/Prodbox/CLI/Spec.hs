@@ -49,6 +49,7 @@ import Prodbox.CLI.Command
   , AdoptableLegacyStack (..)
   , AwsAuditStack (..)
   , AwsCommand (..)
+  , AwsCredentialsCommand (..)
   , AwsStackCommand (..)
   , AwsTeardownFlags (..)
   , BootstrapBrokerCommand (..)
@@ -82,6 +83,7 @@ import Prodbox.CLI.Command
   , PolicyTier (..)
   , PulumiResiduePolicy (..)
   , Rke2DeleteFlags (..)
+  , ServicesCommand (..)
   , TestCommand (..)
   , TestScope (..)
   , UsersCommand (..)
@@ -317,6 +319,20 @@ parserForPath path =
     ["operations", "show"] -> Just (RunOperations . ShowOperation <$> strArgument (metavar "ID"))
     ["operations", "resume"] -> Just (RunOperations . ResumeOperation <$> strArgument (metavar "ID"))
     ["operations", "cancel"] -> Just (RunOperations . CancelOperation <$> strArgument (metavar "ID"))
+    ["admin", "aws", "credentials", "status"] -> Just (pure (RunAwsCredentials ObserveAwsCredentials))
+    ["admin", "aws", "credentials", "verify"] -> Just (pure (RunAwsCredentials VerifyAwsCredentials))
+    ["admin", "aws", "credentials", "reconcile"] -> Just (pure (RunAwsCredentials ReconcileAwsCredentials))
+    ["admin", "aws", "credentials", "revoke"] -> Just (pure (RunAwsCredentials RevokeAwsCredentials))
+    ["admin", "services", "list"] -> Just (pure (RunServices ListServices))
+    ["admin", "services", "status"] -> Just (pure (RunServices ObserveServices))
+    ["admin", "services", "logs"] ->
+      Just
+        ( RunServices
+            <$> ( ServicesLogs
+                    <$> strArgument (metavar "COMPONENT")
+                    <*> option auto (long "tail" <> metavar "INTEGER" <> value 50 <> help "Lines per container (1 to 1000)")
+                )
+        )
     ["admin", "vault", "pki", "status"] -> Just (pure (RunScopedVaultPki ObserveVaultPki))
     ["admin", "vault", "pki", "issue-test-cert"] -> Just (pure (RunScopedVaultPki IssueVaultTestCertificate))
     ["admin", "vault", "status"] -> Just (pure (RunScopedVaultMaintenance ObserveScopedVault))
@@ -336,6 +352,8 @@ parserForPath path =
     ["delete"] -> Just (RunOrdinaryDelete <$ flag' () (long "yes" <> help "Confirm the deletion"))
     ["control", "lifecycle-status"] -> Just (pure RunControlLifecycleStatus)
     ["control", "authority-deploy"] -> Just (pure RunControlAuthorityDeploy)
+    ["control", "target-agent-deploy"] -> Just (pure RunControlTargetAgentDeploy)
+    ["control", "authority-backup-deploy"] -> Just (pure RunControlAuthorityBackupDeploy)
     ["control", "plan"] -> Just (pure RunControlPlan)
     ["control", "reconcile"] -> Just (pure RunControlReconcile)
     ["control", "services"] -> Just (pure RunControlServices)
@@ -1867,6 +1885,18 @@ controlGroup =
         []
         [example ["control", "authority-deploy"] "Deploy the Authority runtime."]
     , leaf
+        "target-agent-deploy"
+        "Deploy the Target Secret Agent runtime into the test environment"
+        "Test identities only, after `control services`. Renders the agent's role configuration with the repository's generator, points it at the management Vault, applies its namespace, ServiceAccounts, ConfigMap, Deployment, Service and worker roles from the locally imported runtime image (no registry), and reports readiness read from the Pod. The agent registers the Vault Target that receives generated credentials. On failure it reports the container log's tail; nothing is repaired by hand."
+        []
+        [example ["control", "target-agent-deploy"] "Deploy the Target Secret Agent runtime."]
+    , leaf
+        "authority-backup-deploy"
+        "Deploy the Authority Backup adapter runtime into the test environment"
+        "Test identities only, after `control services`, with a safe test-secrets.dhall fixture. Takes the backup bucket and region from the fixture's backend coordinates, renders the adapter's role configuration with the repository's generator, points it at the management Vault, applies its namespace, ServiceAccount, ConfigMap, Deployment, Service and recovery-observer role from the locally imported runtime image (no registry), and reports readiness read from the Pod. The adapter is member zero of the first-reconcile plan. On failure it reports the container log's tail; nothing is repaired by hand."
+        []
+        [example ["control", "authority-backup-deploy"] "Deploy the Authority Backup adapter runtime."]
+    , leaf
         "backup"
         "Back up the test environment's Vault and MinIO data inside its retained root"
         "Test identities only. Stop the Vault and MinIO Pods, copy both data directories into backups/<name> with a manifest naming the scope, root generation and a digest of the file list, and start the Pods again. The backup holds sealed Vault data and MinIO objects and stays inside the retained root with private permissions."
@@ -3293,8 +3323,13 @@ ordinaryDeleteLeaf =
         ++ "that never admitted a cloud capability answers `Nothing to delete` without "
         ++ "cloud credentials, Vault initialization or any change, and a second run answers "
         ++ "the same; an unresolved or unreadable journal is refused. The kind environment, "
-        ++ "local services, trust and journal are always retained. Cloud capabilities are "
-        ++ "delivered by later phases, so an admitted deployment is refused rather than "
+        ++ "local services, trust and journal are always retained. For a test identity that "
+        ++ "admitted a capability, this retires the generated Lifecycle-provider credential "
+        ++ "through the attested Credential Provisioner (its IAM principal, keys, policy and "
+        ++ "role, then its Vault Target generation), asks AWS directly with the elevated "
+        ++ "verifier whether any of it remains, and fails if it does. Retained-custody "
+        ++ "credentials such as the Authority backup store retire only through decommission, "
+        ++ "which this command does not perform. Other identities are refused rather than "
         ++ "reported deleted. This command never accepts a cascade option."
     )
     [flagOption "yes" Nothing Nothing "Confirm the deletion"]
@@ -3350,6 +3385,88 @@ adminGroup =
     "Scoped maintenance"
     "Maintain services in the selected deployment."
     [ group
+        "aws"
+        "AWS maintenance"
+        "Observe the generated AWS operational credential of the selected deployment."
+        [ group
+            "credentials"
+            "Generated AWS credential"
+            "The generated operational credential: observe it, prove the elevated credential, create the Lifecycle-provider credential and retire it. Showing its scoped policy and the ordinary-delete retirement of the Authority backup principal are not available yet."
+            [ leaf
+                "status"
+                "Observe the AWS credential state"
+                "Read the selected deployment's admission history from its Authority and report whether any AWS credential obligation exists. A deployment that never admitted a cloud capability has none."
+                []
+                [ example
+                    ["admin", "aws", "credentials", "status"]
+                    "Check whether this deployment holds AWS credential obligations."
+                ]
+            , leaf
+                "verify"
+                "Prove the elevated test credential"
+                "Take the elevated credential through the ephemeral ingress (the safe test-secrets.dhall fixture, else the prompt) and make one read-only STS identity call. Reports the account and principal; stores nothing and changes no AWS resource."
+                []
+                [ example
+                    ["admin", "aws", "credentials", "verify"]
+                    "Confirm the fixture's elevated credential is accepted by AWS."
+                ]
+            , leaf
+                "reconcile"
+                "Create the generated AWS credential"
+                "Test identities only, after `control services`, with a safe test-secrets.dhall fixture. Brings up the scope's registry, publishes the runtime image there and reads its digest back, deploys the Target Secret Agent and Authority Backup adapter, establishes the Authority backup (first-reconcile member zero, the first real AWS change) and installs the Lifecycle-provider credential through the attested Credential Provisioner, then reads it back from the Vault Target. The elevated credential comes through the same ephemeral ingress as `verify`, is never stored, and its IAM effects are real. A rerun is idempotent."
+                []
+                [ example
+                    ["admin", "aws", "credentials", "reconcile"]
+                    "Create the generated Lifecycle-provider credential for this deployment."
+                ]
+            , leaf
+                "revoke"
+                "Retire the generated AWS credential"
+                "Test identities only. Revokes the Lifecycle-provider credential this deployment's reconcile installed, through the attested Credential Provisioner, and reads back that its IAM principal, role and Vault Target material are absent. It does not remove the Authority backup principal or its S3 copy; the ordinary delete does."
+                []
+                [ example
+                    ["admin", "aws", "credentials", "revoke"]
+                    "Retire the generated Lifecycle-provider credential."
+                ]
+            ]
+            []
+            []
+        ]
+        []
+        []
+    , group
+        "services"
+        "Platform components"
+        "Diagnostics for the local platform components. Desired-state reconcile and delete are not available yet."
+        [ leaf
+            "list"
+            "List the platform component catalog"
+            "Print each component's name, namespace and the pinned public images it runs. Reads only this build's catalog; no deployment, cluster or credential is consulted."
+            []
+            [ example
+                ["admin", "services", "list"]
+                "See which components the platform defines and which images they pin."
+            ]
+        , leaf
+            "status"
+            "Observe the platform components of the selected deployment"
+            "Read each catalog component's namespace and Pods from the selected deployment's own cluster credential and report it as not deployed, as ready or not ready Pods, or as unobservable. Never reads an ambient kubeconfig."
+            []
+            [ example
+                ["admin", "services", "status"]
+                "See which platform components the selected deployment runs."
+            ]
+        , leafWithArgs
+            "logs"
+            "Show recent logs of one platform component"
+            "Print the last lines of every container of every Pod of one catalog component, read from the selected deployment's own cluster credential. An unknown component is refused with the catalog's names; an absent namespace is reported, not shown as empty logs."
+            [argument "component" "COMPONENT" "A component name from `admin services list`."]
+            [optionalOption "tail" Nothing "INTEGER" "Lines per container, 1 to 1000 (default 50)"]
+            [example ["admin", "services", "logs", "redis", "--tail", "20"] "Show Redis's recent log lines."]
+        ]
+        []
+        []
+    , group
         "vault"
         "Vault maintenance"
         "Use the selected control plane's Bootstrap Broker."

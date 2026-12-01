@@ -25,9 +25,13 @@ module Prodbox.ControlPlane.LifecycleAuthorityAuthentication
   , withTargetSecretAgentAuthenticatedTransport
   , withSelectedTargetSecretAgentAuthenticatedTransport
   , withAuthorityBackupAuthenticatedTransport
+  , withAuthorityBackupAuthenticatedTransportAt
   , withTlsRetentionAuthenticatedTransport
   , externalCallerServiceAccount
   , externalCallerVaultRole
+  , externalCallerLogin
+  , withLifecycleAuthorityAuthenticationAtVault
+  , withLifecycleAuthorityAuthenticatedTransportAt
   , externalCallerLoginWithToken
   , lifecycleAuthenticationConstants
   , externalCallerPrincipal
@@ -95,7 +99,9 @@ import Prodbox.ControlPlane.LocalClient
   , LocalTargetSecretAgentError
   , LocalTlsRetentionError
   , withLocalAuthorityBackupAuthenticatedTransport
+  , withLocalAuthorityBackupAuthenticatedTransportAt
   , withLocalLifecycleAuthorityAuthenticatedTransport
+  , withLocalLifecycleAuthorityAuthenticatedTransportAt
   , withLocalLifecycleAuthorityProviderAuthenticatedTransport
   , withLocalLifecycleAuthorityRetainedDeliveryAuthenticatedTransport
   , withLocalLifecycleAuthorityTlsWorkflowAuthenticatedTransport
@@ -261,61 +267,75 @@ withHostLifecycleAuthorityAuthenticationResolved
   -> IO (Either LifecycleAuthorityAuthenticationError value)
 withHostLifecycleAuthorityAuthenticationResolved caller repoRoot kubeconfigResult action = do
   basicsResult <- loadUnencryptedBasics repoRoot
-  case (kubeconfigResult, basicsResult, lifecycleAuthenticationConstants) of
-    (Left detail, _, _) ->
+  case (kubeconfigResult, basicsResult) of
+    (Left detail, _) ->
       pure (Left (LifecycleAuthorityHomeKubeconfigUnavailable detail))
-    (_, Left detail, _) ->
+    (_, Left detail) ->
       pure (Left (LifecycleAuthorityHomeIdentityUnavailable detail))
-    (_, _, Left err) -> pure (Left err)
-    (Right kubeconfig, Right basics, Right (bounds, lifetime)) ->
-      case mapLeft LifecycleAuthorityScopeInvalid (mkAuthorityScope (basicsClusterId basics)) of
-        Left err -> pure (Left err)
-        Right scope -> do
-          environment <- homeKubectlEnvironment kubeconfig
-          let address = VaultAddress (basicsVaultAddress basics)
-          session <-
-            newVaultSession
-              address
-              realSessionClock
-              (externalCallerLogin address environment repoRoot caller)
-          signerResult <-
-            resolveTransitRequestSigningCapability
-              session
-              (externalCallerPrincipal caller)
-              (controlPlaneSigningKeyRefFor (externalCallerPrincipal caller))
-          case signerResult of
+    (Right kubeconfig, Right basics) -> do
+      environment <- homeKubectlEnvironment kubeconfig
+      withLifecycleAuthorityAuthenticationAtVault
+        caller
+        repoRoot
+        (basicsClusterId basics)
+        (VaultAddress (basicsVaultAddress basics))
+        environment
+        action
+
+-- | The caller-bound authentication once the scope identity, the Vault the
+-- caller logs in to and the kubectl environment that mints its token are known.
+-- The home path derives all three from the unencrypted basics; a kind scope
+-- supplies them from its bootstrap projection and its Vault transport.
+withLifecycleAuthorityAuthenticationAtVault
+  :: ExternalLifecycleAuthorityCaller
+  -> FilePath
+  -> Text
+  -> VaultAddress
+  -> [(String, String)]
+  -> (LifecycleAuthorityAuthentication -> IO value)
+  -> IO (Either LifecycleAuthorityAuthenticationError value)
+withLifecycleAuthorityAuthenticationAtVault caller repoRoot clusterId address environment action =
+  case ( mapLeft LifecycleAuthorityScopeInvalid (mkAuthorityScope clusterId)
+       , lifecycleAuthenticationConstants
+       ) of
+    (Left err, _) -> pure (Left err)
+    (_, Left err) -> pure (Left err)
+    (Right scope, Right (bounds, lifetime)) -> do
+      session <-
+        newVaultSession
+          address
+          realSessionClock
+          (externalCallerLogin address environment repoRoot caller)
+      signerResult <-
+        resolveTransitRequestSigningCapability
+          session
+          (externalCallerPrincipal caller)
+          (controlPlaneSigningKeyRefFor (externalCallerPrincipal caller))
+      case signerResult of
+        Left detail ->
+          pure (Left (LifecycleAuthoritySigningCapabilityUnavailable detail))
+        Right signer -> do
+          -- This is an observation from the configured Vault session,
+          -- not an independently provisioned bootstrap trust anchor.
+          manifestSignerResult <-
+            readAuthorityManifestPublicKey (vaultAuthorityManifestSigner session)
+          case manifestSignerResult of
             Left detail ->
-              pure
-                ( Left
-                    (LifecycleAuthoritySigningCapabilityUnavailable detail)
-                )
-            Right signer ->
-              do
-                -- This is an observation from the configured Vault session,
-                -- not an independently provisioned bootstrap trust anchor.
-                manifestSignerResult <-
-                  readAuthorityManifestPublicKey
-                    (vaultAuthorityManifestSigner session)
-                case manifestSignerResult of
-                  Left detail ->
-                    pure
-                      ( Left
-                          (LifecycleAuthorityManifestSignerUnavailable detail)
-                      )
-                  Right (_, publicKey) ->
-                    action
-                      LifecycleAuthorityAuthentication
-                        { lifecycleAuthenticationBounds = bounds
-                        , lifecycleAuthenticationProviders =
-                            transitAuthenticatedClientProviders
-                              signer
-                              (pure (Right scope))
-                              (readRetainedAuthorityEpoch session)
-                              lifetime
-                        , lifecycleAuthenticationManifestSignerDigest =
-                            manifestPublicKeyDigest publicKey
-                        }
-                      >>= pure . Right
+              pure (Left (LifecycleAuthorityManifestSignerUnavailable detail))
+            Right (_, publicKey) ->
+              Right
+                <$> action
+                  LifecycleAuthorityAuthentication
+                    { lifecycleAuthenticationBounds = bounds
+                    , lifecycleAuthenticationProviders =
+                        transitAuthenticatedClientProviders
+                          signer
+                          (pure (Right scope))
+                          (readRetainedAuthorityEpoch session)
+                          lifetime
+                    , lifecycleAuthenticationManifestSignerDigest =
+                        manifestPublicKeyDigest publicKey
+                    }
 
 lifecycleAuthorityManifestSignerDigest
   :: LifecycleAuthorityAuthentication
@@ -359,6 +379,24 @@ withLifecycleAuthorityAuthenticatedTransport authentication action = do
         LifecycleAuthorityLocalTransportUnavailable
         result
     )
+
+-- | The ordinary authenticated transport to an Authority reached through a
+-- caller-supplied scope-bound kubectl environment (a kind scope), not the home
+-- kubeconfig.
+withLifecycleAuthorityAuthenticatedTransportAt
+  :: [(String, String)]
+  -> LifecycleAuthorityAuthentication
+  -> ( AuthenticatedClientTransport 'LifecycleAuthorityRuntime
+       -> IO value
+     )
+  -> IO (Either LifecycleAuthorityAuthenticationError value)
+withLifecycleAuthorityAuthenticatedTransportAt environment authentication action =
+  mapLeft LifecycleAuthorityLocalTransportUnavailable
+    <$> withLocalLifecycleAuthorityAuthenticatedTransportAt
+      environment
+      (lifecycleAuthenticationBounds authentication)
+      (lifecycleAuthenticationProviders authentication)
+      action
 
 withLifecycleAuthorityProviderAuthenticatedTransport
   :: LifecycleAuthorityAuthentication
@@ -506,6 +544,24 @@ withAuthorityBackupAuthenticatedTransport authentication action = do
         AuthorityBackupLocalTransportUnavailable
         result
     )
+
+-- | The ordinary authenticated transport to the Authority Backup adapter of a
+-- kind scope, reached through a caller-supplied scope-bound kubectl
+-- environment.
+withAuthorityBackupAuthenticatedTransportAt
+  :: [(String, String)]
+  -> LifecycleAuthorityAuthentication
+  -> ( AuthenticatedClientTransport 'AuthorityBackupRuntime
+       -> IO value
+     )
+  -> IO (Either LifecycleAuthorityAuthenticationError value)
+withAuthorityBackupAuthenticatedTransportAt environment authentication action =
+  mapLeft AuthorityBackupLocalTransportUnavailable
+    <$> withLocalAuthorityBackupAuthenticatedTransportAt
+      environment
+      (lifecycleAuthenticationBounds authentication)
+      (lifecycleAuthenticationProviders authentication)
+      action
 
 withTlsRetentionAuthenticatedTransport
   :: LifecycleAuthorityAuthentication

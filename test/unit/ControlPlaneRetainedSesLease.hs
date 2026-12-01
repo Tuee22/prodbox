@@ -214,11 +214,8 @@ controlPlaneRetainedSesLeaseSuite =
         `shouldBe` Nothing
 
     it "keeps the production lease and authority-clock path free of legacy transports" $ do
-      runtimeSource <- readFile "src/Prodbox/Lifecycle/LeaseRuntime.hs"
       sesSource <- readFile "src/Prodbox/Infra/AwsSesStack.hs"
       leaseClientSource <- readFile "src/Prodbox/ControlPlane/RetainedSesLeaseClient.hs"
-      runtimeSource `shouldNotContain` "Prodbox.Gateway"
-      runtimeSource `shouldNotContain` "checkpointAuthorityGatewayEndpoint"
       sesSource `shouldNotContain` "observeGatewayAuthorityTime"
       sesSource `shouldNotContain` "waitForGatewayAuthorityTime"
       sesSource `shouldNotContain` "leaseProjectionModelBCodec"

@@ -1,3 +1,110 @@
+## prodbox admin aws credentials status
+prodbox admin aws credentials status - Observe the AWS credential state
+
+Read the selected deployment's admission history from its Authority and report whether any AWS credential obligation exists. A deployment that never admitted a cloud capability has none.
+Examples:
+- prodbox admin aws credentials status  # Check whether this deployment holds AWS credential obligations.
+
+## prodbox admin aws credentials verify
+prodbox admin aws credentials verify - Prove the elevated test credential
+
+Take the elevated credential through the ephemeral ingress (the safe test-secrets.dhall fixture, else the prompt) and make one read-only STS identity call. Reports the account and principal; stores nothing and changes no AWS resource.
+Examples:
+- prodbox admin aws credentials verify  # Confirm the fixture's elevated credential is accepted by AWS.
+
+## prodbox admin aws credentials reconcile
+prodbox admin aws credentials reconcile - Create the generated AWS credential
+
+Test identities only, after `control services`, with a safe test-secrets.dhall fixture. Brings up the scope's registry, publishes the runtime image there and reads its digest back, deploys the Target Secret Agent and Authority Backup adapter, establishes the Authority backup (first-reconcile member zero, the first real AWS change) and installs the Lifecycle-provider credential through the attested Credential Provisioner, then reads it back from the Vault Target. The elevated credential comes through the same ephemeral ingress as `verify`, is never stored, and its IAM effects are real. A rerun is idempotent.
+Examples:
+- prodbox admin aws credentials reconcile  # Create the generated Lifecycle-provider credential for this deployment.
+
+## prodbox admin aws credentials revoke
+prodbox admin aws credentials revoke - Retire the generated AWS credential
+
+Test identities only. Revokes the Lifecycle-provider credential this deployment's reconcile installed, through the attested Credential Provisioner, and reads back that its IAM principal, role and Vault Target material are absent. It does not remove the Authority backup principal or its S3 copy; the ordinary delete does.
+Examples:
+- prodbox admin aws credentials revoke  # Retire the generated Lifecycle-provider credential.
+
+## prodbox admin services list
+prodbox admin services list - List the platform component catalog
+
+Print each component's name, namespace and the pinned public images it runs. Reads only this build's catalog; no deployment, cluster or credential is consulted.
+Examples:
+- prodbox admin services list  # See which components the platform defines and which images they pin.
+
+## prodbox admin services status
+prodbox admin services status - Observe the platform components of the selected deployment
+
+Read each catalog component's namespace and Pods from the selected deployment's own cluster credential and report it as not deployed, as ready or not ready Pods, or as unobservable. Never reads an ambient kubeconfig.
+Examples:
+- prodbox admin services status  # See which platform components the selected deployment runs.
+
+## prodbox admin services logs
+prodbox admin services logs - Show recent logs of one platform component
+
+Print the last lines of every container of every Pod of one catalog component, read from the selected deployment's own cluster credential. An unknown component is refused with the catalog's names; an absent namespace is reported, not shown as empty logs.
+Options:
+- --tail <INTEGER> - Lines per container, 1 to 1000 (default 50)
+
+Examples:
+- prodbox admin services logs redis --tail 20  # Show Redis's recent log lines.
+
+## prodbox admin vault status
+prodbox admin vault status - Observe scoped Vault state
+
+Read the selected Vault's storage generation and recovery state through its Bootstrap Broker.
+Examples:
+- prodbox admin vault status  # Read the Vault generation before maintenance.
+
+## prodbox admin vault rotate-unlock-bundle
+prodbox admin vault rotate-unlock-bundle - Rotate the selected Vault unlock bundle
+
+Confirm the original Vault storage generation and reuse the same operation ID when retrying. Both passwords are read at the prompt.
+Options:
+- --generation <GENERATION> - Original Vault storage generation
+- --operation-id <ID> - Stable operation ID for this action and its retries
+
+Examples:
+- prodbox admin vault rotate-unlock-bundle --generation vault-store-test-generation --operation-id vault-change-1  # Rotate the scoped unlock bundle.
+
+## prodbox admin vault rotate-transit-key
+prodbox admin vault rotate-transit-key - Rotate an allowlisted Vault Transit key
+
+Confirm the original Vault storage generation and reuse the same operation ID when retrying.
+Options:
+- --generation <GENERATION> - Original Vault storage generation
+- --operation-id <ID> - Stable operation ID for this action and its retries
+
+Examples:
+- prodbox admin vault rotate-transit-key prodbox-active-config --generation vault-store-test-generation --operation-id vault-change-1  # Rotate the scoped Transit key.
+
+## prodbox admin vault reset-ambiguous-initialization
+prodbox admin vault reset-ambiguous-initialization - Recover from an ambiguous Vault initialization
+
+Confirm the original storage generation and use its audited recovery action. This requires the original operation ID on retry.
+Options:
+- --generation <GENERATION> - Original Vault storage generation
+- --operation-id <ID> - Stable operation ID for this action and its retries
+- --yes - Confirm replacement of the original storage generation
+
+Examples:
+- prodbox admin vault reset-ambiguous-initialization --generation vault-store-test-generation --operation-id vault-change-1 --yes  # Recover the confirmed ambiguous Vault generation.
+
+## prodbox admin vault pki status
+prodbox admin vault pki status - Observe scoped Vault PKI
+
+Read the selected Broker's latest PKI baseline observation.
+Examples:
+- prodbox admin vault pki status  # Observe Vault PKI through the selected control plane.
+
+## prodbox admin vault pki issue-test-cert
+prodbox admin vault pki issue-test-cert - Issue a short-lived test certificate
+
+Use the bounded PKI test role in the selected test deployment.
+Examples:
+- prodbox admin vault pki issue-test-cert  # Issue the short-lived PKI test certificate.
+
 ## prodbox admin-action run
 prodbox admin-action run - Run one signed Admin Action
 
@@ -696,6 +803,20 @@ Test identities only, after `control services`. Renders the Authority's role con
 Examples:
 - prodbox control authority-deploy  # Deploy the Authority runtime.
 
+## prodbox control target-agent-deploy
+prodbox control target-agent-deploy - Deploy the Target Secret Agent runtime into the test environment
+
+Test identities only, after `control services`. Renders the agent's role configuration with the repository's generator, points it at the management Vault, applies its namespace, ServiceAccounts, ConfigMap, Deployment, Service and worker roles from the locally imported runtime image (no registry), and reports readiness read from the Pod. The agent registers the Vault Target that receives generated credentials. On failure it reports the container log's tail; nothing is repaired by hand.
+Examples:
+- prodbox control target-agent-deploy  # Deploy the Target Secret Agent runtime.
+
+## prodbox control authority-backup-deploy
+prodbox control authority-backup-deploy - Deploy the Authority Backup adapter runtime into the test environment
+
+Test identities only, after `control services`, with a safe test-secrets.dhall fixture. Takes the backup bucket and region from the fixture's backend coordinates, renders the adapter's role configuration with the repository's generator, points it at the management Vault, applies its namespace, ServiceAccount, ConfigMap, Deployment, Service and recovery-observer role from the locally imported runtime image (no registry), and reports readiness read from the Pod. The adapter is member zero of the first-reconcile plan. On failure it reports the container log's tail; nothing is repaired by hand.
+Examples:
+- prodbox control authority-backup-deploy  # Deploy the Authority Backup adapter runtime.
+
 ## prodbox control backup
 prodbox control backup - Back up the test environment's Vault and MinIO data inside its retained root
 
@@ -754,12 +875,61 @@ Examples:
 ## prodbox delete
 prodbox delete - Delete the selected deployment's cloud-owned resources and keep the local plane
 
-Requires --yes. Reads the deployment's operation journal directly. A deployment that never admitted a cloud capability answers `Nothing to delete` without cloud credentials, Vault initialization or any change, and a second run answers the same; an unresolved or unreadable journal is refused. The kind environment, local services, trust and journal are always retained. Cloud capabilities are delivered by later phases, so an admitted deployment is refused rather than reported deleted. This command never accepts a cascade option.
+Requires --yes. Reads the deployment's operation journal directly. A deployment that never admitted a cloud capability answers `Nothing to delete` without cloud credentials, Vault initialization or any change, and a second run answers the same; an unresolved or unreadable journal is refused. The kind environment, local services, trust and journal are always retained. For a test identity that admitted a capability, this retires the generated Lifecycle-provider credential through the attested Credential Provisioner (its IAM principal, keys, policy and role, then its Vault Target generation), asks AWS directly with the elevated verifier whether any of it remains, and fails if it does. Retained-custody credentials such as the Authority backup store retire only through decommission, which this command does not perform. Other identities are refused rather than reported deleted. This command never accepts a cascade option.
 Options:
 - --yes - Confirm the deletion
 
 Examples:
 - prodbox delete --yes  # Delete the deployment's cloud-owned resources (none, when never admitted).
+
+## prodbox status
+prodbox status - Observe local control and current lifecycle admission
+
+Read the selected deployment's local control and Authority journal. Reports unavailable dependencies, the journal source and the next deletion action.
+Examples:
+- prodbox status  # View lifecycle and local control observations.
+
+## prodbox plan reconcile
+prodbox plan reconcile - Plan reconciliation for the selected deployment
+
+Read the same retained operation that control reconcile uses and identify outstanding observations or prerequisites.
+Examples:
+- prodbox plan reconcile  # Inspect the next action for the selected control deployment.
+
+## prodbox plan delete
+prodbox plan delete - Plan deletion of the selected deployment's AWS resources
+
+Uses the same admission assessment as delete. Reports the intended scope, journal source, and any condition that prevents execution.
+Examples:
+- prodbox plan delete  # Inspect the deletion decision for the selected deployment.
+
+## prodbox operations list
+prodbox operations list - List recorded operations in the selected scope
+
+Show the current control operation, any pending management restore and the fresh Authority admission verdict.
+Examples:
+- prodbox operations list  # Read the selected deployment's current operations.
+
+## prodbox operations show
+prodbox operations show - Show a recorded operation
+
+Read the exact current control or pending management restore ID.
+Examples:
+- prodbox operations show aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa  # Show a recorded operation
+
+## prodbox operations resume
+prodbox operations resume - Resume a recorded operation
+
+Reuse the original kind operation and deadline or resume the pending management restore with its verified backup.
+Examples:
+- prodbox operations resume aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa  # Resume a recorded operation
+
+## prodbox operations cancel
+prodbox operations cancel - Record cancellation before publication
+
+Cancel an owner-first control operation when a send attempt is independently excluded. A possible send requires settlement.
+Examples:
+- prodbox operations cancel aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa  # Record cancellation before publication
 
 ## prodbox config setup
 prodbox config setup - Interactively author config
@@ -1064,11 +1234,12 @@ Examples:
 - prodbox test status 123456789  # Inspect a retained mutation campaign.
 
 ## prodbox test cleanup
-prodbox test cleanup - Recover unused mutation storage
+prodbox test cleanup - Retire a registered test run
 
-Remove a recorded unused mutation volume from its original Docker daemon and verify exact absence.
+Retire a settled test root after exact control read-back, or recover a recorded unused mutation volume.
 Examples:
 - prodbox test cleanup 123456789  # Recover unused storage for a retained mutation campaign.
+- prodbox test cleanup run-0123456789abcdef0123456789abcdef  # Retire a registered test root and retain its reports.
 
 ## prodbox test init
 prodbox test init - Create prodbox.test.dhall

@@ -10,7 +10,31 @@ _prodbox() {
     3)
       case "$words[2,2]" in
         "admin")
-          words=("vault")
+          words=("aws" "services" "vault")
+          _describe 'subcommand' words
+          ;;
+      esac
+      ;;
+    4)
+      case "$words[2,3]" in
+        "admin aws")
+          words=("credentials")
+          _describe 'subcommand' words
+          ;;
+      esac
+      ;;
+    5)
+      case "$words[2,4]" in
+        "admin aws credentials")
+          words=("status" "verify" "reconcile" "revoke")
+          _describe 'subcommand' words
+          ;;
+      esac
+      ;;
+    4)
+      case "$words[2,3]" in
+        "admin services")
+          words=("list" "status" "logs")
           _describe 'subcommand' words
           ;;
       esac
@@ -210,7 +234,7 @@ _prodbox() {
     3)
       case "$words[2,2]" in
         "control")
-          words=("status" "plan" "reconcile" "services" "unlock" "protected-unlock" "vault-status" "broker-init" "broker-unseal" "broker-baseline" "lifecycle-status" "authority-deploy" "backup" "restore" "delete" "import-artifact" "discard-artifact-staging" "inspect-node-archive" "inspect-image-attempt")
+          words=("status" "plan" "reconcile" "services" "unlock" "protected-unlock" "vault-status" "broker-init" "broker-unseal" "broker-baseline" "lifecycle-status" "authority-deploy" "target-agent-deploy" "authority-backup-deploy" "backup" "restore" "delete" "import-artifact" "discard-artifact-staging" "inspect-node-archive" "inspect-image-attempt")
           _describe 'subcommand' words
           ;;
       esac

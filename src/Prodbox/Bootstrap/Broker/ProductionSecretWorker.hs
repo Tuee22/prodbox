@@ -58,6 +58,7 @@ import Prodbox.Bootstrap.Broker.KubernetesWorker
   ( KubernetesWorkerBoundary (..)
   , productionKubernetesWorkerBoundary
   , readProjectedServiceAccountToken
+  , vaultWorkloadShapeFromAddress
   )
 import Prodbox.Bootstrap.Broker.PgpBoundary
   ( GeneratedRootCiphertext
@@ -214,7 +215,11 @@ runProductionSecretWorker configPath operation = do
     Left failure -> failWorker (renderBootstrapBrokerSettingsError failure)
     Right settings -> do
       storeResult <- productionExistingBootstrapStoreBoundary settings
-      kubernetesResult <- productionKubernetesWorkerBoundary
+      kubernetesResult <-
+        either
+          (pure . Left)
+          productionKubernetesWorkerBoundary
+          (vaultWorkloadShapeFromAddress (brokerVaultAddress settings))
       case (storeResult, kubernetesResult) of
         (Right store, Right kubernetes) ->
           runBoundWorker settings store kubernetes operation

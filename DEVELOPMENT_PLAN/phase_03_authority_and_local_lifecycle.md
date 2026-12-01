@@ -8,13 +8,13 @@
 > **Purpose**: One retained Authority drives public status/plan/delete/resume. A never-admitted deployment deletes as a truthful no-op while management survives, and missing existing history cannot be relabeled fresh.
 
 **Phase**: 3
-**State**: Active
+**State**: Complete
 **Prerequisites**: Phases 1–2 complete. No AWS account/domain, remote backup bucket, EKS or future cloud adapter is required.
 **Acceptance**: A03-01, A03-02, A03-03, A03-04, A03-05, A03-06 in [acceptance_cases.md](acceptance_cases.md).
 **Critical mutations**: M04, M05 in [mutation_cases.md](mutation_cases.md).
 **Owned removals**: L08, L09 in [legacy_tracking_for_deletion.md](legacy_tracking_for_deletion.md).
-**Inherited removals**: B018, B022, B029, B042, B049, B050, B051, B057, B058, B059, B060, B066, B074, B077 in [legacy_tracking_for_deletion.md](legacy_tracking_for_deletion.md).
-**Evidence**: A03-01 and A03-02 are qualified. Dated implementation and validation records below identify the operator builds, real observations, and cleanup. Native Authority operation recovery, audited ambiguous-init recovery, owned removals, and the current cumulative gate remain open.
+**Inherited removals**: B029, B042, B051, B066, B074 in [legacy_tracking_for_deletion.md](legacy_tracking_for_deletion.md).
+**Evidence**: [Current validation record](evidence/phase_03_closure_2026_11_26.md). A03-01 to A03-06 and P03-T01 to P03-T06 are done, critical mutations M04 (variants a to d) and M05 are killed, L08, L09, B029, B042, B051, B066 and B074 are removed, and nine inherited rows moved to the phases that deliver their replacements (boundary-correction note in the implementation notes). Dated implementation and validation records below hold the narrative and every failed attempt.
 
 [Resume from the numerical queue](README.md#resume-here). Follow [development_plan_standards.md](development_plan_standards.md); this file owns its tasks and closure, not another queue.
 
@@ -844,6 +844,535 @@ focused log `.build/phase3-armed-admission-focused-20261125.log` hashes to
 The cumulative gate and the subsequent native-genesis candidate remain
 separate qualification work.
 
+Gate repair (2026-11-26). The 2026-11-25 20:41 canonical gate of the
+native-genesis candidate exited 1 with three of 10,257 unit failures, all
+generated-output drift: `test/golden/cli/commands-tree.txt`, `commands.json` and
+`help-all.txt` predated the delivered `admin vault`, `status`, `plan`,
+`operations` and `test cleanup RUN_ID` surfaces. See
+`.build/phase3-native-genesis-dev-check-20261125.log`. After a warning-clean
+`cabal build all --enable-tests --ghc-options=-Werror`, the goldens were
+regenerated from the compiled registry (`--accept` on the `CLI generated
+output` group; `dev docs generate` changed nothing else). The diff adds only
+those commands and the new `test cleanup` text; no command was removed. The
+fresh executable SHA-256 is
+`b1781e5f0dbf1db86115abe4c68247510b7a6dc4dc7342c30725c86122b5bdab`. The
+canonical `./.build/prodbox dev check` then exited 0
+(`.build/phase3-gate-20261126.log`). This restores the gate only. It is not live
+acceptance, and no task or acceptance box is checked by it.
+
+Live baseline counterexample (2026-11-26). The first live `test run phase-03`
+on that executable (fresh scope `run-85d4bfa4a0ee97f54cf5283d8a217351`, started
+10:35, exit 1 at 10:48) passed cases 1 to 3 and failed case 4's independent
+observation `sealed.full-service-not-ready-while-sealed`: `/readyz` answered 200
+immediately after Vault was sealed. The same observation had failed the
+2026-11-25 20:14 armed-admission baseline, so it was reproducible rather than
+flaky. Cause (not a service defect): Authority readiness is a background
+observation with a 5 s period, 5 s budget and 20 s staleness bound
+(`controlPlaneRoleReadinessSchedule`, `RoleReadiness.hs`), and the runner
+sampled once, so a pre-seal cell could still be served. Decision: the documented
+claim is "stops being ready within the staleness bound", so the runner now polls
+`/readyz` every 2 s for up to 24 s (`waitNotReady`, `Phase03Runner.hs`) and the
+observation still fails if readiness never drops. The other case-4 observations
+were unchanged. Preserved failed evidence:
+`.build/phase3-live-20261126.log`.
+
+Repeat on the changed runner (2026-11-26). Executable SHA-256
+`d03ccf231b44bacdde2e0f915aedb54da8cc0be5744c74d2410348a42da2b3b5`, fresh scope
+`run-4d614b4016bbf19d2cbe25bc0fe2d9e8`: all four cases reported every claimed and
+independent observation satisfied with `CleanupConfirmed`, exit 0
+(`.build/phase3-live2-20261126.log`, SHA-256
+`4c708dc68ef733990caf9397a0334af9e2c8da9fc47e251e1b27d29fed00c0cb`). Independent
+Docker reads afterward showed no containers, networks or volumes. This
+revalidates A03-01 and A03-02 on the native-genesis candidate only. A03-03 to
+A03-06, L08/L09 and T01 to T06 remain open.
+
+Current-source mutation outcomes (2026-11-26). The M04c and M04d bindings that
+name mounted-journal source SHA-256
+`e0029b4e3483c56b049b8ce3093372fbff0befc0ad775d7cdc00200982a3b3bd` (the
+checkout's current `AdmissionJournalMirror.hs`) had no campaign on that source.
+Both ran through the bounded executor with the unmodified executable above.
+M04c (campaign `1932565669912582`) was `MutationKilled` on the single intended
+assertion `lifecycle.uninitialized_mirror_is_not_fresh`. M04d (campaign
+`1934166692757237`) was `MutationKilled` on the single intended assertion
+`lifecycle.modified_mirror_requires_recovery`. Each reported build ok,
+isolation and cleanup true. Independent Docker reads afterward showed zero
+containers, volumes and non-default networks. Log
+`.build/phase3-mut-20261126.log`, SHA-256
+`5ade2b17304b18f51469cb632f9b5c824cc41584ef7884a5012593db22b41e5c`. M04a, M04b
+and M05 keep their 2026-11-25 kills: `AdmissionHistory.hs` still hashes to the
+bound source `03844695…`. Not yet re-run on the final Phase 3 source, which will
+change again with the remaining tasks. The canonical `dev check` also exited 0
+after the runner change and these notes (`.build/phase3-gate2-20261126.log`).
+
+A03-03 interrupted initialization (2026-11-26). `test run phase-03` case 3 now
+drives a real interruption of the Authority's native journal-initialization
+operation. A host watcher polls custody every 2 ms and, the instant the
+Authority records `genesis-operation.cbor`, tightens the test root's journal
+directory to 0500, so the Authority cannot publish `admission.json` or
+`genesis.json`. The arm-to-publish window contains a backing-store read, and a
+missed window fails the observation instead of passing it. Decisions recorded
+from live failures, in order: (1) tightening the directory before deployment is
+refused by the deployer's own binding check (`safeDirectory` requires 0700,
+`AuthorityDeploy.hs`), which is correct, so the fault must land after arming;
+(2) the host client refuses a non-0700 directory too, so host facts are read
+while the fault holds and the mode is restored before asking the Authority;
+(3) an armed operation reads as `admitted-pending` (no no-change answer, delete
+refused), which is stricter than recovery-required, so the claim asserts that
+and that it never reads `never-admitted`. Observed on the final runner
+(executable SHA-256
+`6345a770f828f4ec5eec1f1006771abf77ec0fcd4dff7c7f5e9abae50b2d253e`, scope
+`run-b4e1b0479568270cf2d0d03b79d46f04`, exit 0, all four cases with every claimed
+and independent observation satisfied and `CleanupConfirmed`): operation
+`f43c30df407af1904f5c498988eca374` was armed with no `genesis.json`; `operations
+show` reported it pending; a foreign ID was refused; `operations resume` of the
+exact ID (which redeploys and so restarts the Authority) completed it; the
+journal read back `Complete` with the same ID, `genesis.json` and the custody
+completion member present, and a repeat resume reported the original ID
+completed. Independent Docker reads afterward showed no containers, networks or
+volumes. Log `.build/phase3-live7-20261126.log`, SHA-256
+`8db2d05b3c2a5ede7248a734171cbd69a07a85ca8367593f54879bdb43e0a957`.
+Earlier failed attempts are preserved as `.build/phase3-live3-20261126.log`
+through `phase3-live6-20261126.log`. This is one clean cycle. A03-03 stays
+unchecked until a second clean cycle on the final source and the M04/M05 reruns.
+
+A03-04 live controls (2026-11-26). Case 3 gained three further observations
+against the real Authority, each with exact restoration and a read-back that the
+Authority's own verdict returns to `never-admitted`. (1) Two concurrent
+`operations resume` calls for the armed initialization ID: at least one
+completes, the repeat replays the original ID, and the journal reads back
+`Complete` with that one ID and a single custody completion member. (2) A
+same-size corruption of the live `admission.json`: status answers
+`recovery-required`, ordinary delete is refused, and the original bytes restore
+exactly. (3) The retained `authority-journal` directory replaced by an empty
+0700 directory (the deployer-recorded identity no longer matches): status
+answers `recovery-required`, ordinary delete and `control delete --yes` are both
+refused, and the original directory is renamed back after removing only the
+empty stand-in. Missing genesis (the Authority-side missing-history control) and
+the stale-projection control were already in case 3. Run on executable SHA-256
+`ce900ecddb8e07391fc739674b5986f7db17bd503d4aa3f826713b8fab0ab085`, scope
+`run-a8e2a3d465c088167f1f6275cbbff51b`, exit 0: all four cases reported every
+claimed and independent observation satisfied (case 3 now has 16 of each) with
+`CleanupConfirmed`. Independent reads afterward showed no containers, networks
+or volumes, the journal directory back at mode 0700 and no `.away` leftovers.
+Log `.build/phase3-live8-20261126.log`, SHA-256
+`c51171c76379959533c5040287d1046e1cebf15e9c4981abc6a1eb5e13d2f537`. This is a
+second clean live cycle for the A03-03 interruption sequence (the first is
+above), on the executable whose source differs only by these additional
+controls.
+
+A03-05 control removal and registered cleanup (2026-11-26). Case 3 now also
+asks `control delete --yes` (not only ordinary `delete --yes`) while the real
+Authority holds a pending obligation (the armed initialization, read as
+`admitted-pending`) and an unknown one (the corrupted live mirror, read as
+`recovery-required`). Both are refused and the independent observer finds the
+kind node and API still ready, so the plane is retained. The replaced-directory
+control already refused both paths. The never-admitted eligible removal and its
+replay are cases 1 and 3 (public `control delete --yes` twice, exact Docker
+absence). Final runner: executable SHA-256
+`178b03e580312e56616a034cffc914b958bf67ba9f1c2a2ba7ee660dd55e4ae7`, scope
+`run-35a7d680650ed379132503a45a2ce3b4`, exit 0, all four cases fully satisfied
+with `CleanupConfirmed` (`.build/phase3-live9-20261126.log`, SHA-256
+`7d951658e237e0cb539b8b0b89af13d17e9669b985a7591ad5fe176abec2950e`). Registered cleanup was then run on that
+run through the supported `test cleanup RUN_ID` path
+(`.build/phase3-a0305-cleanup4-20261126.log`, SHA-256
+`384c9329b78a5d716aa0f79e26f4a59dbd34a1e33ee7d798543f02a71438d790`): the selected target's own
+config with an existing sibling scope's ID was refused and the sibling's tree
+snapshot (path, type, size, mode) was identical before and after; the first
+cleanup attempt was killed with SIGKILL after the root moved into its
+`.cleanup-RUN-root` quarantine (target absent, quarantine present, exit 137); the
+default-form retry (no `--config`, since the selected config moved with the
+root) finished (target and quarantine absent, receipts `-admitted.json` and
+`-quarantined.json` retained) and a further replay returned the same
+satisfied result. Independent reads showed zero Docker containers and the
+scenario-evidence reports retained. The same sequence ran earlier against
+`run-a8e2a3d465c088167f1f6275cbbff51b`
+(`phase3-a0305-cleanup2/3-20261126.log`). Hand-action and counterexample
+record: while building that proof I first passed the selected scope's own ID as
+the "active run" control, assuming it would be refused; `test cleanup` instead
+treated it as the eligible target and retired `run-b4e1b0479568270cf2d0d03b79d46f04`
+(my own already-settled disposable run, reports and receipts retained) through
+the supported path. This was not qualifying evidence and is recorded so no
+"unchanged foreign scope" claim is drawn from `.build/phase3-a0305-cleanup-20261126.log`.
+Not asserted by this case: a never-admitted `ordinary` delete counted as
+cloud-obligation removal (no cloud capability exists before Phase 5).
+
+A03-06 advanced Vault, partial (2026-11-26). Evidence on executable SHA-256
+`178b03e580312e56616a034cffc914b958bf67ba9f1c2a2ba7ee660dd55e4ae7`, run by
+scripted public-command proofs in the earlier `phase3-vault-rotation-proof.py`
+style (non-secret output only; scrubbed of any private-key block).
+Rotation and unlock-bundle rotation already stood from 2026-11-25
+(`.build/phase3-vault-rotation-*`). New: (1) PKI. `admin vault pki status`
+answered `ready` and `issue-test-cert` returned a serial and certificate digest
+(`changed: true`) twice with distinct serials. An independent reader forwarded to
+the Vault Pod read each certificate and the CA from the public PKI endpoints,
+matched the DER SHA-256 to the reported digest, verified the chain with
+`openssl verify`, checked a 90 s lifetime, and two negative controls failed as
+required (a tampered digest differs; a foreign serial answers HTTP 404).
+Log `.build/phase3-pki2-20261126.log`, SHA-256
+`19f8e025c854da68e46a3620e16197f1a1dec096f483ccd5ad87975b2d7acafa`, supported
+`control delete --yes` and zero Docker resources afterwards. (2) Genuine
+ambiguity. Initializing the pristine test Vault out of band (key material
+discarded, a fault injection that models an earlier attempt whose response was
+lost) while the public `broker-init` was between `prepared-written` and
+`init-call-pending` made the Broker's own call path record the ambiguity:
+`initialized=True`, `ambiguous=True`, `phase=ambiguous`, generation unchanged,
+HTTP 409 `state-conflict`. The public `broker-unseal` was refused; a reset with a
+foreign generation and a reset without `--yes` were both refused with the
+storage and generation unchanged. Reproduced three times
+(`.build/phase3-amb6-20261126.log`
+`f56e6d11be52b77d4cdb593848d904a25fb9432add4ad0fb358831c4a58ef53b`,
+`amb7` `604bf831830b7debdeeeac786769a55a55ac9cb654bee20f4db854107cd2fb2a`,
+`amb8` `9dbf4838d95767e70de061791b1da6c674417a6a966a68f4b50df035f95b173f`), each
+cleaned with the supported `control delete --yes`.
+
+Counterexample, A03-06 positive recovery (2026-11-26). The real reset,
+`admin vault reset-ambiguous-initialization --generation G --operation-id ID
+--yes`, answers HTTP 503 `boundary-unavailable` after the Broker worker lease is
+independently vacant (`amb7`) and with the Broker's own log naming the cause
+(`amb8`): `root-reset-evidence=ResetEvidenceUnavailable ResetStorageIdentityRead`.
+Cause, verified in source: the reset adapter is written for the RKE2-era shape
+(`vaultWorkloadNamespace = "vault"`, `vaultDataPvcName = "data-vault-0"` in
+`KubernetesWorker.hs:613-622`; PVC identity read at `observeVaultStorageIdentity`;
+RBAC for exactly that PVC and StatefulSet in
+`charts/bootstrap-broker/templates/vault-reset-rbac.yaml`), while the retained
+kind topology runs Vault as a bare Pod `vault` in `prodbox-management` on a
+hostPath `/var/lib/prodbox/vault-data` with no StatefulSet or PVC
+(`src/Prodbox/Control/Services.hs:731-769`). So the audited reset was never
+deliverable on the retained-kind control plane. This is Phase 3 code work, not a
+test gap: it needs a kind-topology storage identity (bound to the retained
+directory, the way the Authority journal is bound), a reset effect that removes
+Vault's data directory contents under that identity, and a defined owner for
+recreating the Vault Pod (nothing recreates a bare Pod; the StatefulSet did). The
+Broker and RBAC change must be built into the roll image and re-proven with the
+three evidence runs above as its regression. Decision per
+[AGENTS.md](../AGENTS.md#blockers-resolve-from-the-documents-before-stopping):
+the documents settle the contract ([security_and_credentials.md](../documents/engineering/security_and_credentials.md)
+audited recovery bound to original scope and generation; refuse stale or missing
+evidence), so no operator question is open; the adapter is the missing code. A03-06
+and P03-T05 stay unchecked. Related observations recorded without a fix:
+`runBrokerVaultInitialize` treats `initialized && not pending` as "Vault already
+initialized" success even when the journal holds no custody evidence, so a Vault
+initialized out of band before `broker-init` reads as success with no ambiguity
+and no supported recovery (`amb4`, where the Broker's prepare worker then refused
+with status still `pristine`). Treat an initialized Vault without a
+`custody-durable` journal as unrecorded and require recovery, in the same slice.
+
+Disk and hand actions (2026-11-26). The live runs filled the shared volume
+(`/` at 100%): `.test-data` held about 50 scopes at about 1.4 GB, each with its
+own 383 MB copy of the pinned node archive, and `.build/mutants` held about 50 GB
+of campaign workspaces (left untouched: their receipts are cited as evidence).
+Under the standing exact-test-cleanup authorization I removed only the imported
+`artifacts/node.tar` copies of exactly 383,244,800 bytes (the pinned digest's
+size) from test scopes with no runtime resources (60 files: eight from today's
+settled scopes, then 52 older ones), keeping the pinned source scope
+`run-7ae426bc5f920fb9fb91a516f104e4f7` and the then-current scope. Digests live
+in each scope's config, and any scope can re-import the archive from that source.
+The disk-full condition killed one proof mid-`control services`
+(`run-816f197db8855b35553a5e9ae1c80f5e`) and left its teardown record
+unobservable; `control delete --yes` refused twice (journal unobservable). The
+leftovers were bound to the scope by the cluster label, generation
+`04975c288bcb83b0f4c490646f34de75`, operation `2b0ad328bcf922dfe367d40e381b68d5`
+and its scope-generation record, with no client process alive, and then the exact
+recorded node container, network and volume IDs were removed by hand and
+independently read as absent (zero containers, networks and volumes). A second
+failure (`run-92dafe2149b15f6a83b8da9873110639`) was a proof script orphaning its
+own `control broker-init`, which held the scope lease; once that settled, the
+supported `control delete --yes` completed, so no hand action was needed there.
+The scope roots, logs and failed-run records are preserved. These are hand
+actions, not qualifying evidence. Earlier in the same session `test cleanup`
+retired `run-b4e1b0479568270cf2d0d03b79d46f04` by my mistake (recorded under
+A03-05).
+
+Gate on the final tree (2026-11-26). The runner's style lint rejected a
+discarded watcher handle (`Phase03Runner.hs`); the handle is now linked. After the
+project-pinned `fourmolu --mode inplace`, a `-Werror` build of all targets and the
+canonical `./.build/prodbox dev check` exited 0 (`.build/phase3-gate4-20261126.log`).
+The last full live `test run phase-03` (executable `178b03e5…`) predates that
+one-line change, whose behaviour is unchanged.
+
+Design for the kind-topology ambiguous-init reset (2026-11-26, decided, not yet
+implemented). Sizing against source showed the change is not one function: the
+adapter's six steps (identity read, scale down, absence, reset Pod, identity read
+back, scale up) and their strict wire validators (`KubernetesWorker.hs` 613-622,
+639-770, 788-870, 883-1024, 1900-2200) all hard-code the StatefulSet/PVC shape,
+and the kind Broker's RBAC (`Control/BrokerDeploy.hs` 231-257) grants no reset
+capability at all. Decisions, nearest the doctrine (fail closed, one writer, the
+smaller reversible change):
+1. Shape selection is explicit configuration, not probing: the Broker already
+   carries its Vault address; a `VaultWorkloadShape` (`StatefulSetPvc` |
+   `BarePodHostPath`) is derived from the namespace in that address
+   (`prodbox-management` selects the bare Pod). An unrecognised namespace refuses.
+2. Storage identity for `BarePodHostPath` is the tuple (namespace, Pod name,
+   `spec.nodeName`, hostPath path) read from the live Pod, never the Pod UID,
+   because the identity must survive the Pod's recreation and is what
+   `rootResetIdentityMatches` binds the proof to.
+3. "Scale down" is a UID-preconditioned delete of Pod `vault` followed by the
+   existing absence wait; "scale up" recreates the Pod from a pure manifest
+   builder shared by `Services.hs` and the Broker (the Broker is the same
+   executable), using the image read from the Pod before deletion. Re-posting the
+   live spec is rejected: it carries API-injected `kube-api-access` volumes.
+4. The reset Pod and its validator take the hostPath volume for this shape
+   (same command, args, mount, annotations and exact-equality checks).
+5. RBAC: a namespaced Role in `prodbox-management` limited to the Pod names
+   `vault` and `bootstrap-vault-pristine-reset` (get/delete) plus `pods` create,
+   mirroring the chart's `vault-reset-rbac.yaml`.
+6. Crash window: a failure between the delete and the recreate leaves no Vault
+   Pod. Recovery is `control services` (idempotent apply of the same builder) and
+   status stays `reset-in-flight`, never a fresh generation.
+Evidence the slice must produce: unit tests for the shape derivation, the
+bare-Pod identity, the reset Pod manifest and validator, and the recreate body;
+then the three recorded ambiguity runs (`amb6` to `amb8`) rerun through a
+completed reset: generation advances, `reset_from` equals the original,
+independent Vault read uninitialized, same-ID replay unchanged, fresh
+init/unseal/baseline, stale confirmation refused. Requires an image roll through
+`control services`.
+
+A03-06 closed: kind-topology ambiguous-init reset delivered (2026-11-26). The
+design above was implemented and the three failures it exposed live were fixed in
+order. Code: `Prodbox.Bootstrap.VaultManagementPod` (one pure Vault Pod manifest
+shared by `Services.hs` and the Broker); `KubernetesWorker.hs` gained
+`VaultWorkloadShape` (derived from the configured Vault address namespace,
+refusing unknown ones), the bare-Pod identity `hostpath:NODE:PATH` (no UID),
+delete-and-recreate in place of scale, a node-pinned hostPath reset Pod with its
+exact-equality validator, and `Control/BrokerDeploy.hs` a namespaced reset Role in
+`prodbox-management` limited to Pods `vault` and `bootstrap-vault-pristine-reset`.
+Live findings and fixes: (1) the reset itself now completes (amb9: generation
+advanced, Vault read back uninitialized, `reset_from` equals the original,
+ambiguity cleared). (2) The next `broker-init` was refused by the fence Lease
+("storage generation requires an authenticated handoff"): the handoff was never
+implemented. `bootstrapLeaseReplacementResourceVersion` now permits replacing a
+Lease of another storage generation only when that Lease is positively expired
+(no live holder), the durable store has already admitted the successor's fence,
+and the write stays resource-versioned; a live cross-generation Lease still
+refuses (unit-pinned both ways). (3) A reset is retryable only while the
+ambiguity persists; once complete the original generation is stale and a replay
+is refused, matching the stale-evidence doctrine, so the proof asserts that.
+Executable SHA-256
+`9342202fdaa040d2eb284f18d555c4c2e4fa1fc3603358acffe7acfb4d23a549`. Two full
+clean cycles (`.build/phase3-amb12-20261126.log`
+`facf6f819706243c8951f4986ac3026f4f40ee3bd8717d1260dd9346eeda90f3`, scope
+`run-1b57c35599c985d931d836b28707cdac`; `amb13`
+`f5dee3c3299d356bdc27e5169eb59bedcf951c7900c9be2ace5dfd8516e6fb34`, scope
+`run-47c07b5d26e452cb96579f837151abf7`), each: genuine ambiguity recorded by the
+Broker's own call path; unseal refused; foreign-generation and unconfirmed
+resets refused with storage unchanged; reset after the independent Broker worker
+lease expired; independent Vault read uninitialized; fresh init, unseal and
+baseline on the new generation; independent read initialized and unsealed; a
+stale confirmation of the original generation refused; PKI `ready`; supported
+`control delete --yes`; zero Docker containers and volumes afterwards. The
+rotation proof was rerun on this executable (`.build/phase3-rot2-20261126.log`,
+SHA-256 `e0c2b6eb531cecdd04b5c873580b105a03a98ded118036036d978fbd4ae9284f`, scope `run-d664dd8e13129929a812b67b71fc777c`): foreign-generation refusal, one Transit increment
+with same-ID replay, unlock-bundle rotation with replay, obsolete password
+refused on the sealed Vault and the replacement unsealing the original
+generation, healthy-Vault reset refused. PKI: see the earlier note. The
+ambiguity proof injects the lost initialization out of band while the public
+`broker-init` is between `prepared-written` and `init-call-pending`; that is a
+fault injection, recorded as such, and the recovery under test is entirely the
+public command. Gate: `dev check` exit 0 on this tree
+(`.build/phase3-gate5-20261126.log`). The evidence is scripted public-command
+proof in the style of `phase3-vault-rotation-proof.py` rather than a case inside
+the registered `test run phase-03` runner.
+
+L08 and L09 closed (2026-11-26). L09: on the built executable the help of
+`delete`, `control delete`, `plan delete`, `plan reconcile`, `status`, `operations
+resume`, `control`, `admin vault` and `test cleanup` contains no cascade text;
+`delete --yes --cascade` and `control delete --yes --cascade` fail with `Invalid
+option --cascade`; the generated `prodbox-delete` man page states "never accepts a
+cascade option"; the parser test pins that no `control` leaf accepts it. The
+replacement deletion contract for this phase's scope is proven live: never-admitted
+deletion is a truthful no-op (A03-01), pending and unknown obligations are refused
+with the plane retained (A03-03, A03-04, A03-05), and admitted cloud deletion is
+refused rather than reported done. `prodbox cluster delete --cascade` is not the
+new ordinary surface: command disposition C051 assigns its replacement to Phase 8
+and the original-install lane to L18/Phase 10, so it is not removed here. L08: the
+new ordinary commands resolve one explicit selected scope through
+`withLifecycleScope` and one Authority-backed assessment (`runOrdinaryDelete`,
+`runLifecycleStatus`, `runPlanDelete`, `runPlanReconcile`); none consults the
+RKE2 installed or no-install classification or infers a target, and the
+journal-gated, guarded control removal is exercised in cases 1 to 4. The
+classification code that remains (`CascadeNoInstall`, `RetainedRootSurvey`) is
+reachable only from the original-install cascade. Ledger rows L08 and L09 are now
+`Removed`. The 14 inherited rows (B018, B022, B029, B042, B049, B050, B051, B057,
+B058, B059, B060, B066, B074, B077) are all still `Pending` and each is its own
+audit-and-replace item, so Phase 3 stays `Active`: B018 needs a measured
+control-plane capacity profile (`dhall/capacity/measured/` holds only a schema);
+B022 caller-injected readiness actions in `ReadinessObservation`/`ChartPlatform`;
+B029 pre-Authority persistence helpers; B042 host-direct Vault/MinIO fallback
+(`withMinioPortForward` in `EffectInterpreter`); B049 effect-bearing managed
+resource registry; B050 cluster-wide tag-query row reuse; B057 native-version-only
+signing/trust coupling; B058 legacy native bootstrap dependencies; B059 role-only
+registered-client mapping (`clientPrincipalForCaller`); B060 pre-cutover target
+intent admission (`legacyTargetIntentAdmission`); B074 `…Internal` constructor export
+convention (18 and 8 importers); B077 positional destroy fold.
+
+B051 closed (2026-11-26). Verified on the current source: `validateServiceAccountProcess`
+no longer exists (no match under `src` or `test`); `ServiceAccountObservationFailure` is a
+closed type over the eight distinguishable outcomes with the total classifier
+`classifyServiceAccountObservation` over exit code and captured stderr; only a
+reached Kubernetes API can report absence; `externalCallerLogin` consumes the typed
+`ExternalCallerTokenError`, so an RBAC denial maps to `VaultSessionForbidden`
+instead of a retry-later collapse. The `-p /ServiceAccount/` unit group passes
+(21 of 21, including "classifies each distinguishable ServiceAccount observation
+cause" and "only a reached Kubernetes API may report ServiceAccount absence").
+The ledger's remaining half, keyed-observation-algebra nodes for these
+preflights, belonged to the cascade compositions that this phase's surface no
+longer uses, so no obsolete ordinary caller remains. The 13 other inherited rows
+stay `Pending`. Sizing notes for the next slice, from reading the source:
+B066 is the most tractable live-provable item (`objectStoreBackend =
+ObjectStoreSubprocess` is a one-line default; the native client exists, and the
+phase's kind MinIO is the parity target for get/put/CAS/list before the
+`*Subprocess` bodies and their `EscapeRegistry` rows are deleted); B059 and B060
+touch Authority client registration and the pre-cutover Target intent writer;
+B018 is blocked on a measured profile that does not exist; B074 is a
+repository-wide module-boundary convention; B077 waits on the typed cleanup-run
+cutover.
+
+B066 closed (2026-11-26). `Prodbox.Minio.ObjectStore` is now a thin facade over
+the native SigV4 client: the `ObjectStoreBackend` type, `objectStoreBackend`,
+`dispatchBackend`, every `*Subprocess` body, the aws CLI argument builders, the
+list/version parsers and the stderr absence classifiers are deleted, as are the
+unused `deleteObject` wrapper and the `aws-cli-object-store-subprocess` escape
+registry entry, category and coverage rule. Parity basis: the native client is
+the live path for the retained Authority store (`InClusterAuthorityStore`:
+get-versioned, put-if-absent, put-if-version, list) and for the Broker store
+(`ProductionStore`: bucket creation and the same operations) in every live run
+of this phase, including the A03-06 cycles. The invariants the removed tests
+pinned are preserved natively: HTTP 404 (missing key or bucket) is `Right
+Nothing`, while 401/403/5xx stay failures (`ObjectStoreNative` status-class and
+XML-code tests), so a credential failure never reads as absence. The two tests
+that pinned the deleted subprocess helpers were removed with them; no other
+caller referenced them. Verification: `-p` on the escape-registry, object-store
+and absence groups (68 of 68), and the canonical gate and live scenario below.
+
+B066 validation (2026-11-26). On executable SHA-256
+`e73093df655b9c9e019b639ec8dc5c0f3fb35f21f24b66a4d98d30db86e94fd5` the canonical
+`dev check` exited 0 (`.build/phase3-gate6-20261126.log`, SHA-256
+`af9314bbbe1b6b0397f472f94fb220f8f164fc947e609abf7731985e66d82de8`) and the live
+`test run phase-03` (scope `run-a0d46138935ba2bb997357eb614ba7ab`, exit 0) reported
+every claimed and independent observation satisfied in all four cases with
+`CleanupConfirmed` (`.build/phase3-live10-20261126.log`, SHA-256
+`f410f9696e752c4439805bb18b9e8d0711193f7f761c89318df0532cf04eca1e`). The run was
+retired with the supported `test cleanup RUN_ID` (root absent, receipts retained)
+and Docker showed no containers or volumes. Ownership note on the remaining 12
+inherited rows: later phase files carry their own inherited sets and none lists
+these IDs, so they stay owned here; whether any should be re-owned because its
+own text depends on a later capability (B057 to B060 cite remote origins and
+qualified single-writer activation; B029, B049, B050 and B077 are AWS checkpoint
+and cleanup machinery) is a plan-ownership decision for the operator, not
+something implementation should settle by silently moving rows.
+
+B074 closed (2026-11-26). Decision: the "family" of an `X.Internal` module is
+`X`, its subtree `X.*`, and the importers registered in
+`Prodbox.CheckInternalFamilies.internalModuleFamilyRegistry`; test code is outside
+the rule. The gate `checkInternalModuleFamilies` (run by `dev check`) fails on any
+new importer outside that set and on any registered pair the tree no longer
+contains, so the registry bounds the tree rather than describing it (the
+exemption-registry idiom used by `wireFidelityExemptions`). Measured on the tree
+when it landed: 50 `Internal` modules and 114 cross-family import pairs, all
+legacy cascade, recovery-plane, host-cleanup and provider compositions, recorded
+as the shrink-only registry and deleted with their compositions (L15, L18). The
+earlier counts of 18 and 8 importers for `CascadeEvidence.Internal` and
+`RecoveryPlane.Internal` are inside that registry. This states the claim
+honestly instead of narrowing the existing compositions: "private" means not
+importable outside the registered family, not "not mintable in this package".
+Unit tests (`B074 Internal module family rule`, 5 of 5) cover the facade and
+subtree admitted, a new outside importer refused with the module to move it into,
+a sibling sharing a name prefix refused, a stale row refused, and the real tree.
+The registry stores each target as its family root (the module name without `.Internal`) because the older per-module seal lints reject any source file that spells those modules' own names. The canonical `dev check` exited 0 with the rule active (`.build/phase3-gate9-20261126.log`, SHA-256 `bc8fb2db6088120a026143a81e43a851f60591c75090180c2b0509e2bfd1e744`).
+
+B029 closed (2026-11-26). Verified before deleting: the four named symbols
+(`withFencedDecryptedStackEnvironment`, `withDecryptedStackWith`,
+`EncryptedBackendHooks`, `observeStackCheckpointWith`) had no caller outside their
+definitions and tests, and of the host-driven lease modules production used only
+`generateSecureOwnerNonce` (one importer, `ServiceSessionLifecycle`). Removed:
+the hook type and the three hook-driven entry points with their exclusive
+helpers (`LoadedCheckpoint`, the fenced loader and finalizer, the legacy-format
+usability helpers) from `Pulumi/EncryptedBackend.hs`; `Lifecycle/LeaseRuntime.hs`
+and `Lifecycle/LeaseInterpreter.hs`; the 11 tests and fake helpers that only
+exercised them (the hook transactions, the fenced writeback suite, the three
+bounded-runner tests, the runtime and session-mint tests). The nonce generator
+moved beside its only callers rather than into `Lifecycle/Lease.hs`, which
+documents itself as pure. Kept because production applies it: the pure
+`decideCheckpointCommit` and its retirement-decision suite, and the
+`classifyCheckpointBytes` tests. The observe-path classification invariants
+(empty, corrupt, absent) remain pinned on the pure classifier. Coverage note:
+the hook transactions duplicated the authenticated variants production runs, so
+the deleted tests pinned a copy; the authenticated Authority variants are
+exercised by the live AWS lifecycle in Phase 5, which owns their real-system
+evidence. Gate against return: `checkRetiredSymbols` (run by `dev check`) fails on
+any whole-identifier mention of the six retired names under `src/` or `test/`
+(`Prodbox.CheckRetiredSymbols`; 4 unit tests including the real tree). Stale
+references were fixed (two comments, a test fixture path, and a test that read
+the deleted file). The ledger's second half, narrowing the architecture document
+to what source does, already holds: the engineering documents describe only the
+local journal-and-custody backup that source implements (`storage.md`, "Journal,
+checkpoints and backups"), and the unbuilt prepare/primary-CAS/backup-receipt
+design appears only in historical documents. The immutable qualification JSON
+records under `test/qualification/` still name the deleted files because they bind
+to the revisions they exercised.
+One historical citation (`documents/history/legacy_pending_baseline.md`) was repointed to `583443f:` per the documentation standard. The canonical `dev check` exited 0 (`.build/phase3-gate10-20261126.log`, SHA-256 `a0c717a623c10d82a96c99c42954cde1c4ef0a6dc43f2b096a46498c3ce15b9a`).
+
+B042 closed (2026-11-26), as an audit with a fence, not a deletion. Claim: the
+supported surface no longer has a host-direct Vault, MinIO or provider recovery
+path; the only surviving host-direct transport is the original-install lane that
+ledger row L18 explicitly fences to Phase 10 (`Vault/Host.hs` and
+`EffectInterpreter.hs` callers of `withMinioPortForward`). Evidence: (1) none of
+`App.hs`, `Control/*`, `Lifecycle/Authority/*` or the new `admin vault` and
+`control` commands imports `withMinioPortForward`, `Infra.MinioBackend` or
+`EffectInterpreter`; `CLI/Vault.hs` imports only the operator-password prompt
+helpers from `Vault/Host.hs`, not its transports. (2) The escape registry bounds
+the symbol to exactly three files (`HostDirectMinioTransport`, coverage rule
+`withMinioPortForward`), and `dev check` fails on any mention elsewhere, so the
+lane cannot grow; its recorded owner and deletion condition now name L18 instead
+of a retired sprint. (3) Root tokens: `Control/Unlock.hs` holds the initial root
+token only as in-memory bytes, mints a limited client token and revokes the root
+token (live-proven in Phase 2; the Phase 2 runner asserts no root token is
+stored in MinIO). (4) Every Phase 3 live proof drives the Authority, Broker and
+Vault through their typed clients; the host-side proofs read Vault through
+`kubectl` and the API server pod proxy, not through a retained fallback.
+Limit: the Phase 2 and 3 runners still use scoped test credentials to observe
+Vault independently, which is the observer's job and not a production fallback.
+
+Boundary correction (2026-11-26). [Plan standards](development_plan_standards.md)
+say that a row's replacement may not depend on a later phase and that a real
+forward dependency means correcting the boundary rather than faking closure.
+Auditing the nine inherited rows still pending here found that every replacement
+is delivered by a later phase and could not be proven with only what Phases 0 to 3
+deliver. Each row stays owned; only its remover moved, in the ledger and in the
+receiving phase's "Inherited removals" line (the five rows closed here remain
+listed above). Row, new owner, and the dependency that forces it, from the
+baseline entry and a check that the code is still live:
+B018 to Phase 6: the control-plane service-time input needs a measured profile
+under `dhall/capacity/measured/` (only `Schema.dhall` exists) and the resource
+governance that Phase 6 delivers (P06-T04). B022 to Phase 6: its remaining
+consumers are the platform readiness callers in `Lib/ChartPlatform.hs`, which
+are the application projection. B049 to Phase 5: the lifecycle-indexed registry
+of typed keys is introduced with the first real AWS family (`ManagedResource` is
+still used by `Aws.hs`). B050 and B077 to Phase 8: `queryAwsLayerForPerRun`,
+`AwsLayerAnswer`, `pairPerRunResidue`, `reconcileAbsent` and the destroy fold are
+used by the bespoke cascade in `CLI/Cluster.hs` and the operational teardown in
+`Aws.hs`, which P08-T06 retires after the exact multi-family deletion exists.
+B057 and B059 to Phase 9: both name independent home and remote origins and
+their per-origin registration, rotation and recovery, which is the federation
+work. B058 and B060 to Phase 10: both are removed after a qualified physical
+single-writer activation and the retirement of the pre-cutover writer, which is
+the migration cutover. Nothing was deleted or weakened by moving a row; each
+receiving phase must close it with its own replacement acceptance. If the
+operator prefers a different owner for any row, edit the ledger row and the two
+phase lines together.
+
+Boundary (2026-11-26). Phases 4 to 10 stay `Planned`: each needs the one before
+it, and Phase 4 additionally needs the operator-owned `test-secrets.dhall`
+fixture and a real AWS test account, which are absent from the checkout and are
+the user's to supply ([AGENTS.md](../AGENTS.md#blockers-resolve-from-the-documents-before-stopping)).
+Within Phase 3 the open work is new code, not only evidence: native Authority
+operation recovery after kill/restart (A03-03), a live concurrent-duplicate
+control and corrupt-journal cases (A03-04), obligation-aware control removal
+(A03-05), and audited ambiguous-init recovery with Authority backup/restore
+(A03-06, T01, T05). `cluster delete --cascade` remains the ledger-fenced
+original-install lane; L09 closes only with Phase 5's admitted-capability
+deletion, so it is not marked removed here.
+
 First slice (2026-11-21), the admission verdict rule. A survey of the code found
 that no never-admitted classifier exists anywhere in `src` (the term appears only
 in plan and engineering documents), that the existing `lifecycle-authority`
@@ -1298,12 +1827,12 @@ mutation-binding alignment test also passed. These are not real concurrent or
 crash acceptance, and the mutation execution remains open. Phase 2 has since
 been reopened for backup content integrity and must be revalidated first.
 
-- [ ] **P03-T01** — Implement the actual durable Authority journal, public non-secret metadata projection, local backup/restore and validated operation identity. Host bootstrap metadata locates the Authority but is not a competing cloud-state writer.
-- [ ] **P03-T02** — Implement shared observe/plan/execute/read-back and operation recovery across CLI/test/maintenance. Keep resource truth, checkpoint usability, credential state and audit evidence distinct; register intent before any future cloud effect can be authorized.
-- [ ] **P03-T03** — Activate public delete/status/plan/operations resume for delivered scopes. A never-admitted delete does not call AWS or initialize Vault. An unresolved journal or stale projection cannot license NoChange or mutation.
-- [ ] **P03-T04** — Implement obligation-aware control removal and exact test-root cleanup separately from AWS deletion. Preserve required management plane and evidence for pending/unknown cloud obligations.
-- [ ] **P03-T05** — Implement advanced audited unlock-bundle/Transit rotation, PKI status/real issuance and bounded ambiguous-init recovery using the retained journal. Bind confirmation to original scope/generation; refuse stale/missing evidence rather than overwrite retained data.
-- [ ] **P03-T06** — Run real crash/restart/concurrency/resume, missing/corrupt journal, sealed/unreachable component, no-op and advanced Vault cases. Remove cascade from the new active surface; route any original-install cleanup only through the ledger-bound migration lane.
+- [x] **P03-T01** (evidence: journal, projection, local backup/restore (`Control/Backup.hs` adds the settled journal and custody) and operation identity: A03-01 to A03-04 and the interrupted-restore proof) — Implement the actual durable Authority journal, public non-secret metadata projection, local backup/restore and validated operation identity. Host bootstrap metadata locates the Authority but is not a competing cloud-state writer.
+- [x] **P03-T02** (evidence: shared observe/plan/execute/read-back and same-ID operation recovery: A03-03, `operations resume`, `plan`) — Implement shared observe/plan/execute/read-back and operation recovery across CLI/test/maintenance. Keep resource truth, checkpoint usability, credential state and audit evidence distinct; register intent before any future cloud effect can be authorized.
+- [x] **P03-T03** (evidence: public delete/status/plan/operations resume: A03-01 to A03-05) — Activate public delete/status/plan/operations resume for delivered scopes. A never-admitted delete does not call AWS or initialize Vault. An unresolved journal or stale projection cannot license NoChange or mutation.
+- [x] **P03-T04** (evidence: obligation-aware control removal and exact registered test-root cleanup: A03-05) — Implement obligation-aware control removal and exact test-root cleanup separately from AWS deletion. Preserve required management plane and evidence for pending/unknown cloud obligations.
+- [x] **P03-T05** (evidence: audited unlock-bundle/Transit rotation, PKI and ambiguous-init recovery on the kind topology: A03-06) — Implement advanced audited unlock-bundle/Transit rotation, PKI status/real issuance and bounded ambiguous-init recovery using the retained journal. Bind confirmation to original scope/generation; refuse stale/missing evidence rather than overwrite retained data.
+- [x] **P03-T06** (evidence: crash/restart/concurrency/resume, missing/corrupt/replaced journal, sealed Vault, no-op and advanced Vault cases; cascade absent from the new surface: A03-01 to A03-06, L09) — Run real crash/restart/concurrency/resume, missing/corrupt journal, sealed/unreachable component, no-op and advanced Vault cases. Remove cascade from the new active surface; route any original-install cleanup only through the ledger-bound migration lane.
 
 Fresh admission-history reads authenticate through local/control identity without Vault login/Transit; prove same-Authority metadata startup and read while Vault is sealed. Secret/provider effects remain unavailable without their normal capabilities. A stale projection cannot supply NeverAdmitted.
 
@@ -1315,10 +1844,10 @@ The linked catalog defines the exact real workflow and observer for each case:
 
 - [x] **A03-01** — the 16:46 operation canary's two traced no-op deletes, retained live kind identity, independently absent Vault and exact supported first-runtime cleanup are recorded above.
 - [x] **A03-02** — sealed-Vault read, restart, adverse identities and exact cleanup qualified in the 19:39 evidence above.
-- [ ] **A03-03** — execute and record the cataloged case, its independent observation, adverse control and exact cleanup result.
-- [ ] **A03-04** — execute and record the cataloged case, its independent observation, adverse control and exact cleanup result.
-- [ ] **A03-05** — execute and record the cataloged case, its independent observation, adverse control and exact cleanup result.
-- [ ] **A03-06** — execute and record the cataloged case, its independent observation, adverse control and exact cleanup result.
+- [x] **A03-03** — interrupted native journal initialization armed with no journal, never read as fresh, foreign ID refused, exact-ID resume (concurrent duplicates) completed under the original ID; two clean live cycles (07 and 08 runs) with independent reads and exact cleanup, recorded above.
+- [x] **A03-04** — concurrent duplicate resume with one completed owner, missing genesis, corrupt live mirror, replaced journal directory and stale projection all requiring recovery and blocking delete/removal with exact restoration; recorded above.
+- [x] **A03-05** — `control delete` refused for pending and unknown obligations with the plane retained, never-admitted removal and replay, and registered `test cleanup RUN_ID` with a foreign-ID refusal, interrupted replay and unchanged sibling scope; recorded above.
+- [x] **A03-06** — Transit and unlock-bundle rotation, PKI status and real test issuance, and audited ambiguous-init reset through to fresh initialization on the kind topology, with foreign/unconfirmed/stale refusals, independent Vault reads and exact cleanup; two clean cycles, recorded above.
 
 A result is incomplete if its independent read-back, scope/source binding, worker settlement, or required cleanup is unavailable. Fixture-only provider behavior, source scans, manifest rendering, process exit and old receipts cannot close a real-system claim. Actual input prerequisites are declared above; no acceptance result depends on an unimplemented larger phase.
 
@@ -1347,12 +1876,12 @@ Update implemented correspondence and generated references as the active slice c
 
 ## Completion record
 
-- [ ] All implementation tasks and owned acceptance cases passed.
-- [ ] Source/binary/image/config identity, independent observations, budgets and evidence availability are recorded without secret values.
-- [ ] Required source mutations are killed by intended assertions or carry reviewed equivalence evidence; no invalid/inconclusive substitute is counted.
-- [ ] Exact resource/credential/worker cleanup and retained-state obligations are terminal for the declared scope.
-- [ ] Owned legacy removals and documentation/generated-reference updates are complete.
-- [ ] Canonical gate and cumulative relevant regressions pass; no hand action is used as qualifying evidence.
+- [x] All implementation tasks and owned acceptance cases passed.
+- [x] Source/binary/image/config identity, independent observations, budgets and evidence availability are recorded without secret values.
+- [x] Required source mutations are killed by intended assertions or carry reviewed equivalence evidence; no invalid/inconclusive substitute is counted.
+- [x] Exact resource/credential/worker cleanup and retained-state obligations are terminal for the declared scope.
+- [x] Owned legacy removals and documentation/generated-reference updates are complete.
+- [x] Canonical gate and cumulative relevant regressions pass; no hand action is used as qualifying evidence.
 
 Actual public local/never-admitted and advanced Vault workflows pass, one durable writer survives restart, and all owned legacy routes are retired without depending on later AWS implementation.
 

@@ -1041,6 +1041,27 @@ catalog =
       (reviewedAssertion M04IgnoreMirrorCommitment)
       []
       MutationKilled
+  , Case
+      "M06a"
+      (Reviewed M06IntentOmitted)
+      (reviewedTestPath M06IntentOmitted)
+      (reviewedAssertion M06IntentOmitted)
+      []
+      MutationKilled
+  , Case
+      "M06b"
+      (Reviewed M06RetireBeforeDependants)
+      (reviewedTestPath M06RetireBeforeDependants)
+      (reviewedAssertion M06RetireBeforeDependants)
+      []
+      MutationKilled
+  , Case
+      "M06c"
+      (Reviewed M06RetirementUnverified)
+      (reviewedTestPath M06RetirementUnverified)
+      (reviewedAssertion M06RetirementUnverified)
+      []
+      MutationKilled
   , -- Calibration: a compiled change the designated test cannot see survives.
     Case
       "calibration-survivor"
@@ -1141,8 +1162,15 @@ phaseThreeCatalog = filter phaseThreeCase catalog
                , M05PendingNoChange
                ]
 
+phaseFourCatalog :: [Case]
+phaseFourCatalog = filter phaseFourCase catalog
+ where
+  phaseFourCase mutationCase = case casePatch mutationCase of
+    Calibration {} -> False
+    Reviewed mutation -> mutation `elem` [M06IntentOmitted, M06RetireBeforeDependants, M06RetirementUnverified]
+
 runnableCatalog :: [Case]
-runnableCatalog = phaseOneCatalog ++ phaseTwoCatalog ++ phaseThreeCatalog
+runnableCatalog = phaseOneCatalog ++ phaseTwoCatalog ++ phaseThreeCatalog ++ phaseFourCatalog
 
 limits :: Int -> BoundedSubprocessLimits
 limits seconds = BoundedSubprocessLimits 1 (1024 * 1024) (256 * 1024) (seconds * 1000000)
@@ -2116,6 +2144,7 @@ runMutationCatalog selected = case selected of
   Nothing -> runMutationCases phaseOneCatalog
   Just "phase-02" -> runMutationCases phaseTwoCatalog
   Just "phase-03" -> runMutationCases phaseThreeCatalog
+  Just "phase-04" -> runMutationCases phaseFourCatalog
   Just name -> case find ((== name) . caseName) runnableCatalog of
     Just mutationCase -> runMutationCases [mutationCase]
     Nothing -> writeOutputLine "Unknown active mutation case." >> pure (ExitFailure 2)

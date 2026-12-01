@@ -299,6 +299,10 @@ renderAwsAdminJob executionImageReference resources heartbeat prepared = do
                           [ "serviceAccountName" .= awsAdminWorkerServiceAccount
                           , "automountServiceAccountToken" .= False
                           , "restartPolicy" .= ("Never" :: Text)
+                          , -- The worker holds an elevated credential and completes or is
+                            -- abandoned; the coordinator's absence proof must not wait out
+                            -- a default grace period the worker would sit through.
+                            "terminationGracePeriodSeconds" .= (0 :: Int)
                           , "securityContext" .= credentialProvisionerPodSecurityContext
                           , "containers"
                               .= [ object

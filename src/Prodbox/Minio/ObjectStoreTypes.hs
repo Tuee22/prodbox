@@ -1,12 +1,8 @@
--- | Shared Model-B object-store value types. Extracted from
--- "Prodbox.Minio.ObjectStore" (Sprint 1.66) so both the subprocess client
--- ("Prodbox.Minio.ObjectStore") and the native SigV4 client
--- ("Prodbox.Minio.ObjectStoreNative") can share them without a circular import.
--- @Prodbox.Minio.ObjectStore@ re-exports every name here, so external importers
--- are unchanged.
+-- | Shared Model-B object-store value types, shared by the native SigV4 client
+-- ("Prodbox.Minio.ObjectStoreNative") and its facade ("Prodbox.Minio.ObjectStore")
+-- without a circular import.
 module Prodbox.Minio.ObjectStoreTypes
   ( ObjectStoreConfig (..)
-  , ObjectStoreBackend (..)
   , ObjectVersion (..)
   , VersionedObject (..)
   , ConditionalPutResult (..)
@@ -69,16 +65,6 @@ data ObjectStoreConfig = ObjectStoreConfig
   , objectStoreAccessKey :: String
   , objectStoreSecretKey :: String
   }
-  deriving (Eq, Show)
-
--- | Which client performs Model-B object-store operations. Sprint 1.66 adds the
--- native SigV4 client; the @aws@ CLI subprocess remains the default and the
--- config-selectable rollback until the native client's live-MinIO parity is
--- proven, after which the subprocess path is retired through the deletion
--- ledger.
-data ObjectStoreBackend
-  = ObjectStoreSubprocess
-  | ObjectStoreNative
   deriving (Eq, Show)
 
 -- | ETag returned by the S3-compatible store and used for conditional writes.

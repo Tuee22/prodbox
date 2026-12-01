@@ -8,8 +8,8 @@
 -- 'mkSessionCredentialHandle' is called only here, so base→session is
 -- non-convertible by construction.
 --
--- Downstream (NOTE, not 1.62 work): replaces @LeaseRuntime.hs@'s @runAwsAssumeRole@
--- / @sts get-caller-identity@ CLI sites.
+-- Downstream (NOTE, not 1.62 work): replaced the retired host-driven lease
+-- runtime's @runAwsAssumeRole@ / @sts get-caller-identity@ CLI sites.
 module Prodbox.Aws.Native.Sts
   ( StsClient (..)
   , AssumeRoleRequest (..)

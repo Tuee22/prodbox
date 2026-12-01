@@ -889,6 +889,8 @@ import Prodbox.CheckCode
   , validationHarnessClientModules
   )
 import Prodbox.CheckCode qualified
+import Prodbox.CheckInternalFamilies qualified as InternalFamilies
+import Prodbox.CheckRetiredSymbols qualified as RetiredSymbols
 import Prodbox.Cluster.Federation
   ( ChildBootstrapCredential (..)
   , ChildIndex (..)
@@ -993,6 +995,7 @@ import Prodbox.Config.Tier0
   )
 import Prodbox.Config.Tier0 qualified as Tier0
 import Prodbox.ContainerImage qualified as ContainerImage
+import Prodbox.Control.AwsCredentialFlow qualified as CredentialFlow
 import Prodbox.Control.KindKubeconfigYaml
   ( decodeBoundedYamlDocuments
   , matchesPinnedKindKubeadmConfig
@@ -1004,7 +1007,16 @@ import Prodbox.Control.KindNodeBootstrap
   )
 import Prodbox.Control.ManagementPolicy (managementPolicyDigest, managementPolicyManifest)
 import Prodbox.Control.NetworkEnforcement (EnforcementObservation (..), enforcementProven)
+import Prodbox.Control.PlatformCatalog qualified as PlatformCatalog
+import Prodbox.Control.PlatformImages qualified as PlatformImages
+import Prodbox.Control.PlatformObserve qualified as PlatformObserve
+import Prodbox.Control.PlatformReconcile qualified as PlatformReconcile
+import Prodbox.Control.PlatformRegistry qualified as PlatformRegistry
+import Prodbox.Control.PlatformSelection qualified as PlatformSelection
+import Prodbox.Control.ProviderIamVerifier qualified as ProviderVerifier
 import Prodbox.Control.Reconcile (kindUlaSubnet)
+import Prodbox.Control.RuntimeImagePublication qualified as RuntimeImage
+import Prodbox.Control.ScopeVaultAlias qualified as ScopeVaultAlias
 import Prodbox.Control.Unlock
   ( UnlockPolicy (..)
   , VaultState (..)
@@ -1338,6 +1350,7 @@ import Prodbox.Lifecycle.CredentialProvisioner.Execution
 import Prodbox.Lifecycle.CredentialProvisioner.OperatorMaterial
   ( AwsCredentialClass (GatewayDnsCredential, LifecycleProviderCredential)
   )
+import Prodbox.Lifecycle.CredentialProvisioner.Substrate qualified as ProvisionerSubstrate
 import Prodbox.Lifecycle.Decommission.Manifest qualified as Manifest
 import Prodbox.Lifecycle.Decommission.ProgramTag qualified as DecommissionProgramTag
 import Prodbox.Lifecycle.EbsVolume qualified as EbsVolume
@@ -1420,9 +1433,6 @@ import Prodbox.Minio.EncryptedObject
 import Prodbox.Minio.ObjectStore
   ( ObjectStoreConfig (..)
   , defaultObjectStoreBucket
-  , isNoSuchBucketOutput
-  , objectStoreCreateBucketArgs
-  , objectStoreHeadBucketArgs
   )
 import Prodbox.Minio.ObjectStoreTypes (minioClusterServiceEndpoint)
 import Prodbox.Minio.RootCredential (minioRootPassword, minioRootUser)
@@ -1454,6 +1464,7 @@ import Prodbox.PrerequisiteId
   , prerequisiteIdEngagesIamHarness
   , prerequisiteIdText
   )
+import Prodbox.PublicChartPins qualified as ChartPins
 import Prodbox.PublicEdge
   ( PublicEdgeReadinessObservation (..)
   , authPathPrefix
@@ -1470,6 +1481,7 @@ import Prodbox.PublicEdge
   , substrateIdentityIssuerUrl
   , substratePublicRouteUrl
   )
+import Prodbox.PublicImagePins qualified as ImagePins
 import Prodbox.Pulsar.Client qualified as PulsarClient
 import Prodbox.Pulsar.Codec qualified as PulsarCodec
 import Prodbox.Pulsar.Envelope qualified as PulsarEnvelope
@@ -1478,16 +1490,12 @@ import Prodbox.Pulsar.Topic qualified as PulsarTopic
 import Prodbox.Pulsar.TopicResidue qualified as PulsarTopicResidue
 import Prodbox.Pulumi.EncryptedBackend
   ( CheckpointObservability (..)
-  , EncryptedBackendError (..)
-  , EncryptedBackendHooks (..)
   , PulumiScratch (..)
   , PulumiStackRef (..)
   , classifyCheckpointBytes
   , fileBackendEnvironment
-  , observeStackCheckpointWith
   , renderCheckpointObservability
   , stackCheckpointPath
-  , withDecryptedStackWith
   )
 import Prodbox.Registry.Retention qualified as RegistryRetention
 import Prodbox.Result qualified as Result
@@ -2132,24 +2140,6 @@ sampleParentRef =
     , parentRefVaultAddress = "http://10.0.0.1:8200"
     , parentRefTransitKey = "transit/prodbox-child-seal"
     , parentRefAuthorityEndpoint = "https://authority.parent.example:8600"
-    }
-
--- | Sprint 7.21: build read-only-observability hooks for
--- 'observeStackCheckpointWith'. The Vault gate proceeds and the encrypted
--- load is supplied by the caller; the scratch / store / delete hooks are
--- never exercised by the observe path (it must not mutate backend state),
--- so they are stubbed to fail loudly if accidentally invoked.
-observabilityHooks
-  :: IO (Either String (Maybe BS.ByteString)) -> EncryptedBackendHooks CheckpointObservability
-observabilityHooks loadAction =
-  EncryptedBackendHooks
-    { encryptedBackendGate = pure VaultGateProceed
-    , encryptedBackendLoad = const loadAction
-    , encryptedBackendLoadLegacy = const (pure (Right Nothing))
-    , encryptedBackendStore = \_ _ -> error "observe path must not store"
-    , encryptedBackendDelete = const (error "observe path must not delete")
-    , encryptedBackendDeleteLegacy = const (error "observe path must not delete legacy")
-    , encryptedBackendWithScratch = \_ _ -> error "observe path must not hydrate scratch"
     }
 
 -- Sprint 1.56 component-graph edge builders (test helpers).
@@ -3322,7 +3312,7 @@ networkEnforcementVerdictSuite =
   describe "network enforcement verdict" $ do
     let proven = EnforcementObservation True True True False True
     it "pins the management policy bytes and substitutes only the namespace" $ do
-      managementPolicyDigest `shouldBe` "01637648d7d445213cadf8d78762ee02a536224027232a2ede4633305a0083a7"
+      managementPolicyDigest `shouldBe` "a210f4307fb185d65b7089a06fbcfb8baf1c4b6e937212183cf1f7cb37298c51"
       let rendered = BS8.unpack (managementPolicyManifest "prodbox-management")
       ("NAMESPACE" `isInfixOf` rendered) `shouldBe` False
       ("namespace: prodbox-management" `isInfixOf` rendered) `shouldBe` True
@@ -5250,32 +5240,6 @@ unitSuite = do
           (PulumiEksResources (PlanOptions False Nothing))
       exitCode `shouldBe` ExitFailure 1
   describe "Pulumi encrypted backend interposition (Sprint 7.14)" $ do
-    it "refuses before loading or hydrating a checkpoint when Vault is sealed" $ do
-      callsRef <- newIORef ([] :: [String])
-      let stackRef = PulumiStackRef "aws-eks" "aws-eks"
-          hooks =
-            EncryptedBackendHooks
-              { encryptedBackendGate =
-                  pure (VaultGateRefuse "Blocked: Vault is sealed. No preview/update/destroy was started.")
-              , encryptedBackendLoad = \_ -> modifyIORef' callsRef (++ ["load"]) >> pure (Right Nothing)
-              , encryptedBackendLoadLegacy = \_ ->
-                  modifyIORef' callsRef (++ ["load-legacy"]) >> pure (Right Nothing)
-              , encryptedBackendStore = \_ _ -> modifyIORef' callsRef (++ ["store"]) >> pure (Right ())
-              , encryptedBackendDelete = \_ -> modifyIORef' callsRef (++ ["delete"]) >> pure (Right ())
-              , encryptedBackendDeleteLegacy = \_ ->
-                  modifyIORef' callsRef (++ ["delete-legacy"]) >> pure (Right ())
-              , encryptedBackendWithScratch = \_ _ ->
-                  modifyIORef' callsRef (++ ["scratch"]) >> pure (Right ())
-              }
-      result <-
-        withDecryptedStackWith
-          hooks
-          stackRef
-          (\_ -> modifyIORef' callsRef (++ ["action"]) >> pure (Right ()))
-      result
-        `shouldBe` Left
-          (EncryptedBackendVaultRefused "Blocked: Vault is sealed. No preview/update/destroy was started.")
-      readIORef callsRef `shouldReturn` []
     it "uses a file backend env, strips raw MinIO/S3 creds, and sets an EMPTY config passphrase" $ do
       let scratch =
             PulumiScratch
@@ -5329,89 +5293,6 @@ unitSuite = do
                        , StackOutputs.stackListEntryCurrent = True
                        }
                    ]
-    it "hydrates, stores the updated checkpoint, and removes scratch state" $ do
-      storedRef <- newIORef ([] :: [(PulumiStackRef, BS.ByteString)])
-      deletedRef <- newIORef ([] :: [PulumiStackRef])
-      scratchRootRef <- newIORef Nothing
-      let stackRef = PulumiStackRef "aws-test" "aws-test"
-          hooks =
-            EncryptedBackendHooks
-              { encryptedBackendGate = pure VaultGateProceed
-              , -- A realistic file-backend on-disk checkpoint (valid JSON,
-                -- `checkpoint` wrapper) so the Sprint 7.23 hydrate-usability
-                -- check accepts it for raw hydration.
-                encryptedBackendLoad = const (pure (Right (Just "{\"version\":3,\"checkpoint\":{}}")))
-              , encryptedBackendLoadLegacy = const (pure (Right Nothing))
-              , encryptedBackendStore = \ref bytes ->
-                  modifyIORef' storedRef (++ [(ref, bytes)]) >> pure (Right ())
-              , encryptedBackendDelete = \ref -> modifyIORef' deletedRef (++ [ref]) >> pure (Right ())
-              , encryptedBackendDeleteLegacy = const (pure (Right ()))
-              , encryptedBackendWithScratch = \ref inner ->
-                  withSystemTempDirectory "prodbox-pulumi-test" $ \root -> do
-                    writeIORef scratchRootRef (Just root)
-                    inner
-                      PulumiScratch
-                        { pulumiScratchRoot = root
-                        , pulumiScratchBackendUrl = "file://" ++ root
-                        , pulumiScratchCheckpointPath = stackCheckpointPath root ref
-                        }
-              }
-      result <-
-        withDecryptedStackWith hooks stackRef $ \scratch -> do
-          initial <- BS.readFile (pulumiScratchCheckpointPath scratch)
-          initial `shouldBe` "{\"version\":3,\"checkpoint\":{}}"
-          BS.writeFile (pulumiScratchCheckpointPath scratch) "new-checkpoint"
-          pure (Right ("ok" :: String))
-      result `shouldBe` Right "ok"
-      readIORef storedRef `shouldReturn` [(stackRef, "new-checkpoint")]
-      readIORef deletedRef `shouldReturn` []
-      scratchRoot <- readIORef scratchRootRef
-      case scratchRoot of
-        Nothing -> expectationFailure "expected scratch root to be recorded"
-        Just root -> doesDirectoryExist root `shouldReturn` False
-    it "migrates a legacy checkpoint and deletes legacy state after encrypted store" $ do
-      storedRef <- newIORef ([] :: [(PulumiStackRef, BS.ByteString)])
-      deletedEncryptedRef <- newIORef ([] :: [PulumiStackRef])
-      deletedLegacyRef <- newIORef ([] :: [PulumiStackRef])
-      sawInitialRef <- newIORef Nothing
-      scratchRootRef <- newIORef Nothing
-      let stackRef = PulumiStackRef "aws-test" "aws-test"
-          hooks =
-            EncryptedBackendHooks
-              { encryptedBackendGate = pure VaultGateProceed
-              , encryptedBackendLoad = const (pure (Right Nothing))
-              , encryptedBackendLoadLegacy = const (pure (Right (Just "legacy-checkpoint")))
-              , encryptedBackendStore = \ref bytes ->
-                  modifyIORef' storedRef (++ [(ref, bytes)]) >> pure (Right ())
-              , encryptedBackendDelete = \ref ->
-                  modifyIORef' deletedEncryptedRef (++ [ref]) >> pure (Right ())
-              , encryptedBackendDeleteLegacy = \ref ->
-                  modifyIORef' deletedLegacyRef (++ [ref]) >> pure (Right ())
-              , encryptedBackendWithScratch = \ref inner ->
-                  withSystemTempDirectory "prodbox-pulumi-test" $ \root -> do
-                    writeIORef scratchRootRef (Just root)
-                    inner
-                      PulumiScratch
-                        { pulumiScratchRoot = root
-                        , pulumiScratchBackendUrl = "file://" ++ root
-                        , pulumiScratchCheckpointPath = stackCheckpointPath root ref
-                        }
-              }
-      result <-
-        withDecryptedStackWith hooks stackRef $ \scratch -> do
-          initial <- BS.readFile (pulumiScratchCheckpointPath scratch)
-          writeIORef sawInitialRef (Just initial)
-          BS.writeFile (pulumiScratchCheckpointPath scratch) "migrated-checkpoint"
-          pure (Right ("migrated" :: String))
-      result `shouldBe` Right "migrated"
-      readIORef sawInitialRef `shouldReturn` Just "legacy-checkpoint"
-      readIORef storedRef `shouldReturn` [(stackRef, "migrated-checkpoint")]
-      readIORef deletedEncryptedRef `shouldReturn` []
-      readIORef deletedLegacyRef `shouldReturn` [stackRef]
-      scratchRoot <- readIORef scratchRootRef
-      case scratchRoot of
-        Nothing -> expectationFailure "expected scratch root to be recorded"
-        Just root -> doesDirectoryExist root `shouldReturn` False
   describe "component dependency/readiness graph (Sprint 1.56)" $ do
     -- M3 ADT ranking: a proxy probe cannot satisfy a backend-write edge; only a
     -- deep round-trip through that exact dependency can.
@@ -6808,28 +6689,544 @@ unitSuite = do
       -- binary); only the `gateway-config-<nodeId>` ConfigMap override path
       -- remains canonical.
       daemonConfigMapTier0Path "/etc/gateway/config" `shouldBe` "/etc/gateway/config/prodbox.dhall"
-  describe "object store absence classification" $ do
-    -- Sprint 1.42 fix: on first-ever bring-up the `prodbox-state` bucket does not
-    -- exist yet, so the seed's presence probe (getObject) must read NoSuchBucket
-    -- as ABSENT (-> Right Nothing -> SeedInForce -> the write creates the bucket),
-    -- NOT as a hard observe failure that would abort the seal and leave the bucket
-    -- forever uncreated. A credential/connection failure must NOT read as absence.
-    it "classifies a NoSuchBucket response as object-absent (not a fail-closed error)" $ do
-      let withStderr s = ProcessOutput (ExitFailure 1) "" s
-      isNoSuchBucketOutput
-        ( withStderr
-            "An error occurred (NoSuchBucket) when calling the GetObject operation: The specified bucket does not exist"
-        )
+  describe "P06-T02 public image pins" $ do
+    let mirrorSources = map fst ContainerImage.requiredPublicImagePairs
+        pinned = map fst ImagePins.publicImagePins
+        -- The MinIO server and client are pinned and delivered by the bootstrap
+        -- image store, not by this table.
+        bootstrapManaged source = "minio" `isInfixOf` source || "/mc" `isInfixOf` source
+        registryImage = "docker.io/library/registry:2"
+    it "pins every public mirror source, and the node registry image, by a well-formed digest" $ do
+      [source | source <- mirrorSources, source `notElem` pinned, not (bootstrapManaged source)]
+        `shouldBe` []
+      registryImage `shouldSatisfy` (`elem` pinned)
+      [digest | (_, digest) <- ImagePins.publicImagePins, not (ImagePins.isImageDigest digest)]
+        `shouldBe` []
+    it "has no duplicate source, no unreferenced pin, and refuses malformed digests" $ do
+      length pinned `shouldBe` length (nub pinned)
+      [source | source <- pinned, source `notElem` mirrorSources, source /= registryImage]
+        `shouldSatisfy` all (\source -> any (`isSuffixOf` source) [":v1.7.2", ":distroless-v1.37.0"])
+      map
+        ImagePins.isImageDigest
+        [ "sha256:" ++ replicate 64 'a'
+        , "sha256:" ++ replicate 63 'a'
+        , "sha256:" ++ replicate 64 'G'
+        , "md5:" ++ replicate 64 'a'
+        , ""
+        ]
+        `shouldBe` [True, False, False, False, False]
+
+  describe "P06-T02 platform image acquisition (pure parts)" $ do
+    let digest = "sha256:" ++ replicate 64 'a'
+    it "turns a tagged source into a digest reference and drops the tag" $ do
+      PlatformImages.pinnedImageReference "docker.io/library/redis:7.4.2" digest
+        `shouldBe` Right ("docker.io/library/redis@" ++ digest)
+      PlatformImages.pinnedImageReference "ghcr.io/coder/code-server:4.98.2" digest
+        `shouldBe` Right ("ghcr.io/coder/code-server@" ++ digest)
+      PlatformImages.pinnedImageReference "localhost:5000/team/app:1" digest
+        `shouldBe` Right ("localhost:5000/team/app@" ++ digest)
+      PlatformImages.pinnedImageReference "docker.io/library/registry" digest
+        `shouldBe` Right ("docker.io/library/registry@" ++ digest)
+    it "refuses a malformed digest or a source with no repository" $ do
+      PlatformImages.pinnedImageReference "docker.io/library/redis:7.4.2" "sha256:abc"
+        `shouldSatisfy` isLeft
+      PlatformImages.pinnedImageReference ":7.4.2" digest `shouldSatisfy` isLeft
+    it "names the retained archive by digest under the root and compares digests, not spellings" $ do
+      PlatformImages.platformImageArchivePath "/root/images" digest
+        `shouldBe` ("/root/images/" ++ replicate 64 'a' ++ ".tar")
+      PlatformImages.imageReadBackMatches digest ["redis@" ++ digest] `shouldBe` True
+      PlatformImages.imageReadBackMatches digest ["ghcr.io/coder/code-server@" ++ digest] `shouldBe` True
+      PlatformImages.imageReadBackMatches digest ["redis@sha256:" ++ replicate 64 'b'] `shouldBe` False
+      PlatformImages.imageReadBackMatches digest [] `shouldBe` False
+
+  describe "P06-T01 platform registry (pure parts)" $ do
+    let digest = "sha256:" ++ replicate 64 'a'
+    it "names a pinned image inside the node by its last repository segment and digest prefix" $ do
+      PlatformRegistry.nodeImageReference "docker.io/library/registry:2" digest
+        `shouldBe` Right "prodbox.local/platform/registry:aaaaaaaaaaaa"
+      PlatformRegistry.nodeImageReference "quay.io/jetstack/cert-manager-controller:v1.17.1" digest
+        `shouldBe` Right "prodbox.local/platform/cert-manager-controller:aaaaaaaaaaaa"
+      PlatformRegistry.nodeImageReference "docker.io/library/registry:2" "sha256:abc"
+        `shouldSatisfy` isLeft
+      PlatformRegistry.nodeImageReference "" digest `shouldSatisfy` isLeft
+    it
+      "renders a registry that never pulls, keeps blobs on the retained directory and disables redirects"
+      $ do
+        let rendered =
+              BS8.unpack
+                (PlatformRegistry.platformRegistryManifest "prodbox.local/platform/registry:aaaaaaaaaaaa")
+        forM_
+          [ "image: prodbox.local/platform/registry:aaaaaaaaaaaa"
+          , "imagePullPolicy: Never"
+          , "REGISTRY_STORAGE_REDIRECT_DISABLE"
+          , "path: /var/lib/prodbox/registry-data"
+          , "nodePort: 30080"
+          , "type: NodePort"
+          ]
+          (\expected -> rendered `shouldSatisfy` isInfixOf expected)
+
+  describe "P04-T02 runtime image publication" $ do
+    it "targets the host port and names the node pull by digest" $ do
+      RuntimeImage.runtimeImageTargetReference 31242 "phase2-abc"
+        `shouldBe` "127.0.0.1:31242/prodbox/prodbox-runtime:phase2-abc"
+      RuntimeImage.runtimeImageNodeReference ("sha256:" ++ replicate 64 'a')
+        `shouldBe` ("127.0.0.1:30080/prodbox/prodbox-runtime@sha256:" ++ replicate 64 'a')
+    it "accepts only a well-formed sha256 manifest digest" $ do
+      RuntimeImage.manifestDigestFromHeader ("sha256:" ++ replicate 64 'f') `shouldSatisfy` isRight
+      mapM_
+        (\bad -> RuntimeImage.manifestDigestFromHeader bad `shouldSatisfy` isLeft)
+        [ ""
+        , "sha256:"
+        , "sha256:" ++ replicate 63 'a'
+        , "sha256:" ++ replicate 65 'a'
+        , "sha512:" ++ replicate 64 'a'
+        , "sha256:" ++ replicate 63 'a' ++ "g"
+        , replicate 64 'a'
+        ]
+  describe "P04-T04 recorded runtime image" $ do
+    it "round-trips a tag and a sha256 digest" $
+      CredentialFlow.parseImageRecord
+        (CredentialFlow.renderImageRecord "phase2-abc" ("sha256:" ++ replicate 64 'e'))
+        `shouldBe` Right ("phase2-abc", "sha256:" ++ replicate 64 'e')
+    it "refuses a malformed record" $
+      mapM_
+        (\bad -> CredentialFlow.parseImageRecord bad `shouldSatisfy` isLeft)
+        [ ""
+        , "tag\n"
+        , "tag\nsha256:abc\n"
+        , "\nsha256:" ++ replicate 64 'a' ++ "\n"
+        , "tag\n" ++ replicate 64 'a' ++ "\n"
+        , "a\nb\nc\n"
+        ]
+  describe "P04-T04 independent retirement verdict" $ do
+    it "calls the family clean only when nothing of it is observed for the mutation catalog" $ do
+      ProviderVerifier.providerIamClean (ProviderVerifier.ProviderIamState False 0 [] False)
         `shouldBe` True
-      -- A credential failure is indeterminate, NOT absence — stays fail-closed.
-      isNoSuchBucketOutput
-        ( withStderr
-            "An error occurred (InvalidAccessKeyId) when calling the GetObject operation: The Access Key Id you provided does not exist"
-        )
-        `shouldBe` False
-      isNoSuchBucketOutput
-        (withStderr "An error occurred (NoSuchKey) when calling the GetObject operation")
-        `shouldBe` False
+      mapM_
+        (\state -> ProviderVerifier.providerIamClean state `shouldBe` False)
+        [ ProviderVerifier.ProviderIamState True 0 [] False
+        , ProviderVerifier.ProviderIamState False 1 [] False
+        , ProviderVerifier.ProviderIamState False 0 ["policy"] False
+        , ProviderVerifier.ProviderIamState False 0 [] True
+        ]
+    it "names what remains" $
+      ProviderVerifier.renderProviderIamState (ProviderVerifier.ProviderIamState True 1 ["p"] True)
+        `shouldBe` "user present, access keys 1, inline policies [\"p\"], role present"
+  describe "P04-T02 credential lineage file" $ do
+    it "round-trips a suite and a 32-byte nonce" $ do
+      let nonce = BS.pack [0 .. 31]
+      CredentialFlow.parseLineageFile
+        (CredentialFlow.renderLineageFile "admin-aws-credentials/prodbox-t-run-x" nonce)
+        `shouldBe` Right ("admin-aws-credentials/prodbox-t-run-x", nonce)
+    it "refuses a malformed file" $
+      mapM_
+        (\bad -> CredentialFlow.parseLineageFile bad `shouldSatisfy` isLeft)
+        [ ""
+        , "suite\n"
+        , "suite\n" ++ replicate 63 'a' ++ "\n"
+        , "suite\n" ++ replicate 64 'g' ++ "\n"
+        , "\n" ++ replicate 64 'a' ++ "\n"
+        , "a\nb\n" ++ replicate 64 'a' ++ "\n"
+        ]
+  describe "P04-T02 scope seams" $ do
+    it "aliases the compiled Vault name to the management Vault" $ do
+      ScopeVaultAlias.scopeVaultAliasManifest `shouldContain` "type: ExternalName"
+      ScopeVaultAlias.scopeVaultAliasManifest
+        `shouldContain` "externalName: vault.prodbox-management.svc.cluster.local"
+    it "points the Job egress at the scope's Vault and leaves the home coordinate unchanged" $ do
+      let coordinate = KubernetesApiEgressCoordinate ["192.0.2.10"] 6443
+          rendered vault = show (ProvisionerSubstrate.credentialProvisionerSubstrateManifestWith vault coordinate)
+      rendered ProvisionerSubstrate.kindScopeVaultEgress `shouldContain` "prodbox-management"
+      rendered ProvisionerSubstrate.homeVaultEgress `shouldContain` "prodbox-vault"
+      rendered ProvisionerSubstrate.homeVaultEgress `shouldNotContain` "prodbox-management"
+      show (ProvisionerSubstrate.credentialProvisionerSubstrateManifest coordinate)
+        `shouldBe` rendered ProvisionerSubstrate.homeVaultEgress
+  describe "P06-T01 platform catalog" $ do
+    it "pins every image of every component and gives each a distinct name and namespace" $ do
+      let components = PlatformCatalog.allPlatformComponents
+          sources = concatMap PlatformCatalog.componentImageSources components
+      [source | source <- sources, source `notElem` map fst ImagePins.publicImagePins] `shouldBe` []
+      length (nub (map PlatformCatalog.componentName components)) `shouldBe` length components
+      length (nub (map PlatformCatalog.componentNamespace components)) `shouldBe` length components
+      all (not . null . PlatformCatalog.componentImageSources) components `shouldBe` True
+    it "gives every component image a registry reference from the shared mirror list" $
+      forM_ PlatformCatalog.allPlatformComponents $ \component ->
+        length (PlatformCatalog.componentImages component)
+          `shouldSatisfy` ( \count ->
+                              count == length (PlatformCatalog.componentImageSources component)
+                                || component == PlatformCatalog.PlatformRegistry
+                          )
+    it
+      "pins the cert-manager chart by archive checksum and renders values that use only registry images"
+      $ do
+        ChartPins.publicChartPinFor PlatformCatalog.certManagerChartReference
+          `shouldSatisfy` maybe False (ChartPins.isArchiveChecksum . ChartPins.chartPinSha256)
+        ChartPins.isArchiveChecksum (replicate 64 'a') `shouldBe` True
+        ChartPins.isArchiveChecksum (replicate 63 'a') `shouldBe` False
+        ChartPins.isArchiveChecksum (replicate 64 'G') `shouldBe` False
+        let rendered = BL8.unpack (encode PlatformCatalog.certManagerValues)
+        forM_
+          [ "\"crds\":{\"enabled\":true}"
+          , "127.0.0.1:30080/prodbox/cert-manager-controller-mirror"
+          , "127.0.0.1:30080/prodbox/cert-manager-startupapicheck-mirror"
+          ]
+          (\expected -> rendered `shouldSatisfy` isInfixOf expected)
+    it "derives a MetalLB pool from the kind IPv4 subnet and refuses anything it cannot place" $ do
+      PlatformCatalog.kindMetalLbPool "172.18.0.0/16"
+        `shouldBe` Right ("172.18.255.200", "172.18.255.210")
+      PlatformCatalog.kindMetalLbPool "10.5.7.0/24" `shouldBe` Right ("10.5.7.200", "10.5.7.210")
+      PlatformCatalog.kindMetalLbPool "fc00:4951:48fc:91f3::/64" `shouldSatisfy` isLeft
+      PlatformCatalog.kindMetalLbPool "10.0.0.0/8" `shouldSatisfy` isLeft
+      PlatformCatalog.kindMetalLbPool "172.18.0.0" `shouldSatisfy` isLeft
+    it
+      "pins the MetalLB and Envoy Gateway charts and delivers MetalLB from registry images with BGP off"
+      $ do
+        forM_ [PlatformCatalog.metalLbChartReference, "oci://docker.io/envoyproxy/gateway-helm"] $ \reference ->
+          ChartPins.publicChartPinFor reference
+            `shouldSatisfy` maybe False (ChartPins.isArchiveChecksum . ChartPins.chartPinSha256)
+        let rendered = BL8.unpack (encode PlatformCatalog.metalLbValues)
+        forM_
+          [ "127.0.0.1:30080/prodbox/metallb-controller-mirror"
+          , "127.0.0.1:30080/prodbox/metallb-speaker-mirror"
+          , "\"frr\":{\"enabled\":false}"
+          ]
+          (\expected -> rendered `shouldSatisfy` isInfixOf expected)
+    it "renders Envoy Gateway values and an edge from registry images only" $ do
+      let values = BL8.unpack (encode PlatformCatalog.envoyGatewayValues)
+          edge = BS8.unpack (PlatformCatalog.envoyEdgeManifest "apps" "web" 8080)
+      values `shouldSatisfy` isInfixOf "127.0.0.1:30080/prodbox/envoy-gateway-mirror"
+      forM_
+        [ "image: 127.0.0.1:30080/prodbox/envoy-proxy-mirror:"
+        , "namespace: apps"
+        , "name: web, port: 8080"
+        , "kind: GatewayClass"
+        ]
+        (\expected -> edge `shouldSatisfy` isInfixOf expected)
+    it "pins the Percona operator chart and renders a registry-only PostgreSQL cluster" $ do
+      ChartPins.publicChartPinFor PlatformCatalog.postgresOperatorChartReference
+        `shouldSatisfy` maybe False (ChartPins.isArchiveChecksum . ChartPins.chartPinSha256)
+      BL8.unpack (encode PlatformCatalog.postgresOperatorValues)
+        `shouldSatisfy` isInfixOf "127.0.0.1:30080/prodbox/percona-postgresql-operator-mirror"
+      let cluster = BS8.unpack (PlatformCatalog.postgresClusterManifest "db" "main" "fast")
+      forM_
+        [ "namespace: db"
+        , "name: main"
+        , "storageClassName: fast"
+        , "image: 127.0.0.1:30080/prodbox/percona-distribution-postgresql-mirror:"
+        , "image: 127.0.0.1:30080/prodbox/percona-pgbackrest-mirror:"
+        ]
+        (\expected -> cluster `shouldSatisfy` isInfixOf expected)
+    it
+      "renders Keycloak from the registry image with database and admin taken from Secrets, never literals"
+      $ do
+        let rendered = BS8.unpack (PlatformCatalog.keycloakManifest "ns" "db-secret" "admin-secret")
+        forM_
+          [ "image: 127.0.0.1:30080/prodbox/keycloak-mirror:26.0.0"
+          , "name: db-secret, key: password"
+          , "name: admin-secret, key: password"
+          , "namespace: ns"
+          ]
+          (\expected -> rendered `shouldSatisfy` isInfixOf expected)
+        rendered `shouldSatisfy` (not . isInfixOf "value: admin")
+    it "renders Pulsar as ZooKeeper, a host-name bookie and a broker on the registry image" $ do
+      let rendered = BS8.unpack (PlatformCatalog.pulsarManifest "ns" "fast")
+      forM_
+        [ "name: zookeeper, namespace: ns"
+        , "name: bookie, namespace: ns"
+        , "name: pulsar-broker, namespace: ns"
+        , "PULSAR_PREFIX_useHostNameAsBookieID"
+        , "storageClassName: fast"
+        ]
+        (\expected -> rendered `shouldSatisfy` isInfixOf expected)
+      length (filter (isInfixOf "image: 127.0.0.1:30080/prodbox/pulsar-mirror:4.0.2") (lines rendered))
+        `shouldBe` 6
+      rendered `shouldSatisfy` (not . isInfixOf "standalone")
+    it "renders Redis isolation that admits only labelled namespaces on its port and opens nothing" $ do
+      let policy = BS8.unpack PlatformCatalog.redisNetworkPolicyManifest
+      forM_
+        [ "policyTypes: [Ingress, Egress]"
+        , PlatformCatalog.redisAccessLabel ++ ": \"true\""
+        , "port: 6379"
+        , "egress: []"
+        , "namespace: platform-redis"
+        ]
+        (\expected -> policy `shouldSatisfy` isInfixOf expected)
+    it "renders a quota and default limits for a namespace" $ do
+      let governance = BS8.unpack (PlatformCatalog.governanceManifest "ns1")
+      forM_
+        ["kind: ResourceQuota", "kind: LimitRange", "namespace: ns1", "requests.memory", "defaultRequest"]
+        (\expected -> governance `shouldSatisfy` isInfixOf expected)
+    it
+      "renders retained Pulsar volumes under the scope mount"
+      $ do
+        let volumes = BS8.unpack (PlatformCatalog.pulsarRetainedVolumes "ns")
+        forM_
+          [ "provisioner: kubernetes.io/no-provisioner"
+          , "persistentVolumeReclaimPolicy: Retain"
+          , "name: data-zookeeper-0"
+          , "name: data-bookie-0"
+          , "name: data-pulsar-broker-0"
+          , "path: /var/lib/prodbox/pulsar/bookie"
+          , "namespace: ns"
+          ]
+          (\expected -> volumes `shouldSatisfy` isInfixOf expected)
+        length (filter (isInfixOf "kind: PersistentVolume") (lines volumes)) `shouldBe` 3
+        BS8.unpack (PlatformCatalog.pulsarManifest "ns" PlatformCatalog.retainedStorageClass)
+          `shouldSatisfy` isInfixOf ("storageClassName: " ++ PlatformCatalog.retainedStorageClass)
+    it "binds PostgreSQL claims to named retained volumes of different sizes" $ do
+      let volumes = BS8.unpack PlatformCatalog.postgresRetainedVolumes
+          cluster = BS8.unpack (PlatformCatalog.postgresRetainedClusterManifest "db" "main")
+      forM_
+        [ "name: postgres-data"
+        , "name: postgres-repo"
+        , "storage: 1Gi"
+        , "storage: 2Gi"
+        , "persistentVolumeReclaimPolicy: Retain"
+        ]
+        (\expected -> volumes `shouldSatisfy` isInfixOf expected)
+      forM_
+        ["volumeName: postgres-data", "volumeName: postgres-repo", "namespace: db"]
+        (\expected -> cluster `shouldSatisfy` isInfixOf expected)
+    it "renders a root Pod that owns a host directory for a uid" $ do
+      let pod =
+            BS8.unpack (PlatformCatalog.ownDirectoriesPodManifest "ns" "own" "img:1" 26 27 "/var/lib/prodbox/x")
+      forM_
+        [ "chown -R 26:27"
+        , "runAsUser: 0"
+        , "path: /var/lib/prodbox/x"
+        , "restartPolicy: Never"
+        , "image: img:1"
+        ]
+        (\expected -> pod `shouldSatisfy` isInfixOf expected)
+    it "renders Pulsar isolation: deny all, then only the paths the cluster needs" $ do
+      let policy = BS8.unpack (PlatformCatalog.pulsarNetworkPolicyManifest "ns")
+      forM_
+        [ "name: pulsar-default-deny, namespace: ns"
+        , "port: 2181"
+        , "port: 3181"
+        , "port: 6650"
+        , "port: 53"
+        , PlatformCatalog.pulsarAccessLabel ++ ": \"true\""
+        ]
+        (\expected -> policy `shouldSatisfy` isInfixOf expected)
+      length (filter (isInfixOf "kind: NetworkPolicy") (lines policy)) `shouldBe` 4
+    it "lists every component with its namespace and a digest for every image, none unpinned" $ do
+      let listing = PlatformCatalog.renderServiceCatalog
+      forM_ PlatformCatalog.allPlatformComponents $ \component -> do
+        listing
+          `shouldSatisfy` isInfixOf
+            ( PlatformCatalog.componentName component
+                ++ "  namespace "
+                ++ PlatformCatalog.componentNamespace component
+            )
+        forM_
+          (PlatformCatalog.componentImageSources component)
+          (\source -> listing `shouldSatisfy` isInfixOf (source ++ "@sha256:"))
+      listing `shouldSatisfy` (not . isInfixOf "(unpinned)")
+    it "reads pod readiness from a pod list, ignoring completed Pods" $ do
+      let pods =
+            BS8.pack
+              "{\"items\":[{\"metadata\":{\"name\":\"a\"},\"status\":{\"phase\":\"Running\",\"conditions\":[{\"type\":\"Ready\",\"status\":\"True\"}]}},{\"metadata\":{\"name\":\"b\"},\"status\":{\"phase\":\"Running\",\"conditions\":[{\"type\":\"Ready\",\"status\":\"False\"}]}},{\"metadata\":{\"name\":\"c\"},\"status\":{\"phase\":\"Succeeded\"}},{\"metadata\":{\"name\":\"d\"},\"status\":{\"phase\":\"Pending\"}}]}"
+      PlatformObserve.podReadiness pods `shouldBe` Right (3, ["b", "d"])
+      PlatformObserve.podReadiness (BS8.pack "{}") `shouldSatisfy` isLeft
+      PlatformObserve.podReadiness (BS8.pack "not json") `shouldSatisfy` isLeft
+    it "renders the four observation states distinctly" $ do
+      let rendered =
+            map
+              PlatformObserve.renderComponentObservation
+              [ PlatformObserve.NamespaceAbsent
+              , PlatformObserve.PodsRead 0 []
+              , PlatformObserve.PodsRead 2 []
+              , PlatformObserve.PodsRead 3 ["b"]
+              , PlatformObserve.Unobservable "refused"
+              ]
+      length (nub rendered) `shouldBe` length rendered
+      rendered !! 2 `shouldBe` "2/2 Pods ready"
+      rendered !! 3 `shouldBe` "2/3 Pods ready; not ready: b"
+    it "finds components by exact catalog name only" $ do
+      forM_ PlatformCatalog.allPlatformComponents $ \component ->
+        PlatformCatalog.lookupComponent (PlatformCatalog.componentName component) `shouldBe` Just component
+      forM_ ["", "Redis", "redi", "redis ", "nosuch"] $ \name -> PlatformCatalog.lookupComponent name `shouldBe` Nothing
+    it "accepts a closed selection and refuses unknown, duplicate and open ones" $ do
+      PlatformSelection.selectionFromNames ["registry", "redis"]
+        `shouldBe` Right
+          ( PlatformSelection.SelectionExplicit
+              [PlatformCatalog.PlatformRegistry, PlatformCatalog.PlatformRedis]
+          )
+      PlatformSelection.selectionFromNames [] `shouldBe` Right (PlatformSelection.SelectionExplicit [])
+      PlatformSelection.selectionFromNames ["registry", "nosuch"]
+        `shouldBe` Left (PlatformSelection.SelectionUnknownName "nosuch")
+      PlatformSelection.selectionFromNames ["registry", "registry"]
+        `shouldBe` Left (PlatformSelection.SelectionDuplicate "registry")
+      PlatformSelection.selectionFromNames ["redis"]
+        `shouldBe` Left
+          ( PlatformSelection.SelectionMissingDependency
+              PlatformCatalog.PlatformRedis
+              [PlatformCatalog.PlatformRegistry]
+          )
+      PlatformSelection.selectionFromNames ["registry", "keycloak"]
+        `shouldBe` Left
+          ( PlatformSelection.SelectionMissingDependency
+              PlatformCatalog.PlatformKeycloak
+              [PlatformCatalog.PlatformPostgresOperator]
+          )
+    it "treats an absent selection as the whole catalog" $
+      PlatformSelection.selectedComponents PlatformSelection.SelectionDefault
+        `shouldBe` PlatformCatalog.allPlatformComponents
+    it "orders any closed selection with dependencies first and every dependency inside the catalog" $ do
+      let everything = PlatformCatalog.allPlatformComponents
+          ordered = PlatformCatalog.dependencyOrder (reverse everything)
+      length ordered `shouldBe` length everything
+      forM_ (zip [0 :: Int ..] ordered) $ \(position, component) ->
+        forM_ (PlatformCatalog.componentDependencies component) $ \dependency ->
+          (dependency `elem` take position ordered) `shouldBe` True
+      PlatformCatalog.dependencyOrder
+        [ PlatformCatalog.PlatformKeycloak
+        , PlatformCatalog.PlatformRegistry
+        , PlatformCatalog.PlatformPostgresOperator
+        ]
+        `shouldBe` [ PlatformCatalog.PlatformRegistry
+                   , PlatformCatalog.PlatformPostgresOperator
+                   , PlatformCatalog.PlatformKeycloak
+                   ]
+    it "flags a deployed component the selection does not want" $ do
+      PlatformObserve.renderSelectedObservation False (PlatformObserve.PodsRead 1 [])
+        `shouldSatisfy` isInfixOf "NOT SELECTED but deployed"
+      PlatformObserve.renderSelectedObservation False PlatformObserve.NamespaceAbsent
+        `shouldBe` "not selected; not deployed"
+      PlatformObserve.renderSelectedObservation True PlatformObserve.NamespaceAbsent
+        `shouldBe` "not deployed (namespace absent)"
+    it "stops a selection at the first failing component and names it" $ do
+      let context =
+            PlatformReconcile.ReconcileContext
+              "/nonexistent/docker.sock"
+              "/nonexistent/images"
+              "/nonexistent/charts"
+              "/nonexistent/helm"
+              "/nonexistent/kubeconfig"
+              "node"
+              "net"
+              1
+              "/nonexistent/stage.tar"
+              "/nonexistent/scope"
+      result <- PlatformReconcile.reconcileSelection context [PlatformCatalog.PlatformKeycloak]
+      fmap fst (either Just (const Nothing) result) `shouldBe` Just PlatformCatalog.PlatformKeycloak
+    it "renders a backup and an immediate restore of a named cluster from its first repository" $ do
+      let backup = BS8.unpack (PlatformCatalog.postgresBackupManifest "ns" "db" "b1")
+          restore = BS8.unpack (PlatformCatalog.postgresRestoreManifest "ns" "db" "r1")
+      forM_
+        ["kind: PerconaPGBackup", "name: b1", "pgCluster: db", "repoName: repo1", "namespace: ns"]
+        (\expected -> backup `shouldSatisfy` isInfixOf expected)
+      forM_
+        ["kind: PerconaPGRestore", "name: r1", "pgCluster: db", "--type=immediate", "namespace: ns"]
+        (\expected -> restore `shouldSatisfy` isInfixOf expected)
+    it
+      "renders Keycloak namespace isolation: deny all, then Keycloak's port for labelled namespaces and the cluster's own paths"
+      $ do
+        let policy = BS8.unpack PlatformCatalog.keycloakNetworkPolicyManifest
+        forM_
+          [ "name: keycloak-default-deny, namespace: keycloak"
+          , "port: 8080"
+          , PlatformCatalog.keycloakAccessLabel ++ ": \"true\""
+          , "port: 53"
+          , "port: 6443"
+          , "kubernetes.io/metadata.name: postgres-operator"
+          ]
+          (\expected -> policy `shouldSatisfy` isInfixOf expected)
+        length (filter (isInfixOf "kind: NetworkPolicy") (lines policy)) `shouldBe` 3
+    it "renders registry isolation: its port only, no egress" $ do
+      let policy = BS8.unpack PlatformCatalog.registryNetworkPolicyManifest
+      forM_
+        ["namespace: platform-registry", "port: 5000", "egress: []", "policyTypes: [Ingress, Egress]"]
+        (\expected -> policy `shouldSatisfy` isInfixOf expected)
+    it "renders Redis as a cache pulled from the registry reference it is given, in its own namespace" $ do
+      let rendered = BS8.unpack (PlatformCatalog.redisManifest "127.0.0.1:30080/prodbox/redis-mirror:7.4.2")
+      forM_
+        [ "image: 127.0.0.1:30080/prodbox/redis-mirror:7.4.2"
+        , "name: platform-redis"
+        , "--save, \"\", --appendonly, \"no\""
+        , "readinessProbe"
+        , "limits:"
+        ]
+        (\expected -> rendered `shouldSatisfy` isInfixOf expected)
+
+  describe "B029 retired persistence helpers stay retired" $ do
+    let registry = [("retiredFixtureHelper", "fixture reason")]
+    it "refuses a whole-identifier mention in src or test and names the reason" $
+      case RetiredSymbols.retiredSymbolViolations
+        registry
+        [("src/Prodbox/Some.hs", "x = retiredFixtureHelper 1\n")] of
+        [finding] -> do
+          finding `shouldSatisfy` isInfixOf "src/Prodbox/Some.hs"
+          finding `shouldSatisfy` isInfixOf "retiredFixtureHelper"
+          finding `shouldSatisfy` isInfixOf "fixture reason"
+        other -> expectationFailure (show other)
+
+    it "does not count a longer identifier that contains the name, nor other file kinds" $ do
+      RetiredSymbols.retiredSymbolViolations
+        registry
+        [ ("src/Prodbox/Some.hs", "x = retiredFixtureHelperPlus 1\n")
+        , ("src/Prodbox/Other.hs", "x = myretiredFixtureHelper 1\n")
+        , ("docs/note.md", "retiredFixtureHelper\n")
+        ]
+        `shouldBe` []
+
+    it "exempts only the registry file itself" $
+      RetiredSymbols.retiredSymbolViolations
+        registry
+        [(RetiredSymbols.retiredSymbolRegistryPath, "retiredFixtureHelper\n")]
+        `shouldBe` []
+
+    it "holds for the real tree" $ do
+      found <- Prodbox.CheckCode.checkRetiredSymbols "."
+      found `shouldBe` []
+
+  describe "B074 Internal module family rule" $ do
+    let source name imports = ("src/" ++ name ++ ".hs", unlines ("module X where" : ["import " ++ i | i <- imports]))
+        internalModule = source "Prodbox/Lifecycle/Foo/Internal" []
+        violations corpus registry = InternalFamilies.internalModuleFamilyViolations corpus registry
+
+    it "admits the facade, the subtree and a registered pair" $ do
+      violations
+        [ internalModule
+        , source "Prodbox/Lifecycle/Foo" ["Prodbox.Lifecycle.Foo.Internal"]
+        , source "Prodbox/Lifecycle/Foo/Bar" ["qualified Prodbox.Lifecycle.Foo.Internal as I"]
+        , source "Prodbox/Lifecycle/Other" ["Prodbox.Lifecycle.Foo.Internal (secret)"]
+        ]
+        [("Prodbox.Lifecycle.Other", "Prodbox.Lifecycle.Foo")]
+        `shouldBe` []
+
+    it "refuses a new importer outside the family and names the module to move it into" $ do
+      case violations
+        [ internalModule
+        , source "Prodbox/Lifecycle/Intruder" ["Prodbox.Lifecycle.Foo.Internal"]
+        ]
+        [] of
+        [finding] -> do
+          finding
+            `shouldSatisfy` isInfixOf "Prodbox.Lifecycle.Intruder imports Prodbox.Lifecycle.Foo.Internal"
+          finding `shouldSatisfy` isInfixOf "Prodbox.Lifecycle.Foo"
+        other -> expectationFailure (show other)
+
+    it "does not mistake a sibling namespace sharing a name prefix for the family" $
+      violations
+        [ internalModule
+        , source "Prodbox/Lifecycle/FooBar" ["Prodbox.Lifecycle.Foo.Internal"]
+        ]
+        []
+        `shouldSatisfy` (not . null)
+
+    it
+      "refuses a registered pair the tree no longer contains, so the registry cannot become a description"
+      $ violations
+        [internalModule, source "Prodbox/Lifecycle/Other" ["Prodbox.Lifecycle.Foo"]]
+        [("Prodbox.Lifecycle.Other", "Prodbox.Lifecycle.Foo")]
+        `shouldSatisfy` any (isInfixOf "no longer contains")
+
+    it "holds for the real source tree" $ do
+      found <- Prodbox.CheckCode.checkInternalModuleFamilies "."
+      found `shouldBe` []
+
   describe "Dhall schema generated from the Haskell source of truth (Sprint 7.17)" $ do
     it "the GENERATED schema default remains raw and is refused as deployment config" $
       withSystemTempDirectory "prodbox-schema-roundtrip" $ \tmpDir -> do
@@ -7081,23 +7478,6 @@ unitSuite = do
       source `shouldContain` "mc mb --ignore-existing local/\" ++ defaultObjectStoreBucket"
       source `shouldContain` "s3:DeleteObject"
       source `shouldNotContain` "gatewayMinioBucket"
-    it "builds typed bucket lifecycle commands for the object-store bucket" $ do
-      objectStoreHeadBucketArgs "http://127.0.0.1:39000" defaultObjectStoreBucket
-        `shouldBe` [ "--endpoint-url"
-                   , "http://127.0.0.1:39000"
-                   , "s3api"
-                   , "head-bucket"
-                   , "--bucket"
-                   , "prodbox-state"
-                   ]
-      objectStoreCreateBucketArgs "http://127.0.0.1:39000" defaultObjectStoreBucket
-        `shouldBe` [ "--endpoint-url"
-                   , "http://127.0.0.1:39000"
-                   , "s3api"
-                   , "create-bucket"
-                   , "--bucket"
-                   , "prodbox-state"
-                   ]
     it "writes prodbox-envelope-v2 with hashed stored AAD, not the cleartext binding" $ do
       envelopeResult <- sealEnvelope insecureLocalDekCipher "cluster1|aws-eks" "secret payload"
       case envelopeResult of
@@ -18566,34 +18946,6 @@ unitSuite = do
       renderCheckpointObservability (CheckpointCorrupt "boom") `shouldContain` "boom"
       renderCheckpointObservability CheckpointPresent `shouldBe` "present"
 
-    it
-      "observeStackCheckpointWith: empty loaded bytes classify as CheckpointEmpty without hydrating scratch"
-      $ do
-        let stackRef = PulumiStackRef "prodbox-aws-eks-test" "aws-eks-test"
-            hooks = observabilityHooks (pure (Right (Just "")))
-        result <- observeStackCheckpointWith hooks stackRef
-        result `shouldBe` Right CheckpointEmpty
-
-    it "observeStackCheckpointWith: a non-empty-unparseable blob classifies as CheckpointCorrupt" $ do
-      let stackRef = PulumiStackRef "prodbox-aws-eks-test" "aws-eks-test"
-          hooks = observabilityHooks (pure (Right (Just "garbage{")))
-      result <- observeStackCheckpointWith hooks stackRef
-      case result of
-        Right (CheckpointCorrupt _) -> pure ()
-        other -> expectationFailure ("expected Right (CheckpointCorrupt _), got " ++ show other)
-
-    it "observeStackCheckpointWith: an absent object classifies as CheckpointAbsent" $ do
-      let stackRef = PulumiStackRef "prodbox-aws-eks-test" "aws-eks-test"
-          hooks = observabilityHooks (pure (Right Nothing))
-      result <- observeStackCheckpointWith hooks stackRef
-      result `shouldBe` Right CheckpointAbsent
-
-    it "observeStackCheckpointWith: a backend load failure surfaces as EncryptedBackendLoadFailed" $ do
-      let stackRef = PulumiStackRef "prodbox-aws-eks-test" "aws-eks-test"
-          hooks = observabilityHooks (pure (Left "connection refused"))
-      result <- observeStackCheckpointWith hooks stackRef
-      result `shouldBe` Left (EncryptedBackendLoadFailed "connection refused")
-
   describe "Sprint 4.18 live-output parsers for per-run AWS stacks" $ do
     it "parseAwsTestNodesFromOutputs decodes the three-node Pulumi outputs" $ do
       let nodesJson =
@@ -22826,6 +23178,81 @@ unitSuite = do
         (scaleResponse exactMetadata ["replicas" .= (1 :: Int)])
         `shouldBe` Right 1
 
+    -- The retained-kind Vault is a bare Pod on a hostPath, not a StatefulSet
+    -- over a PVC. The audited reset must derive that shape from configuration,
+    -- name the storage by node and path (not the Pod UID), and refuse anything
+    -- it cannot recognise rather than guess a destructive target.
+    it "derives the Vault workload shape from the configured address and refuses unknown namespaces" $ do
+      BrokerKubernetes.vaultWorkloadShapeFromAddress "http://vault.vault.svc.cluster.local:8200"
+        `shouldBe` Right BrokerKubernetes.VaultStatefulSetPvc
+      BrokerKubernetes.vaultWorkloadShapeFromAddress
+        "http://vault.prodbox-management.svc.cluster.local:8200"
+        `shouldBe` Right BrokerKubernetes.VaultBarePodHostPath
+      BrokerKubernetes.vaultWorkloadShapeFromAddress "vault.prodbox-management.svc"
+        `shouldBe` Right BrokerKubernetes.VaultBarePodHostPath
+      BrokerKubernetes.vaultWorkloadShapeFromAddress "http://vault.elsewhere.svc.cluster.local:8200"
+        `shouldSatisfy` isLeft
+      BrokerKubernetes.vaultWorkloadShapeFromAddress "http://localhost:8200"
+        `shouldSatisfy` isLeft
+
+    let barePod name namespace uid node volumes =
+          BL.toStrict . encode $
+            object
+              [ "apiVersion" .= ("v1" :: Text.Text)
+              , "kind" .= ("Pod" :: Text.Text)
+              , "metadata"
+                  .= object
+                    [ "name" .= (name :: Text.Text)
+                    , "namespace" .= (namespace :: Text.Text)
+                    , "uid" .= (uid :: Text.Text)
+                    ]
+              , "spec"
+                  .= object (["nodeName" .= (node :: Text.Text) | node /= ""] ++ ["volumes" .= (volumes :: [Value])])
+              ]
+        dataVolume path =
+          object
+            [ "name" .= ("data" :: Text.Text)
+            , "hostPath" .= object ["path" .= (path :: Text.Text), "type" .= ("Directory" :: Text.Text)]
+            ]
+        configVolume =
+          object
+            ["name" .= ("config" :: Text.Text), "configMap" .= object ["name" .= ("vault-config" :: Text.Text)]]
+        expectedStorage = "/var/lib/prodbox/vault-data"
+
+    it "names bare-Pod Vault storage by node and hostPath, independent of the Pod UID" $ do
+      let identityOf uid =
+            BrokerKubernetes.vaultBarePodIdentityFromResponse
+              ( barePod
+                  "vault"
+                  "prodbox-management"
+                  uid
+                  "kind-control-plane"
+                  [dataVolume expectedStorage, configVolume]
+              )
+      fmap BrokerKubernetes.renderVaultStorageIdentity (identityOf "uid-one")
+        `shouldBe` Right "hostpath:kind-control-plane:/var/lib/prodbox/vault-data"
+      fmap BrokerKubernetes.renderVaultStorageIdentity (identityOf "uid-two")
+        `shouldBe` fmap BrokerKubernetes.renderVaultStorageIdentity (identityOf "uid-one")
+
+    it "refuses a bare-Pod identity for another Pod, namespace, node, or storage directory" $ do
+      let refused body = BrokerKubernetes.vaultBarePodIdentityFromResponse body `shouldSatisfy` isLeft
+          good = [dataVolume expectedStorage, configVolume]
+      refused (barePod "another" "prodbox-management" "u" "node" good)
+      refused (barePod "vault" "vault" "u" "node" good)
+      refused (barePod "vault" "prodbox-management" "u" "" good)
+      refused (barePod "vault" "prodbox-management" "u" "no:de" good)
+      refused
+        (barePod "vault" "prodbox-management" "u" "node" [dataVolume "/var/lib/other", configVolume])
+      refused (barePod "vault" "prodbox-management" "u" "node" [configVolume])
+      refused "not json"
+
+    it "recovers the node from a bare-Pod identity" $ do
+      let identity body = either (const Nothing) Just (BrokerKubernetes.vaultBarePodIdentityFromResponse body)
+      fmap
+        BrokerKubernetes.vaultStorageIdentityNode
+        (identity (barePod "vault" "prodbox-management" "u" "node-a" [dataVolume expectedStorage]))
+        `shouldBe` Just (Just "node-a")
+
     it "still refuses negative, wrong-identity, and unversioned observations" $ do
       BrokerKubernetes.vaultScaleDesiredReplicasFromResponse
         (scaleResponse exactMetadata ["replicas" .= (-1 :: Int)])
@@ -23855,7 +24282,7 @@ unitSuite = do
           )
           `shouldBe` []
         Prodbox.CheckCode.providerSessionDurationLiteralViolations
-          ("src/Prodbox/Lifecycle/LeaseRuntime.hs", "sessionDurationSeconds = 900")
+          ("src/Prodbox/Lifecycle/Lease.hs", "sessionDurationSeconds = 900")
           `shouldBe` []
         Prodbox.CheckCode.providerSessionDurationLiteralViolations
           ( "src/Prodbox/ControlPlane/ProviderAssumedRoleSession.hs"

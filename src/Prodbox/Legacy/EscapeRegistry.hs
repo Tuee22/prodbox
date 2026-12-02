@@ -126,18 +126,6 @@ registeredLegacyEscapeSites =
             ++ "deleted with the aggregate it describes."
       }
   , LegacyEscapeSite
-      { escapeSiteMarker = "host-lifecycle-provider-credential-reader"
-      , escapeSiteCategory = Tier0GenericAwsCredentialAggregate
-      , escapeSiteFile = "src/Prodbox/Aws.hs"
-      , escapeSiteDescription =
-          "Legacy host AWS control flow still names the Lifecycle-provider "
-            ++ "target-credential reader."
-      , escapeSiteRemovalOwner = "4.50"
-      , escapeSiteDeletionCondition =
-          "Host AWS control flow routes every mutation through the Authority "
-            ++ "and the fenced Provider Worker."
-      }
-  , LegacyEscapeSite
       { escapeSiteMarker = "host-minio-port-forward-transport"
       , escapeSiteCategory = HostDirectMinioTransport
       , escapeSiteFile = "src/Prodbox/Infra/MinioBackend.hs"
@@ -214,12 +202,6 @@ escapeCoverageRules =
       { coverageRuleCategory = Tier0GenericAwsCredentialAggregate
       , coverageRuleSymbol = "lifecycleProviderAwsVaultFields"
       , coverageRuleSites = ["src/Prodbox/CLI/Vault.hs"]
-      , coverageRuleLedgerRow = "legacy host Lifecycle-provider reader family"
-      }
-  , EscapeCoverageRule
-      { coverageRuleCategory = Tier0GenericAwsCredentialAggregate
-      , coverageRuleSymbol = "readLifecycleProviderTargetCredentials"
-      , coverageRuleSites = ["src/Prodbox/Aws.hs"]
       , coverageRuleLedgerRow = "legacy host Lifecycle-provider reader family"
       }
   , EscapeCoverageRule

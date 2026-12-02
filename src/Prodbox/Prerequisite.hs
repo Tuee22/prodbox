@@ -238,7 +238,8 @@ awsCredentialsValid =
   EffectNode
     { effectNodeId = AwsCredentialsValid
     , effectNodeDescription = "Validate AWS credentials are configured"
-    , effectNodeRemedyHint = "Run `prodbox aws setup` or refresh the repo-owned AWS credentials in Dhall."
+    , effectNodeRemedyHint =
+        "Run `prodbox admin aws credentials reconcile` or refresh the repo-owned AWS credentials in Dhall."
     , effectNodePrerequisites = [SettingsObject, ToolAws]
     , effectNodeEffect = Validate RequireAwsCredentials
     }

@@ -8194,7 +8194,6 @@ destructivePlanOptionsArms =
   , ("PulumiAwsSesDestroy", 2)
   , ("ChartsDelete", 4)
   , ("UsersRevoke", 3)
-  , ("AwsTeardown", 1)
   ]
 
 -- | Sprint 0.28 (pure). The @(path, constructor)@ pairs where a wildcard
@@ -8211,17 +8210,7 @@ destructivePlanOptionsArms =
 -- A bare constructor exemption would be wrong: it would also excuse the real
 -- dispatch site. The pair is the unit because the pair is what is safe.
 planOptionsProjectionExemptions :: [(FilePath, String, String)]
-planOptionsProjectionExemptions =
-  [
-    ( "src/Prodbox/Native.hs"
-    , "AwsTeardown"
-    , "commandPrerequisites is a pure projection from a command to its "
-        ++ "PrerequisiteIds; it does not dispatch, so it has no PlanOptions to "
-        ++ "honour. The dispatching arm is applyAwsTeardown in "
-        ++ "src/Prodbox/Aws.hs, which binds and threads them and is inside "
-        ++ "this gate's region."
-    )
-  ]
+planOptionsProjectionExemptions = []
 
 -- | Sprint 4.26 (pure): given a scanned file's relative path and its
 -- contents, emit a violation for any destructive dispatch arm

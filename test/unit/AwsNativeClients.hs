@@ -40,11 +40,13 @@ import Prodbox.Aws.Native.Iam
   , IamTag (..)
   , IamUserObservation (..)
   , IamUserPolicyObservation (..)
+  , PolicyDecision (..)
   , encodeCreateAccessKeyForm
   , encodeCreateRoleForm
   , encodeDeleteAccessKeyForm
   , encodeListAccessKeysForm
   , encodePutRolePolicyForm
+  , encodeSimulatePrincipalPolicyForm
   , encodeTagUserForm
   , newIamClient
   , parseGetRolePolicyResponse
@@ -52,6 +54,8 @@ import Prodbox.Aws.Native.Iam
   , parseGetUserPolicyResponse
   , parseListAccessKeysResponse
   , parseListUserTagsResponse
+  , parseSimulatePrincipalPolicyResponse
+  , simulatePrincipalPolicyPausing
   )
 import Prodbox.Aws.Native.Route53
   ( ChangeAction (..)
@@ -625,6 +629,100 @@ awsNativeClientsSuite =
         observeRoleInlinePolicy policyClient "prodbox-lifecycle-provider" "runtime"
           `shouldReturn` Right
             (IamRolePolicyPresent "{\"Version\":\"2012-10-17\"}")
+
+    describe "IAM policy simulation reads IAM's own decision for exactly the asked actions" $ do
+      it "encodes the asked actions against one resource and decodes each decision form" $ do
+        encodeSimulatePrincipalPolicyForm
+          "arn:aws:iam::123456789012:user/p"
+          "*"
+          ["sts:AssumeRole", "iam:CreateUser"]
+          `shouldBe` [ ("Action", "SimulatePrincipalPolicy")
+                     , ("Version", "2010-05-08")
+                     , ("PolicySourceArn", "arn:aws:iam::123456789012:user/p")
+                     , ("ResourceArns.member.1", "*")
+                     , ("ActionNames.member.1", "sts:AssumeRole")
+                     , ("ActionNames.member.2", "iam:CreateUser")
+                     ]
+        let result action decision =
+              "<member><EvalActionName>"
+                <> action
+                <> "</EvalActionName><EvalDecision>"
+                <> decision
+                <> "</EvalDecision><MatchedStatements><member><SourcePolicyId>x</SourcePolicyId></member></MatchedStatements></member>"
+            wrap results =
+              "<SimulatePrincipalPolicyResult><EvaluationResults>"
+                <> results
+                <> "</EvaluationResults></SimulatePrincipalPolicyResult>"
+        parseSimulatePrincipalPolicyResponse
+          ["sts:AssumeRole", "iam:CreateUser", "s3:DeleteBucket"]
+          ( wrap
+              ( result "sts:AssumeRole" "allowed"
+                  <> result "iam:CreateUser" "implicitDeny"
+                  <> result "s3:DeleteBucket" "explicitDeny"
+              )
+          )
+          `shouldBe` Right
+            [ ("sts:AssumeRole", PolicyAllowed)
+            , ("iam:CreateUser", PolicyImplicitDeny)
+            , ("s3:DeleteBucket", PolicyExplicitDeny)
+            ]
+      it "retries a throttled simulation a bounded number of times and never reads it as a decision" $ do
+        let throttled =
+              Right
+                ( HttpOutcome
+                    400
+                    []
+                    "<ErrorResponse><Error><Code>Throttling</Code><Message>Rate exceeded</Message></Error></ErrorResponse>"
+                )
+            decided =
+              Right
+                ( HttpOutcome
+                    200
+                    []
+                    "<SimulatePrincipalPolicyResult><EvaluationResults><member><EvalActionName>iam:CreateUser</EvalActionName><EvalDecision>implicitDeny</EvalDecision></member></EvaluationResults></SimulatePrincipalPolicyResult>"
+                )
+            sender script calls request = do
+              _ <- pure request
+              modifyIORef' calls (+ 1)
+              n <- readIORef calls
+              pure (if n <= script then throttled else decided)
+            run script = do
+              calls <- newIORef (0 :: Int)
+              answer <-
+                simulatePrincipalPolicyPausing
+                  0
+                  baseHandle
+                  (sender script calls)
+                  "arn:aws:iam::123456789012:user/p"
+                  "*"
+                  ["iam:CreateUser"]
+              (,) answer <$> readIORef calls
+        (cleared, clearedCalls) <- run 2
+        cleared `shouldBe` Right [("iam:CreateUser", PolicyImplicitDeny)]
+        clearedCalls `shouldBe` 3
+        (stuck, stuckCalls) <- run 99
+        stuck `shouldSatisfy` either (const True) (const False)
+        stuckCalls `shouldBe` 5
+      it "refuses a wrong, missing, repeated or unrecognised result and an empty result set" $ do
+        let result action decision =
+              "<member><EvalActionName>"
+                <> action
+                <> "</EvalActionName><EvalDecision>"
+                <> decision
+                <> "</EvalDecision></member>"
+            wrap results = "<EvaluationResults>" <> results <> "</EvaluationResults>"
+        mapM_
+          ( \body ->
+              parseSimulatePrincipalPolicyResponse ["iam:CreateUser", "sts:AssumeRole"] body
+                `shouldSatisfy` either (const True) (const False)
+          )
+          [ wrap (result "iam:CreateUser" "allowed")
+          , wrap (result "iam:CreateUser" "allowed" <> result "iam:CreateUser" "allowed")
+          , wrap (result "iam:CreateUser" "allowed" <> result "s3:DeleteBucket" "allowed")
+          , wrap (result "iam:CreateUser" "maybe" <> result "sts:AssumeRole" "allowed")
+          , "<SimulatePrincipalPolicyResult></SimulatePrincipalPolicyResult>"
+          , "<EvaluationResults></EvaluationResults>"
+          ]
 
     describe "STS AssumeRole yields a distinct session handle with the temporary creds" $ do
       it "parses the temporary credentials block" $ do

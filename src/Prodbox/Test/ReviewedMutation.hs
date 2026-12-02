@@ -337,8 +337,8 @@ reviewedSourceDigest M05PendingNoChange = "03844695f0097ed3338ca2a28f99ef9a3b5dd
 reviewedSourceDigest M06IntentOmitted = "f2b6f5ca5c68d82ee7bd0b26e4cb848640b33b967e76f093947680403247f063"
 reviewedSourceDigest M06RetireBeforeDependants = "b6e4d88f06c02537fab8c83e95ec2f539863e7f956b7543e48a4c938bed18927"
 reviewedSourceDigest M06RetirementUnverified = "858204f84ebe0de915dd74af33825534b8dbf2d19e4e425b8647c8ac379d64a5"
-reviewedSourceDigest M04MirrorGenesisAsFresh = "e0029b4e3483c56b049b8ce3093372fbff0befc0ad775d7cdc00200982a3b3bd"
-reviewedSourceDigest M04IgnoreMirrorCommitment = "e0029b4e3483c56b049b8ce3093372fbff0befc0ad775d7cdc00200982a3b3bd"
+reviewedSourceDigest M04MirrorGenesisAsFresh = "070f6256be7dcb522e6cea2327831c076e1863332b37b42f6a7362f33c6c65c3"
+reviewedSourceDigest M04IgnoreMirrorCommitment = "070f6256be7dcb522e6cea2327831c076e1863332b37b42f6a7362f33c6c65c3"
 
 -- The hash identifies the domain, target, pinned source and exact old/new
 -- bytes. It is not a unified-diff digest and does not authorize a write.

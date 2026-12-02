@@ -12,6 +12,8 @@
 -- Job's stdin, and never stored.
 module Prodbox.Control.ScopeCredentialProvisioning
   ( provisionLifecycleProvider
+  , observeLifecycleProviderTarget
+  , renderLifecycleProviderTargetVerdict
   ) where
 
 import Control.Monad (void)
@@ -53,7 +55,9 @@ import Prodbox.ControlPlane.TargetMaterialClient
   ( observeRegisteredTargetMaterial
   , targetMaterialClient
   )
-import Prodbox.ControlPlane.TargetMaterialEndpoint (TargetMaterialObservation)
+import Prodbox.ControlPlane.TargetMaterialEndpoint
+  ( TargetMaterialObservation (..)
+  )
 import Prodbox.ControlPlane.TargetMaterialRegistry
   ( AwsCredentialIdentity (AwsLifecycleProvider)
   , TargetSecretId (TargetAwsCredential)
@@ -280,3 +284,61 @@ currentMicros :: IO Natural
 currentMicros = do
   posix <- getPOSIXTime
   pure (fromInteger (max 0 (floor (toRational posix * 1000000) :: Integer)))
+
+-- | One read-only, value-free observation of the Lifecycle-provider Target on the
+-- selected scope, through the same authenticated route the provisioning flow reads
+-- it with. It never returns the stored value or its commitment, and a failed read is
+-- an error, never an absence.
+observeLifecycleProviderTarget
+  :: BootstrapProjection
+  -> FilePath
+  -> IO (Either String (Maybe TargetMaterialObservation))
+observeLifecycleProviderTarget projection repoRoot =
+  flatten <$> withScopeVault projection inScope
+ where
+  cluster = Text.pack (scopeKindName (bootstrapScope projection))
+  target = TargetAwsCredential AwsLifecycleProvider
+
+  inScope sv = do
+    let environment = scopeVaultKubectlEnvironment sv
+    aliased <- applyScopeVaultAlias environment
+    case aliased of
+      Left failure -> pure (Left failure)
+      Right _ -> do
+        authenticated <-
+          withLifecycleAuthorityAuthenticationAtVault
+            LifecycleAuthorityOperator
+            repoRoot
+            cluster
+            (scopeVaultAddress sv)
+            environment
+            ( \authentication -> do
+                observed <-
+                  withSelectedTargetSecretAgentAuthenticatedTransport authentication environment $ \transport ->
+                    observeRegisteredTargetMaterial (targetMaterialClient transport) target
+                pure $ case observed of
+                  Left failure -> Left (renderLifecycleAuthorityAuthenticationError failure)
+                  Right (Left failure) -> Left ("observe Target: " ++ show failure)
+                  Right (Right metadata) -> Right metadata
+            )
+        pure (first renderLifecycleAuthorityAuthenticationError authenticated >>= id)
+
+  flatten (Left failure) = Left (renderScopeVaultTransportError failure)
+  flatten (Right inner) = inner
+
+-- | The status line for one Target observation. Only the generation and the Vault
+-- version are shown: the stored value and its commitment never leave the Target, and
+-- an unobservable Target is reported as unobservable, never as absent.
+renderLifecycleProviderTargetVerdict
+  :: Either String (Maybe TargetMaterialObservation) -> String
+renderLifecycleProviderTargetVerdict observed = case observed of
+  Left reason ->
+    "Lifecycle-provider Target: unobservable (" ++ reason ++ "); no absence is inferred.\n"
+  Right Nothing ->
+    "Lifecycle-provider Target: no material at the registered location.\n"
+  Right (Just observation) ->
+    "Lifecycle-provider Target: material present at generation "
+      ++ show (targetMaterialObservedGeneration observation)
+      ++ ", Vault version "
+      ++ show (targetMaterialObservedVaultVersion observation)
+      ++ " (the value and its commitment are not shown).\n"

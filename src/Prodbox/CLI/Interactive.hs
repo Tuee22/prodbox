@@ -4,8 +4,6 @@ module Prodbox.CLI.Interactive
   , awsCheckQuotasGuard
   , awsRequestQuotasGuard
   , awsSesMigrateBackendGuard
-  , awsSetupGuard
-  , awsTeardownGuard
   , chartsDeleteGuard
   , configSetupGuard
   , renderNonTtyError
@@ -54,33 +52,6 @@ renderNonTtyError guard =
     , "See documents/engineering/cli_command_surface.md "
         ++ "\"Interactive vs Non-Interactive Surfaces\"."
     ]
-
-awsSetupGuard :: InteractiveGuard
-awsSetupGuard =
-  InteractiveGuard
-    { guardCommand = "prodbox aws setup"
-    , guardAutomationHint =
-        unlines
-          [ "  prodbox test all --substrate aws"
-          , "  prodbox test integration <name> --substrate aws"
-          , ""
-          , "The suite-level IAM harness materializes operational aws.* from"
-          , "aws_admin_for_test_simulation.* in test-secrets.dhall and clears it"
-          , "on suite exit. No prompt."
-          ]
-    }
-
-awsTeardownGuard :: InteractiveGuard
-awsTeardownGuard =
-  InteractiveGuard
-    { guardCommand = "prodbox aws teardown"
-    , guardAutomationHint =
-        unlines
-          [ "The test-harness postflight auto-destroys per-run stacks and clears"
-          , "aws.* on suite exit. For manual per-stack destroy:"
-          , "  prodbox aws stack <stack> destroy --yes"
-          ]
-    }
 
 awsCheckQuotasGuard :: InteractiveGuard
 awsCheckQuotasGuard =

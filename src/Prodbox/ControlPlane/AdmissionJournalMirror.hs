@@ -52,9 +52,13 @@ import Prodbox.ControlPlane.AuthorityAdmissionEndpoint
   , AuthorityAdmissionSnapshot (..)
   )
 import Prodbox.Lifecycle.AdmissionHistory (JournalObservation (..), OperationState (..))
-import Prodbox.Lifecycle.AdmissionLedgerProjection (ledgerJournalObservation)
+import Prodbox.Lifecycle.AdmissionLedgerProjection
+  ( ledgerJournalObservation
+  , providerCredentialOperations
+  )
 import Prodbox.Lifecycle.Authority.Admission
   ( AuthorityAdmissionAggregate
+  , authorityAggregateProviderCredentialRecoveryView
   , authorityAggregateSubmissionLedger
   )
 import Prodbox.Lifecycle.Authority.Operation
@@ -550,7 +554,7 @@ mirrorRepositoryWith directory writeMirror repository =
         case acquired of
           Left _ -> pure (Left "journal-write-in-progress-or-unavailable")
           Right () -> do
-            let operations = observedOperations (ledgerJournalObservation (authorityAggregateSubmissionLedger aggregate))
+            let operations = admissionOperations aggregate
             mirrored <- writeMirror (renderMirror operations)
             case mirrored of
               Left failure -> pure (Left (Text.pack failure))
@@ -612,7 +616,9 @@ armedCommitLimit :: Int
 armedCommitLimit = 512
 
 admissionOperations :: AuthorityAdmissionAggregate -> [(Text, OperationState)]
-admissionOperations = observedOperations . ledgerJournalObservation . authorityAggregateSubmissionLedger
+admissionOperations aggregate =
+  observedOperations (ledgerJournalObservation (authorityAggregateSubmissionLedger aggregate))
+    ++ providerCredentialOperations (authorityAggregateProviderCredentialRecoveryView aggregate)
 
 admissionDigest :: AuthorityAdmissionAggregate -> ByteString.ByteString
 admissionDigest = hexSha256 . LazyByteString.toStrict . serialise
@@ -729,11 +735,7 @@ initialiseMirrorWith directory readRetained reserve writeMirror repository = do
   case snapshot of
     Left failure -> pure (Left ("the committed admission could not be read: " ++ Text.unpack failure))
     Right observed -> do
-      let operations =
-            observedOperations
-              ( ledgerJournalObservation
-                  (authorityAggregateSubmissionLedger (authorityAdmissionSnapshotState observed))
-              )
+      let operations = admissionOperations (authorityAdmissionSnapshotState observed)
       entries <- withJournalDirectory directory $ \held ->
         (,)
           <$> readJournalMember held "genesis.json" (ByteString.length genesisBytes)

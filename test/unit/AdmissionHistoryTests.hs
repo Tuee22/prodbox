@@ -66,8 +66,12 @@ import Prodbox.ControlPlane.AuthorityJournalReadServer
   )
 import Prodbox.Http.ReplyStatus (ReplyStatus (..))
 import Prodbox.Lifecycle.AdmissionHistory
-import Prodbox.Lifecycle.AdmissionLedgerProjection (ledgerJournalObservation)
+import Prodbox.Lifecycle.AdmissionLedgerProjection
+  ( ledgerJournalObservation
+  , providerCredentialOperations
+  )
 import Prodbox.Lifecycle.Authority.Admission (initialCleanInstallAuthority)
+import Prodbox.Lifecycle.Authority.ProviderAdmissionEpoch (ProviderCredentialRecoveryView (..))
 import Prodbox.Lifecycle.Authority.Submission
   ( ClientId (..)
   , ClientSequence (..)
@@ -369,6 +373,19 @@ admissionHistorySuite = describe "admission history" $ do
           && noChangeAllowed (classifyAdmission (JournalRead [("op-1", OperationSettled)]))
       )
 
+  it "reads a Provisioner credential family as admitted history, not as never admitted" $ do
+    let verdict = classifyAdmission . JournalRead . providerCredentialOperations
+        scope = Text.replicate 64 "a"
+    verdict ProviderCredentialRecoveryIdle `shouldBe` NeverAdmitted
+    verdict (ProviderCredentialRecoveryPending "op") `shouldBe` AdmittedPending ["provider-credential"]
+    mapM_
+      (\view -> verdict view `shouldBe` AdmittedSettled)
+      [ ProviderCredentialRecoveryServing 1 scope
+      , ProviderCredentialRecoveryRetired 1 scope
+      , ProviderCredentialRecoveryClosed
+      , ProviderCredentialRecoveryRevoked
+      , ProviderCredentialRecoveryRecorded 1
+      ]
   it "projects the Authority's real submission ledger into the admission verdict" $ do
     let digest = RequestDigest "d"
         ledgerOf clients = (emptySubmissionLedger 8) {submissionClients = Map.fromList clients}

@@ -18,6 +18,7 @@ The generated payload below remains unchanged. It describes actual old command n
 | `prodbox admin aws credentials verify` | Prove the elevated test credential |
 | `prodbox admin aws credentials reconcile` | Create the generated AWS credential |
 | `prodbox admin aws credentials revoke` | Retire the generated AWS credential |
+| `prodbox admin aws credentials privileges` | Check the generated credential's least privilege |
 | `prodbox admin services list` | List the platform component catalog |
 | `prodbox admin services status` | Observe the platform components of the selected deployment |
 | `prodbox admin services logs` | Show recent logs of one platform component |
@@ -29,8 +30,6 @@ The generated payload below remains unchanged. It describes actual old command n
 | `prodbox admin vault pki issue-test-cert` | Issue a short-lived test certificate |
 | `prodbox admin-action run` | Run one signed Admin Action |
 | `prodbox aws policy` | Render IAM policy JSON |
-| `prodbox aws setup` | Create or refresh operational IAM user |
-| `prodbox aws teardown` | Delete operational IAM user |
 | `prodbox aws quotas check` | Inspect supported AWS quotas |
 | `prodbox aws quotas request` | Request supported AWS quotas |
 | `prodbox aws audit` | Inventory a stack's field in the provider |

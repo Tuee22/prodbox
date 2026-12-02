@@ -561,9 +561,7 @@ import Prodbox.App
   , runApp
   )
 import Prodbox.Aws
-  ( AwsSetupInput (..)
-  , AwsTeardownInput (..)
-  , ConfigSetupInput (..)
+  ( ConfigSetupInput (..)
   , HarnessDeploymentInput (..)
   , OperationalIdentityProbe (..)
   , QuotaStatus (..)
@@ -587,25 +585,17 @@ import Prodbox.Aws
   , inlineUserPolicyDeleteArguments
   , inspectOperationalIdentity
   , longLivedResourceNames
-  , operationalAwsConfigResidueFromKey
-  , operationalIamUserResidueFromExists
   , operationalIdentityFromArn
   , operationalManagedResources
-  , partitionResidueByLifecycle
   , perRunStackNames
-  , pulumiDestroyPlanForResidue
   , quotaStatusRegionObservation
-  , refineAwsConfigResidueAgainstIamUser
-  , renderAwsSetupPlan
-  , renderAwsTeardownPlan
   , renderConfigSetupPlan
-  , renderPulumiResidueLongLivedRefusal
-  , renderPulumiResidueRefusal
   , sessionTokenPromptShape
   , spotObservationFromAwsSpotPriceHistory
   , spotObservationFromAwsSpotPriceOutput
   , tlsRetentionIamUserName
   )
+import Prodbox.Aws.Native.Iam qualified as NativeIam
 import Prodbox.Aws.Region (awsGlobalServiceRegion)
 import Prodbox.AwsEnvironment
   ( awsCliSubprocessEnvironment
@@ -721,7 +711,6 @@ import Prodbox.CLI.Command
   ( AwsAuditStack (..)
   , AwsCommand (..)
   , AwsStackCommand (..)
-  , AwsTeardownFlags (..)
   , ChartsCommand (..)
   , ClusterCommand (..)
   , ClusterK8sCommand (..)
@@ -743,7 +732,6 @@ import Prodbox.CLI.Command
   , PerRunPruneTarget (..)
   , PlanOptions (..)
   , PolicyTier (..)
-  , PulumiResiduePolicy (..)
   , Rke2DeleteFlags (..)
   , TestCommand (..)
   , TestScope (..)
@@ -764,8 +752,6 @@ import Prodbox.CLI.Interactive
   , allowNonTtyInteractiveEnvVar
   , awsCheckQuotasGuard
   , awsRequestQuotasGuard
-  , awsSetupGuard
-  , awsTeardownGuard
   , chartsDeleteGuard
   , configSetupGuard
   , renderNonTtyError
@@ -788,7 +774,6 @@ import Prodbox.CLI.Parser
 import Prodbox.CLI.Spec
   ( ArgumentSpec (..)
   , CommandSpec (..)
-  , awsTeardownPolicyFromFlags
   , commandRegistry
   , findCommandSpec
   , leafCommandPaths
@@ -1014,6 +999,7 @@ import Prodbox.Control.PlatformReconcile qualified as PlatformReconcile
 import Prodbox.Control.PlatformRegistry qualified as PlatformRegistry
 import Prodbox.Control.PlatformSelection qualified as PlatformSelection
 import Prodbox.Control.ProviderIamVerifier qualified as ProviderVerifier
+import Prodbox.Control.ProviderPrivilegeCheck qualified as Privilege
 import Prodbox.Control.Reconcile (kindUlaSubnet)
 import Prodbox.Control.RuntimeImagePublication qualified as RuntimeImage
 import Prodbox.Control.ScopeVaultAlias qualified as ScopeVaultAlias
@@ -6800,18 +6786,45 @@ unitSuite = do
         ]
   describe "P04-T04 independent retirement verdict" $ do
     it "calls the family clean only when nothing of it is observed for the mutation catalog" $ do
-      ProviderVerifier.providerIamClean (ProviderVerifier.ProviderIamState False 0 [] False)
-        `shouldBe` True
-      mapM_
-        (\state -> ProviderVerifier.providerIamClean state `shouldBe` False)
-        [ ProviderVerifier.ProviderIamState True 0 [] False
-        , ProviderVerifier.ProviderIamState False 1 [] False
-        , ProviderVerifier.ProviderIamState False 0 ["policy"] False
-        , ProviderVerifier.ProviderIamState False 0 [] True
-        ]
+      assertMutationInvariant
+        "credentials.retirement_requires_observed_absence"
+        ( ProviderVerifier.providerIamClean (ProviderVerifier.ProviderIamState False 0 [] False)
+            && not
+              ( any
+                  ProviderVerifier.providerIamClean
+                  [ ProviderVerifier.ProviderIamState True 0 [] False
+                  , ProviderVerifier.ProviderIamState False 1 [] False
+                  , ProviderVerifier.ProviderIamState False 0 ["policy"] False
+                  , ProviderVerifier.ProviderIamState False 0 [] True
+                  ]
+              )
+        )
     it "names what remains" $
       ProviderVerifier.renderProviderIamState (ProviderVerifier.ProviderIamState True 1 ["p"] True)
         `shouldBe` "user present, access keys 1, inline policies [\"p\"], role present"
+  describe "P04-T06 least-privilege probes" $ do
+    it "treats only an explicit allow as allowed and never lets a deny pass as an allow" $ do
+      Privilege.privilegeHolds Privilege.MustAllow NativeIam.PolicyAllowed `shouldBe` True
+      mapM_
+        (\decision -> Privilege.privilegeHolds Privilege.MustAllow decision `shouldBe` False)
+        [NativeIam.PolicyImplicitDeny, NativeIam.PolicyExplicitDeny]
+      Privilege.privilegeHolds Privilege.MustDeny NativeIam.PolicyAllowed `shouldBe` False
+      mapM_
+        (\decision -> Privilege.privilegeHolds Privilege.MustDeny decision `shouldBe` True)
+        [NativeIam.PolicyImplicitDeny, NativeIam.PolicyExplicitDeny]
+    it "probes the one assumable role, then user and key creation and foreign roles as forbidden" $ do
+      let probes = Privilege.privilegeProbes "123456789012" "prodbox-lifecycle-provider"
+          allowed = [Privilege.probeAction p | p <- probes, Privilege.probeExpectation p == Privilege.MustAllow]
+          denied = [Privilege.probeAction p | p <- probes, Privilege.probeExpectation p == Privilege.MustDeny]
+      allowed `shouldContain` ["sts:AssumeRole"]
+      denied `shouldContain` ["iam:CreateUser"]
+      denied `shouldContain` ["iam:CreateAccessKey"]
+      denied `shouldContain` ["sts:AssumeRole"]
+      all (Text.isPrefixOf "arn:aws:iam::123456789012:" . Privilege.probePrincipalArn) probes
+        `shouldBe` True
+      -- one simulation call per distinct principal and resource keeps IAM's low rate limit
+      length (Privilege.probeGroups probes) `shouldBe` 4
+      length (nub (Privilege.probeGroups probes)) `shouldBe` length (Privilege.probeGroups probes)
   describe "P04-T02 credential lineage file" $ do
     it "round-trips a suite and a 32-byte nonce" $ do
       let nonce = BS.pack [0 .. 31]
@@ -7870,60 +7883,16 @@ unitSuite = do
       parseArgs ["aws", "policy", "--tier", "full"]
         `shouldBe` Right (Options False Nothing (RunNative (NativeAws (AwsPolicy PolicyFull))))
 
-    it "routes aws setup to the native Haskell runtime" $ do
-      parseArgs ["aws", "setup", "--tier", "full"]
-        `shouldBe` Right
-          ( Options
-              False
-              Nothing
-              (RunNative (NativeAws (AwsSetup PolicyFull (PlanOptions False Nothing))))
-          )
-
-    it "routes aws teardown to the native Haskell runtime" $ do
-      parseArgs ["aws", "teardown"]
-        `shouldBe` Right
-          ( Options
-              False
-              Nothing
-              ( RunNative
-                  ( NativeAws
-                      ( AwsTeardown
-                          (PlanOptions False Nothing)
-                          (AwsTeardownFlags {teardownResiduePolicy = RefuseOnAnyResidue})
-                      )
-                  )
-              )
-          )
-    it "routes aws teardown --allow-pulumi-residue with AcceptOrphanResidue policy" $ do
-      parseArgs ["aws", "teardown", "--allow-pulumi-residue"]
-        `shouldBe` Right
-          ( Options
-              False
-              Nothing
-              ( RunNative
-                  ( NativeAws
-                      ( AwsTeardown
-                          (PlanOptions False Nothing)
-                          (AwsTeardownFlags {teardownResiduePolicy = AcceptOrphanResidue})
-                      )
-                  )
-              )
-          )
-    it "routes aws teardown --destroy-pulumi-residue with DestroyPulumiResidueFirst policy" $ do
-      parseArgs ["aws", "teardown", "--destroy-pulumi-residue"]
-        `shouldBe` Right
-          ( Options
-              False
-              Nothing
-              ( RunNative
-                  ( NativeAws
-                      ( AwsTeardown
-                          (PlanOptions False Nothing)
-                          (AwsTeardownFlags {teardownResiduePolicy = DestroyPulumiResidueFirst})
-                      )
-                  )
-              )
-          )
+    it "refuses the removed aws setup and aws teardown commands (L10: split credential ingress)" $ do
+      -- The operational IAM user is created, refreshed and retired only through the
+      -- Credential Provisioner (`admin aws credentials reconcile|revoke`); the old
+      -- ingress commands and their Pulumi-residue flags no longer parse.
+      let refused args = either (const True) (const False) (parseArgs args)
+      refused ["aws", "setup"] `shouldBe` True
+      refused ["aws", "setup", "--tier", "full"] `shouldBe` True
+      refused ["aws", "teardown"] `shouldBe` True
+      refused ["aws", "teardown", "--allow-pulumi-residue"] `shouldBe` True
+      refused ["aws", "teardown", "--destroy-pulumi-residue"] `shouldBe` True
 
     it "routes aws check-quotas to the native Haskell runtime" $ do
       parseArgs ["aws", "quotas", "check"]
@@ -8713,16 +8682,6 @@ unitSuite = do
       "renders the pulumi plan deterministically"
       "test/golden/plans/pulumi-eks-resources.txt"
       (pure (BL8.pack (renderPulumiPlan "eks-resources" False)))
-
-    goldenTest
-      "renders the aws setup plan deterministically"
-      "test/golden/plans/aws-setup.txt"
-      (pure (BL8.pack (renderAwsSetupPlan "/tmp/prodbox" sampleAwsSetupInput)))
-
-    goldenTest
-      "renders the aws teardown plan deterministically"
-      "test/golden/plans/aws-teardown.txt"
-      (pure (BL8.pack (renderAwsTeardownPlan "/tmp/prodbox" sampleAwsTeardownInput)))
 
     goldenTest
       "renders the config setup plan deterministically"
@@ -16754,7 +16713,7 @@ unitSuite = do
       map ResourceRegistry.resourceClass entries
         `shouldBe` replicate 3 ResourceClass.Operational
       nub (map ResourceRegistry.resourceDestroyCommand entries)
-        `shouldBe` ["prodbox aws teardown"]
+        `shouldBe` ["prodbox admin aws credentials revoke"]
 
     it "Sprint 4.84 enumerates the per-run stacks in documented teardown order" $ do
       -- Dependent VPC/subnet residue must tear down before the broader network
@@ -17209,13 +17168,14 @@ unitSuite = do
       -- invariant while seven destructive `PlanOptions`-carrying constructors
       -- dispatched outside it.
       take 2 (map fst destructivePlanOptionsArms) `shouldBe` ["Rke2Delete", "NativeNuke"]
-      length destructivePlanOptionsArms `shouldBe` 9
+      length destructivePlanOptionsArms `shouldBe` 8
 
     it "Sprint 0.28: the projection exemption is a (path, constructor) pair" $ do
-      -- A bare constructor exemption would also excuse the real dispatch site
-      -- in src/Prodbox/Aws.hs, which is inside the region and binds properly.
+      -- The only exemption ever recorded was Native.hs' `AwsTeardown` prerequisite
+      -- projection. L10 removed the constructor, so the list is empty; the pair
+      -- shape (never a bare constructor) is still what a future exemption must use.
       map (\(path, name, _) -> (path, name)) planOptionsProjectionExemptions
-        `shouldBe` [("src/Prodbox/Native.hs", "AwsTeardown")]
+        `shouldBe` []
       awsSource <- readFile "src/Prodbox/Aws.hs"
       planOptionsHonoredViolations "src/Prodbox/Aws.hs" awsSource `shouldBe` []
 
@@ -17925,35 +17885,6 @@ unitSuite = do
             , region = (fixtureAwsRegion FixtureUsWest2)
             }
 
-    it "operationalIamUserResidueFromExists maps Right True to present" $
-      operationalIamUserResidueFromExists (Right True)
-        `shouldBe` Residue.ResiduePresent
-          Residue.ResidueDetails
-            { Residue.residueEvidence = "iam:get-user prodbox"
-            , Residue.residueStackName = "operational-iam-user"
-            }
-
-    it "operationalIamUserResidueFromExists maps Right False to absent" $
-      operationalIamUserResidueFromExists (Right False) `shouldBe` Residue.ResidueAbsent
-
-    it "operationalIamUserResidueFromExists maps Left to unreachable (fail-closed)" $
-      operationalIamUserResidueFromExists (Left "boom")
-        `shouldBe` Residue.ResidueUnreachable (Residue.ResidueQueryFailed "boom")
-
-    it "operationalAwsConfigResidueFromKey maps a non-empty key to present" $
-      operationalAwsConfigResidueFromKey "AKIAOPERATIONAL"
-        `shouldBe` Residue.ResiduePresent
-          Residue.ResidueDetails
-            { Residue.residueEvidence = "aws.access_key_id set in prodbox.dhall"
-            , Residue.residueStackName = "operational-aws-config"
-            }
-
-    it "operationalAwsConfigResidueFromKey maps an empty key to absent" $
-      operationalAwsConfigResidueFromKey "" `shouldBe` Residue.ResidueAbsent
-
-    it "operationalAwsConfigResidueFromKey treats whitespace-only as absent" $
-      operationalAwsConfigResidueFromKey "   \t  " `shouldBe` Residue.ResidueAbsent
-
     it "operationalManagedResources registers the lease role before its trusted user" $
       map ResourceRegistry.resourceName (operationalManagedResources sampleCreds)
         `shouldBe` [ "operational-aws-ses-lease-role"
@@ -17962,43 +17893,6 @@ unitSuite = do
                    ]
 
     -- Sprint 7.24: the preflight fail-closed-gate refinement.
-    it "refine downgrades unreachable aws-config to absent when IAM user is absent" $
-      refineAwsConfigResidueAgainstIamUser
-        Residue.ResidueAbsent
-        (Residue.ResidueUnreachable (Residue.ResidueQueryFailed "vault unreachable"))
-        `shouldBe` Residue.ResidueAbsent
-
-    it "refine keeps unreachable aws-config when IAM user is present (fail-closed)" $
-      refineAwsConfigResidueAgainstIamUser
-        ( Residue.ResiduePresent
-            Residue.ResidueDetails
-              { Residue.residueEvidence = "iam:get-user prodbox"
-              , Residue.residueStackName = "operational-iam-user"
-              }
-        )
-        (Residue.ResidueUnreachable (Residue.ResidueQueryFailed "vault unreachable"))
-        `shouldBe` Residue.ResidueUnreachable (Residue.ResidueQueryFailed "vault unreachable")
-
-    it "refine keeps unreachable aws-config when IAM user is unreachable (fail-closed)" $
-      refineAwsConfigResidueAgainstIamUser
-        (Residue.ResidueUnreachable (Residue.ResidueQueryFailed "iam unreachable"))
-        (Residue.ResidueUnreachable (Residue.ResidueQueryFailed "vault unreachable"))
-        `shouldBe` Residue.ResidueUnreachable (Residue.ResidueQueryFailed "vault unreachable")
-
-    it "refine leaves a PRESENT aws-config untouched even when the IAM user is absent" $
-      refineAwsConfigResidueAgainstIamUser
-        Residue.ResidueAbsent
-        ( Residue.ResiduePresent
-            Residue.ResidueDetails
-              { Residue.residueEvidence = "aws.access_key_id set in prodbox.dhall"
-              , Residue.residueStackName = "operational-aws-config"
-              }
-        )
-        `shouldBe` Residue.ResiduePresent
-          Residue.ResidueDetails
-            { Residue.residueEvidence = "aws.access_key_id set in prodbox.dhall"
-            , Residue.residueStackName = "operational-aws-config"
-            }
 
     it "operationalManagedResources entries are all the Operational lifecycle class" $
       all
@@ -20970,9 +20864,6 @@ unitSuite = do
         let perRun = absentPerRunStatuses {perRunAwsEksTest = observedPresentFor "aws-eks-test"}
             residue = categorizePulumiResidue perRun Residue.ResidueAbsent
         residue `shouldBe` [("aws-eks", "prodbox aws stack eks destroy --yes")]
-        let refusal = renderPulumiResidueRefusal residue
-        refusal `shouldContain` "aws-eks → prodbox aws stack eks destroy --yes"
-        refusal `shouldContain` "--allow-pulumi-residue"
     it "Scenario B — interrupted suite: no live residue → list empty so cleanup proceeds" $ do
       let residue = categorizePulumiResidue absentPerRunStatuses Residue.ResidueAbsent
       residue `shouldBe` []
@@ -20990,8 +20881,6 @@ unitSuite = do
     it "Scenario D — SES present: aws-ses live → refusal names aws-ses-destroy as recovery" $ do
       let residue = categorizePulumiResidue absentPerRunStatuses (residuePresentFor "aws-ses")
       residue `shouldBe` [("aws-ses", "prodbox aws stack aws-ses destroy --yes")]
-      let refusal = renderPulumiResidueRefusal residue
-      refusal `shouldContain` "aws-ses → prodbox aws stack aws-ses destroy --yes"
     it "Scenario all-four — every stack present → all four canonical destroy commands in order" $ do
       let perRun =
             PerRunResidueStatuses
@@ -22167,7 +22056,6 @@ unitSuite = do
           , "PulumiAwsSesDestroy"
           , "ChartsDelete"
           , "UsersRevoke"
-          , "AwsTeardown"
           ]
 
       it "reads a production env name only when it can be one" $ do
@@ -25051,7 +24939,7 @@ unitSuite = do
                     either error id (validatedCoordinatesFor defaultConfigFile)
                 }
         requireOperationalAwsRegion settings
-          `shouldBe` Left "aws.region must be configured. Run `prodbox aws setup`."
+          `shouldBe` Left "aws.region must be configured. Run `prodbox admin aws credentials reconcile`."
 
       it "refuses at the operational-credential tier" $ do
         validateOperationalAwsCredentials defaultConfigFile `shouldSatisfy` isLeft
@@ -25620,135 +25508,6 @@ unitSuite = do
                    , "public-edge-tls"
                    , "pulsar-topics-long-lived"
                    ]
-    it "partitionResidueByLifecycle splits residue correctly with all four stacks live" $ do
-      let allFour =
-            [ ("aws-eks", "prodbox aws stack eks destroy --yes")
-            , ("aws-eks-subzone", "prodbox aws stack aws-subzone destroy --yes")
-            , ("aws-test", "prodbox aws stack test destroy --yes")
-            , ("aws-ses", "prodbox aws stack aws-ses destroy --yes")
-            ]
-          (perRun, longLived) = partitionResidueByLifecycle allFour
-      map fst perRun `shouldBe` ["aws-eks", "aws-eks-subzone", "aws-test"]
-      map fst longLived `shouldBe` ["aws-ses"]
-    it "pulumiDestroyPlanForResidue orders subzone -> eks -> test -> ses (most expensive last)" $ do
-      let allFour =
-            [ ("aws-eks", "prodbox aws stack eks destroy --yes")
-            , ("aws-eks-subzone", "prodbox aws stack aws-subzone destroy --yes")
-            , ("aws-test", "prodbox aws stack test destroy --yes")
-            , ("aws-ses", "prodbox aws stack aws-ses destroy --yes")
-            ]
-      map fst (pulumiDestroyPlanForResidue allFour)
-        `shouldBe` ["aws-eks-subzone", "aws-eks", "aws-test", "aws-ses"]
-    it "pulumiDestroyPlanForResidue preserves canonical order even when input is reordered" $ do
-      let reordered =
-            [ ("aws-ses", "prodbox aws stack aws-ses destroy --yes")
-            , ("aws-test", "prodbox aws stack test destroy --yes")
-            ]
-      map fst (pulumiDestroyPlanForResidue reordered)
-        `shouldBe` ["aws-test", "aws-ses"]
-
-  describe "Sprint 7.7 applyAwsTeardown residue policy (Scenarios E/F/G/H/I)" $ do
-    let teardownInputWith policy =
-          AwsTeardownInput
-            { awsTeardownAdminCredentials = awsSetupAdminCredentials sampleAwsSetupInput
-            , awsTeardownResiduePolicy = policy
-            }
-        perRunOnlyResidue =
-          categorizePulumiResidue
-            (absentPerRunStatuses {perRunAwsEksTest = observedPresentFor "aws-eks-test"})
-            Residue.ResidueAbsent
-        sesOnlyResidue =
-          categorizePulumiResidue
-            absentPerRunStatuses
-            (residuePresentFor "aws-ses")
-        perRunAndSesResidue =
-          categorizePulumiResidue
-            (absentPerRunStatuses {perRunAwsEksTest = observedPresentFor "aws-eks-test"})
-            (residuePresentFor "aws-ses")
-        allFourResidue =
-          categorizePulumiResidue
-            ( PerRunResidueStatuses
-                { perRunAwsEksTest = observedPresentFor "aws-eks-test"
-                , perRunAwsEksSubzone = observedPresentFor "aws-eks-subzone"
-                , perRunAwsTest = observedPresentFor "aws-test"
-                }
-            )
-            (residuePresentFor "aws-ses")
-    it
-      "Scenario E — BypassPerRunResidueOnly with per-run residue only proceeds (long-lived empty)"
-      $ do
-        let (_, longLived) = partitionResidueByLifecycle perRunOnlyResidue
-        null longLived `shouldBe` True
-        awsTeardownResiduePolicy (teardownInputWith BypassPerRunResidueOnly)
-          `shouldBe` BypassPerRunResidueOnly
-    it
-      "Scenario F — BypassPerRunResidueOnly with aws-ses present refuses naming aws-ses-destroy (May 19 bug fix)"
-      $ do
-        let (_, longLived) = partitionResidueByLifecycle sesOnlyResidue
-        let refusal = renderPulumiResidueLongLivedRefusal longLived
-        refusal `shouldContain` "long-lived cross-substrate shared"
-        refusal `shouldContain` "aws-ses → prodbox aws stack aws-ses destroy --yes"
-    it
-      "Scenario G — BypassPerRunResidueOnly with both per-run and long-lived: refusal lists only long-lived"
-      $ do
-        let (_, longLived) = partitionResidueByLifecycle perRunAndSesResidue
-        map fst longLived `shouldBe` ["aws-ses"]
-        let refusal = renderPulumiResidueLongLivedRefusal longLived
-        refusal `shouldContain` "aws-ses"
-        ("aws-eks " `isPrefixOf` refusal) `shouldBe` False
-    it
-      "Scenario H — AcceptOrphanResidue with per-run residue: applyAwsTeardown short-circuits to proceed"
-      $ do
-        null perRunOnlyResidue `shouldBe` False
-        awsTeardownResiduePolicy (teardownInputWith AcceptOrphanResidue)
-          `shouldBe` AcceptOrphanResidue
-    it "Scenario I — AcceptOrphanResidue with all four stacks: same proceed semantics" $ do
-      length allFourResidue `shouldBe` 4
-      awsTeardownResiduePolicy (teardownInputWith AcceptOrphanResidue)
-        `shouldBe` AcceptOrphanResidue
-    it
-      "Scenario M — BypassAllResidueForHarnessRefresh with aws-ses live proceeds (Sprint 7.5.c.v.c harness preflight)"
-      $ do
-        let (_, longLived) = partitionResidueByLifecycle sesOnlyResidue
-        map fst longLived `shouldBe` ["aws-ses"]
-        awsTeardownResiduePolicy (teardownInputWith BypassAllResidueForHarnessRefresh)
-          `shouldBe` BypassAllResidueForHarnessRefresh
-    it
-      "Scenario N — BypassAllResidueForHarnessRefresh with all four stacks: still proceeds"
-      $ do
-        length allFourResidue `shouldBe` 4
-        awsTeardownResiduePolicy (teardownInputWith BypassAllResidueForHarnessRefresh)
-          `shouldBe` BypassAllResidueForHarnessRefresh
-
-  describe "Sprint 7.7 DestroyPulumiResidueFirst dispatch plan (Scenarios J/K/L)" $ do
-    it "Scenario J — aws-eks only: destroy plan dispatches just eks-destroy --yes" $ do
-      let residue =
-            categorizePulumiResidue
-              (absentPerRunStatuses {perRunAwsEksTest = observedPresentFor "aws-eks-test"})
-              Residue.ResidueAbsent
-      pulumiDestroyPlanForResidue residue
-        `shouldBe` [("aws-eks", "prodbox aws stack eks destroy --yes")]
-    it
-      "Scenario K — aws-ses only: destroy plan names aws-ses-destroy (long-lived warning fires at dispatch)"
-      $ do
-        let residue =
-              categorizePulumiResidue
-                absentPerRunStatuses
-                (residuePresentFor "aws-ses")
-        pulumiDestroyPlanForResidue residue
-          `shouldBe` [("aws-ses", "prodbox aws stack aws-ses destroy --yes")]
-    it "Scenario L — all four: destroy plan dispatches in canonical order subzone -> eks -> test -> ses" $ do
-      let residue =
-            categorizePulumiResidue
-              ( PerRunResidueStatuses
-                  { perRunAwsEksTest = observedPresentFor "aws-eks-test"
-                  , perRunAwsEksSubzone = observedPresentFor "aws-eks-subzone"
-                  , perRunAwsTest = observedPresentFor "aws-test"
-                  }
-              )
-              (residuePresentFor "aws-ses")
-      map fst (pulumiDestroyPlanForResidue residue)
-        `shouldBe` ["aws-eks-subzone", "aws-eks", "aws-test", "aws-ses"]
 
   describe "Sprint 7.7 promptAdminCredentials UX (sessionTokenPromptShape)" $ do
     it "AKIA prefix -> SkipPrompt (long-lived IAM user key; no session token)" $
@@ -25764,34 +25523,9 @@ unitSuite = do
     it "AKIa with lower-case is not AKIA (case-sensitive, intentional)" $
       sessionTokenPromptShape "AKIa1234567890ABCDEF" `shouldBe` PromptOptionalWithHint
 
-  describe "Sprint 7.7 awsTeardownPolicyFromFlags mutual exclusion" $ do
-    it "neither flag -> RefuseOnAnyResidue (default)" $
-      awsTeardownPolicyFromFlags False False `shouldBe` Right RefuseOnAnyResidue
-    it "--allow-pulumi-residue only -> AcceptOrphanResidue" $
-      awsTeardownPolicyFromFlags True False `shouldBe` Right AcceptOrphanResidue
-    it "--destroy-pulumi-residue only -> DestroyPulumiResidueFirst" $
-      awsTeardownPolicyFromFlags False True `shouldBe` Right DestroyPulumiResidueFirst
-    it "both flags -> Left with mutual-exclusion error" $ do
-      let result = awsTeardownPolicyFromFlags True True
-      case result of
-        Left msg -> msg `shouldContain` "mutually exclusive"
-        Right policy -> expectationFailure ("expected Left, got Right " ++ show policy)
-
   describe "interactive non-TTY guard" $ do
     let guards =
           [
-            ( "aws setup"
-            , awsSetupGuard
-            , "prodbox aws setup"
-            , "prodbox test all --substrate aws"
-            )
-          ,
-            ( "aws teardown"
-            , awsTeardownGuard
-            , "prodbox aws teardown"
-            , "test-harness postflight"
-            )
-          ,
             ( "aws check-quotas"
             , awsCheckQuotasGuard
             , "prodbox aws check-quotas"
@@ -25836,7 +25570,7 @@ unitSuite = do
   describe "command prerequisites (Phase 4 declarative SSoT)" $ do
     it "references only registry-member prerequisite ids" $ do
       let sampleCommands =
-            [ NativeAws (AwsSetup PolicyFull (PlanOptions False Nothing))
+            [ NativeAws (AwsPolicy PolicyFull)
             , NativeAws AwsCheckQuotas
             , NativeAws (AwsReapTestEbs True)
             , NativeCharts ChartsList
@@ -28328,30 +28062,22 @@ testValidatedConfigFile =
           }
     }
 
-sampleAwsSetupInput :: AwsSetupInput
-sampleAwsSetupInput =
-  AwsSetupInput
-    { awsSetupAdminCredentials =
-        Credentials
-          { access_key_id = "admin-access-key"
-          , secret_access_key = "admin-secret-key"
-          , session_token = Just "admin-session-token"
-          , region = (fixtureAwsRegion FixtureUsWest2)
-          }
-    , awsSetupPolicyTierInput = PolicyFull
-    }
-
-sampleAwsTeardownInput :: AwsTeardownInput
-sampleAwsTeardownInput =
-  AwsTeardownInput
-    { awsTeardownAdminCredentials = awsSetupAdminCredentials sampleAwsSetupInput
-    , awsTeardownResiduePolicy = RefuseOnAnyResidue
+-- | The admin credential value the config-setup fixture has always carried. It lived
+-- inside the retired `aws setup` input fixture (L10 removal); the values are unchanged
+-- so the config-setup golden stays byte-identical.
+sampleAdminCredentials :: Credentials
+sampleAdminCredentials =
+  Credentials
+    { access_key_id = "admin-access-key"
+    , secret_access_key = "admin-secret-key"
+    , session_token = Just "admin-session-token"
+    , region = (fixtureAwsRegion FixtureUsWest2)
     }
 
 sampleConfigSetupInput :: ConfigSetupInput
 sampleConfigSetupInput =
   ConfigSetupInput
-    { configSetupAdminCredentialsInput = awsSetupAdminCredentials sampleAwsSetupInput
+    { configSetupAdminCredentialsInput = sampleAdminCredentials
     , configSetupRoute53ZoneIdInput = "Z1234567890ABC"
     , configSetupDemoFqdnInput = "test.example.test"
     , configSetupDemoTtlInput = 60

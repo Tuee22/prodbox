@@ -8757,7 +8757,7 @@ integrationCliSuite = do
           `shouldContain` "AWS credential check failed through the authenticated Lifecycle Authority/Provider Worker"
         stderrText `shouldContain` "VerifiedForSendingStatus=False"
         stderrText `shouldContain` "Remedy:"
-        stderrText `shouldContain` "prodbox aws setup"
+        stderrText `shouldContain` "prodbox admin aws credentials reconcile"
         stderrText `shouldNotContain` "aws stack aws-ses reconcile"
         stderrText `shouldNotContain` "pulumi up"
         stderrText `shouldNotContain` "manually provision"
@@ -11685,8 +11685,10 @@ integrationCliSuite = do
         jsonExists <- doesFileExist (tmpDir </> "prodbox-config.json")
         jsonExists `shouldBe` False
 
-    it "refuses aws setup when the authenticated Credential Provisioner is unavailable" $
-      withSystemTempDirectory "prodbox-hs-cli" $ \tmpDir -> do
+    it
+      "no longer offers aws setup or aws teardown: the IAM user moves only through the Credential Provisioner (L10)"
+      $ withSystemTempDirectory "prodbox-hs-cli"
+      $ \tmpDir -> do
         repoRoot <- getCurrentDirectory
         binary <- resolveBinaryPath >>= \b -> installOperatorBinaryInDir b tmpDir
         writeRepoMarkers tmpDir
@@ -11704,20 +11706,13 @@ integrationCliSuite = do
           )
         envVars <- fakeAwsEnvironment tmpDir
 
-        let setupInput = unlines ["ADMINKEY", "admin-secret", "", "", "1"]
-        (setupExitCode, setupStdout, setupStderr) <-
-          runInstalledWithFakeAuthorityEnvironmentInput
-            tmpDir
-            binary
-            ["aws", "setup", "--tier", "full"]
-            envVars
-            setupInput
-
-        setupExitCode `shouldBe` ExitFailure 1
-        setupStdout `shouldContain` "AWS setup creates or refreshes"
-        setupStderr
-          `shouldContain` "requires the executable authenticated Credential Provisioner"
-        setupStderr `shouldContain` "refusing IAM mutation"
+        forM_ [["aws", "setup", "--tier", "full"], ["aws", "teardown"]] $ \args -> do
+          (exitCode, _stdoutText, stderrText) <-
+            runInstalledWithFakeAuthorityEnvironmentInput tmpDir binary args envVars ""
+          exitCode `shouldBe` ExitFailure 1
+          stderrText `shouldContain` "Invalid argument"
+        -- The parse refusal happens before any handler runs, so no IAM user was
+        -- created through the old ingress.
         createUserRecord <- doesFileExist (tmpDir </> "fake-aws-state" </> "iam_create_user_access_key_id")
         createUserRecord `shouldBe` False
 

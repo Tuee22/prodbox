@@ -263,11 +263,11 @@ operationalManagedResourceFor identity destroy =
     { resourceName = name
     , resourceClass = Operational
     , resourceEnsureCommand = case identity of
-        OperationalAwsSesLeaseRole -> Just "prodbox aws setup"
+        OperationalAwsSesLeaseRole -> Just "prodbox admin aws credentials reconcile"
         OperationalIamUser -> Nothing
         OperationalAwsConfig -> Nothing
     , resourceEnsurePresent = Nothing
-    , resourceDestroyCommand = "prodbox aws teardown"
+    , resourceDestroyCommand = "prodbox admin aws credentials revoke"
     , resourceDestroyCapability = managedDestroyCapability name
     , resourceDestroy = destroy
     }

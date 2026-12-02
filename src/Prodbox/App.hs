@@ -10,6 +10,7 @@ module Prodbox.App
 where
 
 import Control.Concurrent (threadDelay)
+import Control.Monad (when)
 import Control.Monad.IO.Class (liftIO)
 import Control.Monad.Trans.Reader
   ( ReaderT (..)
@@ -110,6 +111,10 @@ import Prodbox.Control.AwsCredentialFlow
   , revokeLifecycleProviderCredential
   )
 import Prodbox.Control.Backup (backupServices, renderBackupOutcome, restoreServices)
+import Prodbox.Control.ScopeCredentialProvisioning
+  ( observeLifecycleProviderTarget
+  , renderLifecycleProviderTargetVerdict
+  )
 import Prodbox.Control.BrokerClientCommand (brokerVaultStatus)
 import Prodbox.Control.Delete (DeleteStep (..), deleteNewTestIdentity, recoverProbeForDelete)
 import Prodbox.Control.DockerConnectedInfo
@@ -245,6 +250,13 @@ import Prodbox.Control.PlatformSelection
   , selectedComponents
   )
 import Prodbox.Control.ProtectedUnlock (protectedUnlock, renderProtectedOutcome)
+import Prodbox.Control.ProviderPrivilegeCheck
+  ( PrivilegeResult (..)
+  , observeProviderPrivileges
+  , privilegeHolds
+  , renderPrivilegeResult
+  )
+import Prodbox.Control.ProviderPrivilegeCheck qualified as PrivilegeCheck
 import Prodbox.Control.Reconcile (ReconcileOutcome (..), prepareNewOwnerFamilyOperation)
 import Prodbox.Control.ServiceSupport (ServiceStep (..))
 import Prodbox.Control.Services (observeServices, reconcileServices, renderServicesOutcome)
@@ -285,6 +297,7 @@ import Prodbox.TestRunner
   , runMutationCampaignCleanup
   , runSelectedMutationCatalog
   , runSelectedMutationStatus
+  , runSelectedPhaseFourScenario
   , runSelectedPhaseScenario
   , runSelectedPhaseThreeScenario
   , runSelectedPhaseTwoBrokerScenario
@@ -388,6 +401,7 @@ runSelectedCommand selected request = case request of
   RunNative (NativeTest (TestCommand (TestRun "phase-02") _ _ _)) -> runSelectedPhaseTwoScenario selected >>= exitWith
   RunNative (NativeTest (TestCommand (TestRun "phase-02-broker") _ _ _)) -> runSelectedPhaseTwoBrokerScenario selected >>= exitWith
   RunNative (NativeTest (TestCommand (TestRun "phase-03") _ _ _)) -> runSelectedPhaseThreeScenario selected >>= exitWith
+  RunNative (NativeTest (TestCommand (TestRun "phase-04") _ _ _)) -> runSelectedPhaseFourScenario selected >>= exitWith
   RunNative (NativeTest (TestCommand (TestRunAtRuntimeSocket _ _) _ _ _)) ->
     failWith "The runtime socket option requires fresh setup without a selected configuration."
   RunNative (NativeTest command@(TestCommand (TestRun suite) _ _ _))
@@ -715,6 +729,7 @@ runAwsCredentials :: FilePath -> AwsCredentialsCommand -> IO ()
 runAwsCredentials _ VerifyAwsCredentials = runAwsCredentialsVerify
 runAwsCredentials selected ReconcileAwsCredentials = withLifecycleScope selected (runAwsCredentialFlow reconcileLifecycleProviderCredential)
 runAwsCredentials selected RevokeAwsCredentials = withLifecycleScope selected (runAwsCredentialFlow revokeLifecycleProviderCredential)
+runAwsCredentials _ PrivilegesAwsCredentials = runAwsCredentialsPrivileges
 runAwsCredentials selected ObserveAwsCredentials = withLifecycleScope selected $ \projection -> do
   (verdict, source) <- currentAdmission projection
   writeOutput (renderAdmissionRead verdict source)
@@ -727,6 +742,11 @@ runAwsCredentials selected ObserveAwsCredentials = withLifecycleScope selected $
           "AWS credentials: this scope recorded a generated Lifecycle-provider credential lineage, so one may exist in AWS and its Vault Target. `admin aws credentials revoke` or `delete --yes` retires it. The journal above does not yet record Provisioner operations.\n"
         else renderAwsCredentialObligation verdict
     )
+  -- A recorded lineage means a Target may hold the generated material: observe it
+  -- through the Authority-authenticated Target route and report only generation and
+  -- Vault version, so an interrupted run can be inspected without reading any value.
+  when owed $
+    observeLifecycleProviderTarget projection "." >>= writeOutput . renderLifecycleProviderTargetVerdict
   failOnUnobservableAdmission verdict
 
 -- | Run one scope-bound credential flow for a test identity and render its steps.
@@ -742,6 +762,24 @@ runAwsCredentialFlow flow projection
       case outcome of
         Left failure -> failWith failure
         Right steps -> writeOutput (concatMap renderServiceStepLine steps)
+
+-- | @admin aws credentials privileges@: IAM's own evaluator decides the fixed
+-- allow and deny probes for the generated user and role. A violated probe or a
+-- failed simulation fails the command.
+runAwsCredentialsPrivileges :: IO ()
+runAwsCredentialsPrivileges = do
+  observed <- observeProviderPrivileges "."
+  case observed of
+    Left failure -> failWith ("privilege check failed: " ++ failure)
+    Right results -> do
+      writeOutput (concatMap ((++ "\n") . renderPrivilegeResult) results)
+      if all
+        (\r -> privilegeHolds (PrivilegeCheck.probeExpectation (resultProbe r)) (resultDecision r))
+        results
+        then
+          writeOutput
+            "Least privilege holds: every allowed action is allowed and every forbidden action is refused.\n"
+        else failWith "Least privilege does NOT hold; see the violated probes above."
 
 -- | @admin aws credentials verify@: take the elevated credential through the
 -- ephemeral ingress (fixture, then prompt) and make one read-only STS identity

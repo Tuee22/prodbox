@@ -16,6 +16,7 @@ module Prodbox.Lifecycle.CredentialProvisioner.AwsAdminKubernetes
   , recoverEmptyAwsAdminWorkerReceiptCaptureWith
   , renderAwsAdminWorkerReceiptCaptureSource
   , renderAwsAdminJob
+  , validateExistingAwsAdminJobForDeletion
   , productionAwsAdminKubernetesBoundary
   , operationAwsAdminKubernetesBoundary
   , OperationAwsAdminKubernetesBoundary
@@ -146,6 +147,7 @@ import Prodbox.Subprocess
   , operationProcessStdout
   )
 import System.Exit (ExitCode (..))
+import Text.Read (readMaybe)
 
 data AwsAdminJobResources = AwsAdminJobResources
   { awsAdminJobCpu :: !Text
@@ -655,8 +657,10 @@ awsAdminKubernetesBoundary executor imageRepository resources acquireHeartbeat =
             Just (awsAdminOutputStdout output)
       _ -> Nothing
 
-  deleteJob heartbeat prepared supplied = do
-    observed <- observeExactJob executor imageRepository heartbeat prepared
+  deleteJob _ prepared supplied = do
+    -- A leftover Job from an interrupted run carries that run's host heartbeat,
+    -- not this one's; every other identity field is still required.
+    observed <- observeExactJobRecordedHeartbeat executor prepared
     case observed of
       Left err -> pure (Left (renderError err))
       Right Nothing -> pure (Right ())
@@ -799,22 +803,67 @@ observeExactJob executor imageRepository heartbeat prepared = do
       ExitSuccess ->
         Just
           <$> decodeAndValidateJob
-            imageRepository
+            (Just imageRepository)
+            False
             heartbeat
             prepared
             (awsAdminOutputStdout output)
 
+-- | The exact Job for deletion only: its own recorded host heartbeat is
+-- accepted, because a resumed run cannot know the interrupted run's heartbeat.
+-- Name, UID binding, labels, service account, worker image and every other
+-- intent annotation (including the image digest) are validated as for an
+-- ordinary observation; the worker image reference is not required to equal
+-- the current one, since a resumed run may follow an image roll.
+observeExactJobRecordedHeartbeat
+  :: AwsAdminKubectl
+  -> AwsAdminPreparedProvisioning
+  -> IO (Either AwsAdminKubernetesError (Maybe JobDto))
+observeExactJobRecordedHeartbeat executor prepared = do
+  attempted <- runBounded observeLimits executor ["get", "--raw=" <> jobRawPath prepared]
+  pure $ case attempted of
+    Left err -> Left (AwsAdminKubernetesObservationFailed (errorMsg err))
+    Right output -> case awsAdminOutputExitCode output of
+      ExitFailure _ | isNotFound output -> Right Nothing
+      ExitFailure _ -> Left (AwsAdminKubernetesObservationFailed "exact Job is unobservable")
+      ExitSuccess ->
+        Just
+          <$> validateExistingAwsAdminJobForDeletion prepared (awsAdminOutputStdout output)
+
+-- | Pure core of the deletion-time observation, kept separate so an offline
+-- test can reproduce a Job left by an interrupted run.
+validateExistingAwsAdminJobForDeletion
+  :: AwsAdminPreparedProvisioning
+  -> ByteString
+  -> Either AwsAdminKubernetesError JobDto
+validateExistingAwsAdminJobForDeletion prepared bytes = do
+  job <- firstText AwsAdminKubernetesObservationFailed (eitherDecodeStrict' bytes)
+  recorded <-
+    maybe
+      (Left (AwsAdminKubernetesObservationFailed "Job records no host heartbeat"))
+      Right
+      ( Map.lookup "prodbox.io/host-heartbeat-micros" (jobDtoAnnotations job)
+          >>= readMaybe . Text.unpack
+      )
+  decodeAndValidateJob Nothing True recorded prepared bytes
+
 decodeAndValidateJob
-  :: Text
+  :: Maybe Text
+  -> Bool
   -> Natural
   -> AwsAdminPreparedProvisioning
   -> ByteString
   -> Either AwsAdminKubernetesError JobDto
-decodeAndValidateJob imageRepository heartbeat prepared bytes = do
+decodeAndValidateJob requiredImage perAttemptTimingFree heartbeat prepared bytes = do
   job <- firstText AwsAdminKubernetesObservationFailed (eitherDecodeStrict' bytes)
   let intent = awsAdminPreparedCanonicalIntent prepared
       expectedName = awsAdminJobNameForPermit (awsAdminPermitIntentPermitId intent)
-      expectedAnnotations = awsAdminAnnotations heartbeat intent
+      expectedAnnotations =
+        ( if perAttemptTimingFree
+            then Map.delete "prodbox.io/deadline-micros"
+            else id
+        )
+          (awsAdminAnnotations heartbeat intent)
   unless
     ( jobDtoName job == expectedName
         && jobDtoDeletionTimestamp job == Nothing
@@ -826,7 +875,7 @@ decodeAndValidateJob imageRepository heartbeat prepared bytes = do
     (Left (AwsAdminKubernetesObservationFailed "Job identity or annotations drifted"))
   case findContainer workerContainerName (jobDtoContainers job) of
     Just (ContainerDto _ image)
-      | image == imageRepository -> Right job
+      | maybe True (== image) requiredImage -> Right job
     _ -> Left (AwsAdminKubernetesObservationFailed "Job immutable worker image drifted")
 
 awaitAwsAdminPodObservationWith

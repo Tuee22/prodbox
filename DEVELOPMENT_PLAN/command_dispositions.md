@@ -27,8 +27,6 @@ Disposition `Preserved` retains capability with the common context/engine. `Repl
 |---|---|---|---|---:|---|---|---|
 | C001 | `prodbox admin-action run` | `prodbox internal admin-action run` | Internalized | 1 | Internal | `--verbose`, `--version`, `--action`, `--operation-id`, `--deadline-micros`, `--pod-name-file`, `--pod-uid-file`, `--service-account-token-file`, `--dry-run`, `--plan-file`, `--config` | `--action`, `--operation-id`, `--deadline-micros`, `--pod-name-file`, `--pod-uid-file`, `--service-account-token-file` |
 | C002 | `prodbox aws policy` | `prodbox admin aws credentials policy` | Replaced | 5 | Maintenance | `--verbose`, `--version`, `--tier`, `--config` | — |
-| C003 | `prodbox aws setup` | `prodbox admin aws credentials reconcile` | Replaced | 4 | Maintenance | `--verbose`, `--version`, `--tier`, `--dry-run`, `--plan-file`, `--config` | — |
-| C004 | `prodbox aws teardown` | `prodbox admin aws credentials revoke` | Replaced | 4 | Maintenance | `--verbose`, `--version`, `--dry-run`, `--plan-file`, `--destroy-pulumi-residue`, `--allow-pulumi-residue`, `--config` | — |
 | C005 | `prodbox aws quotas check` | `prodbox admin aws quotas check` | Preserved | 5 | Maintenance | `--verbose`, `--version`, `--config` | — |
 | C006 | `prodbox aws quotas request` | `prodbox admin aws quotas request` | Preserved | 5 | Maintenance | `--verbose`, `--version`, `--tier`, `--config` | — |
 | C007 | `prodbox aws audit` | `prodbox admin aws audit` | Preserved | 8 | Maintenance | `--verbose`, `--version`, `--stack`, `--emit-readonly-script`, `--config` | — |
@@ -210,6 +208,7 @@ Disposition `Preserved` retains capability with the common context/engine. `Repl
 | C184 | `prodbox control authority-backup-deploy` | `prodbox control authority-backup-deploy` | Preserved | 4 | Operator | `--verbose`, `--version`, `--config` | — |
 | C185 | `prodbox admin aws credentials reconcile` | `prodbox admin aws credentials reconcile` | Preserved | 4 | Maintenance | `--verbose`, `--version`, `--config` | — |
 | C186 | `prodbox admin aws credentials revoke` | `prodbox admin aws credentials revoke` | Preserved | 4 | Maintenance | `--verbose`, `--version`, `--config` | — |
+| C187 | `prodbox admin aws credentials privileges` | `prodbox admin aws credentials privileges` | Preserved | 4 | Maintenance | `--verbose`, `--version`, `--config` | — |
 
 ## Option disposition
 
@@ -218,7 +217,6 @@ This list accounts for every distinct baseline long option; the leaf table recor
 | Baseline option | Short alias | Target policy |
 |---|---|---|
 | `--action` | — | Internalize with authenticated worker/controller launch; preserve exact immutable binding and validation, never an ordinary operator permission shortcut. |
-| `--allow-pulumi-residue` | — | Remove. Never revoke recovery credentials while unresolved resource obligations remain. |
 | `--authority-endpoint` | — | Internalize with authenticated worker/controller launch; preserve exact immutable binding and validation, never an ordinary operator permission shortcut. |
 | `--authority-scope` | — | Internalize with authenticated worker/controller launch; preserve exact immutable binding and validation, never an ordinary operator permission shortcut. |
 | `--cascade` | — | Remove. Ordinary `delete` includes every owned AWS family; control removal is a separate explicit operation (Phase 3 new surface, Phase 8 ordinary legacy routes). |
@@ -233,7 +231,6 @@ This list accounts for every distinct baseline long option; the leaf table recor
 | `--coverage` | — | Preserve as a test diagnostic, not real-effect proof. |
 | `--deadline-micros` | — | Internalize with authenticated worker/controller launch; preserve exact immutable binding and validation, never an ordinary operator permission shortcut. |
 | `--delete` | — | Preserve explicit full user removal versus disable under `users revoke`; unrelated to AWS deletion scope. |
-| `--destroy-pulumi-residue` | — | Remove. Resource-before-credential cleanup is mandatory common-engine ordering. |
 | `--dry-run` | — | Map public mutation preview to `plan` over the same request/planner. Internal bounded plan support may remain explicit; no hidden effects. |
 | `--emit-readonly-script` | — | Preserve read-only provider diagnostics with their declared field; never emit a mutating fallback script. |
 | `--finish-ns` | — | Internalize with authenticated worker/controller launch; preserve exact immutable binding and validation, never an ordinary operator permission shortcut. |

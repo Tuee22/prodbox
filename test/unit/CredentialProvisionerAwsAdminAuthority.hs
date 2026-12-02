@@ -16,13 +16,14 @@ import Control.Monad (forM_, void)
 import Crypto.Error (CryptoFailable (CryptoFailed, CryptoPassed))
 import Crypto.PubKey.Ed25519 qualified as Ed25519
 import Data.Aeson qualified as Aeson
+import Data.Aeson.Key qualified as AesonKey
 import Data.Aeson.KeyMap qualified as AesonKeyMap
 import Data.Bifunctor (first)
 import Data.ByteArray qualified as ByteArray
 import Data.ByteString qualified as ByteString
 import Data.ByteString.Lazy qualified as LazyByteString
 import Data.Either (isLeft, isRight)
-import Data.IORef (IORef, modifyIORef', newIORef, readIORef, writeIORef)
+import Data.IORef (IORef, atomicModifyIORef', modifyIORef', newIORef, readIORef, writeIORef)
 import Data.List (nub, sort)
 import Data.Text (Text)
 import Data.Text qualified as Text
@@ -342,6 +343,7 @@ import Prodbox.Lifecycle.CredentialProvisioner.AwsAdminKubernetes
   , recoverEmptyAwsAdminWorkerReceiptCaptureWith
   , renderAwsAdminJob
   , renderAwsAdminWorkerReceiptCaptureSource
+  , validateExistingAwsAdminJobForDeletion
   )
 import Prodbox.Lifecycle.CredentialProvisioner.AwsAdminPermit
   ( AwsAdminCleanupRecoveryProgram (..)
@@ -3159,6 +3161,41 @@ credentialProvisionerAwsAdminAuthoritySuite =
                        , ("absence", 0)
                        ]
 
+    it
+      "retires its own interrupted attempt's workload when the Authority refuses to reserve over it, once"
+      $ do
+        let refusal =
+              AwsAdminProvisionerClientUnavailable
+                "provider-credential/reserve/AwsAdminAuthorizedRecoveryJobPresent"
+            run clientFor = do
+              events <- newIORef ([] :: [Text])
+              prepares <- newIORef (0 :: Int)
+              let tracked =
+                    (throwingCoordinatorKubernetes events (pure (Left "stop before attach")))
+                      { deleteAwsAdminJob = \_ _ _ -> modifyIORef' events (<> ["delete"]) >> pure (Right ())
+                      , observeAwsAdminJobAbsent = \_ _ -> modifyIORef' events (<> ["absence"]) >> pure (Right True)
+                      }
+                  client = mkAwsAdminProvisionerClient (answerRequest events prepares clientFor)
+              outcome <- coordinateAwsAdminProvisioning client tracked adminCredentials permitIntent
+              (,) outcome <$> readIORef events
+        -- refused once, then accepted: its own workload is retired, then prepare is retried
+        (_, cleared) <-
+          run
+            ( \attempt -> if attempt == 0 then Left refusal else Right (AwsAdminProvisioningPrepared coordinatorChallenge)
+            )
+        take 4 cleared `shouldBe` ["prepare", "delete", "absence", "prepare"]
+        -- refused every time: one cleanup, one retry, then the refusal is reported (no loop)
+        (stuck, loop) <- run (const (Left refusal))
+        stuck `shouldBe` Left (AwsAdminCoordinatorPrepareFailed refusal)
+        loop `shouldBe` ["prepare", "delete", "absence", "prepare"]
+        -- an unrelated refusal is not treated as a leftover workload
+        (other, untouched) <-
+          run (const (Left (AwsAdminProvisionerClientUnavailable "authority-time-unavailable")))
+        other
+          `shouldBe` Left
+            (AwsAdminCoordinatorPrepareFailed (AwsAdminProvisionerClientUnavailable "authority-time-unavailable"))
+        untouched `shouldBe` ["prepare"]
+
     it "Sprint 2.123 refuses clock failure before Job creation or cleanup" $ do
       events <- newIORef ([] :: [Text])
       let boundary =
@@ -3208,6 +3245,44 @@ credentialProvisionerAwsAdminAuthoritySuite =
       result <- coordinateAwsAdminProvisioning client boundary adminCredentials permitIntent
       result `shouldSatisfy` either (const False) (const True)
       readIORef events `shouldReturn` [("delete", 2000000), ("absence", 0)]
+
+    it
+      "takes the recorded result of a completed operation when a fresh intent is refused as mismatching it"
+      $ do
+        permit <- authorizedPermitFor permitIntent
+        events <- newIORef ([] :: [(Text, Natural)])
+        let receiptBytes = installedWorkerReceiptBytes permitIntent
+            client =
+              mkAwsAdminProvisionerClient $ \request -> pure $ case request of
+                PrepareAwsAdminProvisioning _ ->
+                  Left (AwsAdminProvisionerClientRefused "completed-operation-mismatch")
+                ObserveAwsAdminProvisioning _ ->
+                  Right
+                    ( AwsAdminProvisioningObserved
+                        AwsAdminProvisionerObservation
+                          { awsAdminObservedChallenge = coordinatorChallenge
+                          , awsAdminObservedPhase = AwsAdminProvisionerCompleted
+                          , awsAdminObservedPermit = Just (encodeSignedAwsAdminPermit permit)
+                          , awsAdminObservedReceipt = Just receiptBytes
+                          }
+                    )
+                _ -> Left AwsAdminProvisionerClientUnexpectedResponse
+            boundary =
+              AwsAdminKubernetesBoundary
+                { acquireAwsAdminJobHeartbeat = do
+                    modifyIORef' events (<> [("unexpected-acquire", 0)])
+                    pure (Left "must not resample")
+                , createAwsAdminJob = \_ _ -> pure (Left "must not create")
+                , observeAwsAdminJob = \_ _ -> pure (Left "must not observe")
+                , attachAwsAdminWorker = \_ _ -> pure (Left "must not attach")
+                , deleteAwsAdminJob = \sampled _ _ ->
+                    modifyIORef' events (<> [("delete", sampled)]) >> pure (Right ())
+                , observeAwsAdminJobAbsent = \_ _ ->
+                    modifyIORef' events (<> [("absence", 0)]) >> pure (Right True)
+                }
+        result <- coordinateAwsAdminProvisioning client boundary adminCredentials permitIntent
+        result `shouldSatisfy` either (const False) (const True)
+        readIORef events `shouldReturn` [("delete", 2000000), ("absence", 0)]
 
     it "cleans a prepared Job and rethrows cancellation during creation" $ do
       events <- newIORef ([] :: [Text])
@@ -3296,6 +3371,65 @@ credentialProvisionerAwsAdminAuthoritySuite =
               "exact Pod did not become ready before the observation budget expired"
           )
       readIORef exhaustedWaits `shouldReturn` 2
+
+    it "retires a Job left by an interrupted run, whatever host heartbeat it recorded, and nothing else" $ do
+      let executionImage = "127.0.0.1:30080/prodbox/prodbox-runtime:prodbox-test"
+          resources = must (mkAwsAdminJobResources "250m" "256Mi")
+          prepared = AwsAdminPreparedProvisioning permitIntent coordinatorChallenge
+          -- The API server adds the UID; the rendered manifest carries none.
+          served recorded =
+            fmap
+              ( LazyByteString.toStrict
+                  . Aeson.encode
+                  . addServerUid
+              )
+              (renderAwsAdminJob executionImage resources recorded prepared)
+          addServerUid value = case value of
+            Aeson.Object top ->
+              Aeson.Object
+                (AesonKeyMap.mapWithKey withServerUid top)
+            other -> other
+      -- recorded heartbeats of two different earlier runs are both retired
+      mapM_
+        ( \recorded ->
+            fmap
+              (either show (const "retired") . validateExistingAwsAdminJobForDeletion prepared)
+              (served recorded)
+              `shouldBe` Right "retired"
+        )
+        [1000000, 2000000]
+      -- a Job from an earlier attempt is retired by a resumed run whose freshly compiled
+      -- intent carries a later deadline (the deadline is per-attempt)
+      let laterIntent =
+            must
+              ( renewAwsAdminProviderPermitIntent
+                  (authorityTimeFromMicros 9000000000)
+                  imageDigest
+                  targetAgent
+                  permitIntent
+              )
+          laterPrepared = AwsAdminPreparedProvisioning laterIntent coordinatorChallenge
+      fmap
+        (either show (const "retired") . validateExistingAwsAdminJobForDeletion laterPrepared)
+        (served 1000000)
+        `shouldBe` Right "retired"
+      -- a Job rendered at a different image (a resumed run after an image roll) is still retired
+      fmap
+        ( either show (const "retired")
+            . validateExistingAwsAdminJobForDeletion prepared
+            . LazyByteString.toStrict
+            . Aeson.encode
+            . addServerUid
+        )
+        (renderAwsAdminJob "127.0.0.1:30080/prodbox/prodbox-runtime:older-build" resources 1000000 prepared)
+        `shouldBe` Right "retired"
+      -- a Job that records no heartbeat is refused rather than assumed
+      fmap
+        ( validateExistingAwsAdminJobForDeletion prepared
+            . stripHeartbeat
+        )
+        (served 1000000)
+        `shouldSatisfy` either (const False) (either (const True) (const False))
 
     it "Sprint 2.116 renders an AWS-only Kubernetes API identity without administrator material" $ do
       let executionImage = "127.0.0.1:30080/prodbox/prodbox-runtime:prodbox-test"
@@ -5785,3 +5919,42 @@ data JournalCompletionScenario
   | JournalForeignReceipt
   | JournalAdmissionUnavailable
   deriving (Eq, Show)
+
+stripHeartbeat :: ByteString.ByteString -> ByteString.ByteString
+stripHeartbeat =
+  TextEncoding.encodeUtf8
+    . Text.replace "prodbox.io/host-heartbeat-micros" "prodbox.io/other"
+    . TextEncoding.decodeUtf8
+
+-- | The API server assigns a UID to a Job's metadata; the rendered manifest has none.
+withServerUid :: AesonKey.Key -> Aeson.Value -> Aeson.Value
+withServerUid key value = case (key, value) of
+  ("metadata", Aeson.Object fields) -> Aeson.Object (AesonKeyMap.insert "uid" (Aeson.String "uid-1") fields)
+  _ -> value
+
+-- | A Provisioner client that answers each prepare from the attempt number and
+-- records every prepare in order.
+answerRequest
+  :: IORef [Text]
+  -> IORef Int
+  -> (Int -> Either AwsAdminProvisionerClientError AwsAdminProvisionerResponse)
+  -> AwsAdminProvisionerRequest
+  -> IO (Either AwsAdminProvisionerClientError AwsAdminProvisionerResponse)
+answerRequest events prepares clientFor request = case request of
+  PrepareAwsAdminProvisioning _ -> do
+    modifyIORef' events (<> ["prepare"])
+    attempt <- atomicModifyIORef' prepares (\n -> (n + 1, n))
+    pure (clientFor attempt)
+  ObserveAwsAdminProvisioning _ ->
+    pure
+      ( Right
+          ( AwsAdminProvisioningObserved
+              AwsAdminProvisionerObservation
+                { awsAdminObservedChallenge = coordinatorChallenge
+                , awsAdminObservedPhase = AwsAdminProvisionerPrepared
+                , awsAdminObservedPermit = Nothing
+                , awsAdminObservedReceipt = Nothing
+                }
+          )
+      )
+  _ -> pure (Left AwsAdminProvisionerClientUnexpectedResponse)

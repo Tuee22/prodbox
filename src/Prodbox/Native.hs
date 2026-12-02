@@ -77,7 +77,6 @@ import Prodbox.Lifecycle.CredentialProvisioner.AwsAdminWorker
 import Prodbox.Lifecycle.CredentialProvisioner.ExternalMaterialWorker
   ( runExternalMaterialWorker
   )
-import Prodbox.Lifecycle.Preconditions (noLiveLongLivedPulumiStacksPreflight)
 import Prodbox.PrerequisiteId (PrerequisiteId (..))
 import Prodbox.Repo (resolveTier0ConfigPath)
 import Prodbox.Runtime.Role
@@ -154,13 +153,7 @@ runNonRuntimeCommand repoRoot command =
     NativeAdminAction adminCommand ->
       runAdminActionCommand repoRoot adminCommand
     NativeAws awsCommand ->
-      -- Sprint 4.26: inject the long-lived teardown preflight here (rather
-      -- than inside 'Prodbox.Aws') because the precondition module imports
-      -- 'Prodbox.Aws' — wiring it from 'Prodbox.Aws' would be an import
-      -- cycle. Only the operator 'aws teardown' default path consults it;
-      -- the harness teardown paths bypass it, preserving Sprint 7.9's
-      -- aws-ses relaxation.
-      runAwsCommand repoRoot noLiveLongLivedPulumiStacksPreflight awsCommand
+      runAwsCommand repoRoot awsCommand
     NativeBootstrapBroker _ -> runtimeProjectionInvariantViolation
     NativeControlPlane _ _ -> runtimeProjectionInvariantViolation
     NativeCredentialProvisioner credentialCommand ->
@@ -220,8 +213,6 @@ commandPrerequisites command =
     NativeAws awsCommand ->
       case awsCommand of
         AwsPolicy _ -> []
-        AwsSetup _ _ -> [AwsIamHarnessReady]
-        AwsTeardown _ _ -> [AwsIamHarnessReady]
         AwsCheckQuotas -> [AwsCredentialsValid]
         AwsRequestQuotas _ -> [AwsCredentialsValid]
         AwsReapTestEbs _ -> [AwsCredentialsValid]

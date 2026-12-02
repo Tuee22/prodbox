@@ -239,9 +239,9 @@ requires `lifecycle.modified_mirror_requires_recovery`. The binding SHA-256 is
 `1867284175735692` killed this candidate on its intended assertion. The
 independent cleanup and exact source binding are recorded in [Phase 3](phase_03_authority_and_local_lifecycle.md).
 
-M04c current binding uses source SHA-256 `e0029b4e3483c56b049b8ce3093372fbff0befc0ad775d7cdc00200982a3b3bd`, patch SHA-256 `986ba0eec85db181b7c419b56d1f36d4e41fa94dad534f1bebbe095fdc353fcb`, and candidate SHA-256 `f1566f78dabca3bda3a461f245867a62a0c73093c93c5fa73378b0b83bf5629e`.
+M04c current binding uses source SHA-256 `070f6256be7dcb522e6cea2327831c076e1863332b37b42f6a7362f33c6c65c3`, patch SHA-256 `a56b4a4b0f583a5b5375e97a6d5e52d4523d69d66b130d25d41f8732d0f41505`, and candidate SHA-256 `2612c7291ad6e53b2c2335cda6a12060a1d0ed1f77c7090152ace688c2a8af8a`.
 
-M04d current binding uses source SHA-256 `e0029b4e3483c56b049b8ce3093372fbff0befc0ad775d7cdc00200982a3b3bd`, patch SHA-256 `a3642d88c592dd2081a48a7e23683043074ce8b71b518f14018a3e8652481ff7`, and candidate SHA-256 `a20060233e7c18d4c359b8a12bfef5bf9f4036f03d37db62c5f568107573f7cf`.
+M04d current binding uses source SHA-256 `070f6256be7dcb522e6cea2327831c076e1863332b37b42f6a7362f33c6c65c3`, patch SHA-256 `265f1fa612718bf52cb762e11735b0e474e9a256bc9770aa6416d78d1043ed61`, and candidate SHA-256 `7c240842de50b39ea64cc91f01c6dddcd0678edf94377176cd3c8009f8aba5fa`.
 
 ### Phase 2 assertion bindings
 

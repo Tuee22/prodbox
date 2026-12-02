@@ -234,6 +234,7 @@ library
         Prodbox.Control.PlatformRegistry
         Prodbox.Control.PlatformSelection
         Prodbox.Control.ProviderIamVerifier
+        Prodbox.Control.ProviderPrivilegeCheck
         Prodbox.Control.RuntimeImagePublication
         Prodbox.Control.ScopeAuthorityGenesis
         Prodbox.Control.ScopeCredentialProvisioning
@@ -1058,6 +1059,7 @@ library
         Prodbox.Test.Phase01Runner
         Prodbox.Test.Phase02BrokerRunner
         Prodbox.Test.Phase03Runner
+        Prodbox.Test.Phase04Runner
         Prodbox.Test.Phase02Runner
         Prodbox.Test.ScenarioEvidence
         Prodbox.Test.ScenarioEvidenceStore

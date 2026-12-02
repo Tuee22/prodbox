@@ -14,6 +14,7 @@ module Prodbox.Control.ScopeAuthorityGenesis
   ( establishAuthorityBackup
   ) where
 
+import Control.Concurrent (threadDelay)
 import Control.Monad.IO.Class (liftIO)
 import Control.Monad.Trans.Except (ExceptT (..), except, runExceptT)
 import Data.Bifunctor (first)
@@ -53,7 +54,7 @@ import Prodbox.Lib.ChartPlatform
   )
 import Prodbox.Lifecycle.Authority.BootstrapReconcile
   ( AuthorityBackupReconcileOutcome
-  , reconcileAuthorityBackupAdmission
+  , reconcileAuthorityBackupAdmissionRetryingCopy
   )
 import Prodbox.Lifecycle.CredentialProvisioner.AwsAdminKubernetes
   ( oneShotAwsAdminJobResources
@@ -175,7 +176,8 @@ establishAuthorityBackup projection repoRoot image = runExceptT $ do
                                   kubernetes
                                   loadCredentials
                                   parameters
-                          first (("genesis: " ++) . show) <$> reconcileAuthorityBackupAdmission boundary
+                          first (("genesis: " ++) . show)
+                            <$> reconcileAuthorityBackupAdmissionRetryingCopy 12 (threadDelay 5000000) boundary
                   )
         )
     pure (first renderLifecycleAuthorityAuthenticationError authenticated >>= id)

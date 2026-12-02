@@ -409,6 +409,7 @@ commandPathOfRequest request =
     RunAwsCredentials VerifyAwsCredentials -> ["admin", "aws", "credentials", "verify"]
     RunAwsCredentials ReconcileAwsCredentials -> ["admin", "aws", "credentials", "reconcile"]
     RunAwsCredentials RevokeAwsCredentials -> ["admin", "aws", "credentials", "revoke"]
+    RunAwsCredentials PrivilegesAwsCredentials -> ["admin", "aws", "credentials", "privileges"]
     RunServices ListServices -> ["admin", "services", "list"]
     RunServices ObserveServices -> ["admin", "services", "status"]
     RunServices (ServicesLogs _ _) -> ["admin", "services", "logs"]
@@ -464,8 +465,6 @@ commandPathOfRequest request =
           "aws"
             : case awsCommand of
               AwsPolicy _ -> ["policy"]
-              AwsSetup _ _ -> ["setup"]
-              AwsTeardown _ _ -> ["teardown"]
               AwsCheckQuotas -> ["quotas", "check"]
               AwsRequestQuotas _ -> ["quotas", "request"]
               AwsReapTestEbs _ -> ["ebs", "reap-test"]

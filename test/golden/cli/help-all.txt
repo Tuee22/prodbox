@@ -26,6 +26,13 @@ Test identities only. Revokes the Lifecycle-provider credential this deployment'
 Examples:
 - prodbox admin aws credentials revoke  # Retire the generated Lifecycle-provider credential.
 
+## prodbox admin aws credentials privileges
+prodbox admin aws credentials privileges - Check the generated credential's least privilege
+
+Test identities only, after `reconcile`. Takes the elevated credential through the ephemeral ingress and asks IAM's own policy simulator, read-only, whether the generated user may assume only its one provider role and whether that role may do its registered compute, DNS and role work and nothing about users or access keys. The generated secret is never used; nothing is stored and no AWS resource changes. Exits non-zero if any allowed action is refused or a forbidden one is permitted.
+Examples:
+- prodbox admin aws credentials privileges  # Verify the generated credential holds exactly its intended privileges.
+
 ## prodbox admin services list
 prodbox admin services list - List the platform component catalog
 
@@ -131,32 +138,6 @@ Options:
 
 Examples:
 - prodbox aws policy --tier full  # Render the full IAM policy document.
-
-## prodbox aws setup
-prodbox aws setup - Create or refresh operational IAM user
-
-Provision or refresh the operational IAM user.
-Options:
-- --tier <TIER> - Operational IAM policy tier to provision
-- --dry-run - Render the IAM setup plan without mutating state
-- --plan-file <PATH> - Write the rendered plan to a file
-
-Examples:
-- prodbox aws setup --tier full  # Create or refresh the operational IAM user.
-
-## prodbox aws teardown
-prodbox aws teardown - Delete operational IAM user
-
-Delete the operational IAM user. Default mode opens with a Pulumi-residue check and refuses if any AWS substrate stack (`aws-eks`, `aws-eks-subzone`, `aws-test`, `aws-ses`) still owns live resources. `--destroy-pulumi-residue` orchestrates `prodbox aws stack <stack> destroy --yes` (the `<stack>` CLI verb is `eks`/`aws-subzone`/`test`/`aws-ses`, not the registry name) in canonical order before deleting the operational IAM user; destroying the long-lived `aws-ses` stack triggers a 5-30 min SES re-verification and ~24h S3 bucket-name cooldown. `--allow-pulumi-residue` is the operator-acknowledged recovery escape hatch that bypasses the residue check entirely (stacks become orphaned). `--destroy-pulumi-residue` and `--allow-pulumi-residue` are mutually exclusive at parse time.
-Options:
-- --dry-run - Render the IAM teardown plan without mutating state
-- --plan-file <PATH> - Write the rendered plan to a file
-- --destroy-pulumi-residue - Run `prodbox aws stack <stack> destroy --yes` for each live Pulumi-managed AWS stack in canonical order before deleting the operational IAM user (mutually exclusive with --allow-pulumi-residue)
-- --allow-pulumi-residue - Bypass the Pulumi-residue refuse-path that prevents deleting the operational IAM user while AWS substrate stacks still have live resources (operator-acknowledged recovery only; mutually exclusive with --destroy-pulumi-residue)
-
-Examples:
-- prodbox aws teardown  # Delete the operational IAM user (refuses if any AWS substrate stack is live).
-- prodbox aws teardown --destroy-pulumi-residue  # Destroy live AWS substrate stacks in canonical order, then delete the operational IAM user.
 
 ## prodbox aws quotas check
 prodbox aws quotas check - Inspect supported AWS quotas
@@ -1053,7 +1034,7 @@ Examples:
 ## prodbox edge reconcile
 prodbox edge reconcile - Reconcile the public edge
 
-Reconcile the public edge: the ZeroSSL DNS-01 ClusterIssuer and the Route 53 bootstrap record. Requires operational aws.*; fails fast naming `prodbox aws setup` when it is empty.
+Reconcile the public edge: the ZeroSSL DNS-01 ClusterIssuer and the Route 53 bootstrap record. Requires operational aws.*; fails fast naming `prodbox admin aws credentials reconcile` when it is empty.
 Options:
 - --dry-run - Render the edge plan without mutating state
 - --plan-file <PATH> - Write the rendered plan to a file

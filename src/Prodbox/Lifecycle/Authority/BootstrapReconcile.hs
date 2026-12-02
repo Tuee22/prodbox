@@ -9,6 +9,7 @@ module Prodbox.Lifecycle.Authority.BootstrapReconcile
   , AuthorityBackupReconcileOutcome (..)
   , AuthorityBackupReconcileError (..)
   , reconcileAuthorityBackupAdmission
+  , reconcileAuthorityBackupAdmissionRetryingCopy
   )
 where
 
@@ -99,6 +100,25 @@ reconcileAuthorityBackupAdmission boundary = do
   case observed of
     Left err -> pure (Left err)
     Right state -> reconcileFrom boundary state
+
+-- | Resume genesis while the first backup copy is refused. A freshly created
+-- store credential is not usable everywhere at once, so the copy can be refused
+-- for a short time after the credential exists. Genesis state is retained, so
+-- each retry resumes at the copy; only that one refusal is retried, at most the
+-- given number of extra times, and any other outcome (or the last refusal) is
+-- returned unchanged.
+reconcileAuthorityBackupAdmissionRetryingCopy
+  :: (Monad m)
+  => Int
+  -> m ()
+  -> AuthorityBackupReconcileBoundary m
+  -> m (Either AuthorityBackupReconcileError AuthorityBackupReconcileOutcome)
+reconcileAuthorityBackupAdmissionRetryingCopy retries pause boundary = do
+  result <- reconcileAuthorityBackupAdmission boundary
+  case result of
+    Left (AuthorityBackupGenesisCopyFailed _)
+      | retries > 0 -> pause >> reconcileAuthorityBackupAdmissionRetryingCopy (retries - 1) pause boundary
+    _ -> pure result
 
 reconcileFrom
   :: (Monad m)

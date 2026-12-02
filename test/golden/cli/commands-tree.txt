@@ -6,6 +6,7 @@ prodbox
         verify
         reconcile
         revoke
+        privileges
     services
       list
       status
@@ -22,8 +23,6 @@ prodbox
     run
   aws
     policy
-    setup
-    teardown
     quotas
       check
       request

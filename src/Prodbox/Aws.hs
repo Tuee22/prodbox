@@ -2,10 +2,7 @@
 {-# LANGUAGE ScopedTypeVariables #-}
 
 module Prodbox.Aws
-  ( AwsSetupInput (..)
-  , AwsCheckQuotasInput (..)
-  , AwsTeardownInput (..)
-  , AwsTeardownLongLivedPreflight
+  ( AwsCheckQuotasInput (..)
   , ConfigSetupInput (..)
   , HarnessDeploymentInput (..)
   , QuotaSpec (..)
@@ -18,13 +15,11 @@ module Prodbox.Aws
   , harnessReceiveSubdomainLabel
   , existingHarnessConfigDisposition
   , regenerateConfigFromTestSecrets
-  , PulumiResiduePolicy (..)
   , SessionTokenPromptShape (..)
   , SpotPriceRequest (..)
   , adminAwsEnvironment
   , applyAwsCheckQuotas
   , applyAwsRegionQuotaPreflight
-  , applyAwsTeardown
   , stacksForSelection
   , awsRegionQuotaPreflightFromStatuses
   , awsHarnessAdminScope
@@ -35,17 +30,12 @@ module Prodbox.Aws
   , buildIamPolicyDocumentForAccountAndCaptureBucket
   , buildDedicatedAdapterIamPolicyDocument
   , buildIamPolicyJson
-  , checkPulumiResidueBeforeTeardown
   , inlineUserPolicyDeleteArguments
   , attachedUserPolicyDetachArguments
   , longLivedResourceNames
-  , operationalAwsConfigResidueFromKey
   , operationalIamUserExists
-  , operationalIamUserResidueFromExists
   , operationalManagedResources
   , observeAwsSpotPrice
-  , refineAwsConfigResidueAgainstIamUser
-  , partitionResidueByLifecycle
   , perRunStackNames
   , spotObservationFromAwsSpotPriceHistory
   , spotObservationFromAwsSpotPriceOutput
@@ -57,13 +47,8 @@ module Prodbox.Aws
   , tlsRetentionIamPolicyName
   , DedicatedAdapterIamSpec (..)
   , dedicatedAdapterIamSpecs
-  , pulumiDestroyPlanForResidue
   , quotaStatusRegionObservation
-  , renderAwsSetupPlan
-  , renderAwsTeardownPlan
   , renderConfigSetupPlan
-  , renderPulumiResidueRefusal
-  , renderPulumiResidueLongLivedRefusal
   , runAwsCommand
   , runAwsIamHarnessInspect
   , OperationalIdentityProbe (..)
@@ -104,7 +89,6 @@ import Data.List
   ( findIndex
   , intercalate
   , isPrefixOf
-  , partition
   , transpose
   )
 import Data.Set qualified as Set
@@ -133,19 +117,15 @@ import Prodbox.BuildSupport (canonicalOperatorBinaryPath)
 import Prodbox.CLI.Command
   ( AwsAuditStack (..)
   , AwsCommand (..)
-  , AwsTeardownFlags (..)
   , Plan (..)
   , PlanOptions (..)
   , PolicyTier (..)
-  , PulumiResiduePolicy (..)
   , buildPlan
   , runPlanWithOptions
   )
 import Prodbox.CLI.Interactive
   ( awsCheckQuotasGuard
   , awsRequestQuotasGuard
-  , awsSetupGuard
-  , awsTeardownGuard
   , configSetupGuard
   , requireInteractiveTty
   )
@@ -214,25 +194,13 @@ import Prodbox.Infra.StackDescriptor
   ( perRunStackDescriptorNames
   )
 import Prodbox.Lifecycle.AwsAudit (AuditStack (..))
-import Prodbox.Lifecycle.LiveResidue
-  ( PerRunResidueStatuses (..)
-  , queryAwsSesResidueStatus
-  , queryPerRunResidueStatuses
-  )
 import Prodbox.Lifecycle.ProviderWorker.ProviderWork
   ( ProviderIntent (..)
   , mkProviderSpotPriceQuery
   )
-import Prodbox.Lifecycle.ResidueStatus qualified as ResidueStatus
 import Prodbox.Lifecycle.ResourceClass qualified as ResourceClass
 import Prodbox.Lifecycle.ResourceRegistry
   ( ManagedResource (..)
-  , PerRunResidueAnswers (..)
-  , absentReconcileExitCode
-  , pairAwsSesResidue
-  , pairPerRunResidue
-  , reconcileAbsent
-  , residueGateRefusalList
   )
 import Prodbox.Lifecycle.ResourceRegistry qualified as ResourceRegistry
 import Prodbox.Lifecycle.Teardown.Model qualified as LifecycleModel
@@ -284,7 +252,6 @@ import Prodbox.Subprocess
   ( ProcessOutput (..)
   , Subprocess (..)
   , captureSubprocessResult
-  , runSubprocessStreaming
   )
 import Prodbox.Substrate
   ( ScalingPolicyBySubstrate
@@ -412,18 +379,6 @@ data ConfigSetupResult = ConfigSetupResult
   }
   deriving (Eq, Show)
 
-data AwsSetupInput = AwsSetupInput
-  { awsSetupAdminCredentials :: Credentials
-  , awsSetupPolicyTierInput :: PolicyTier
-  }
-  deriving (Eq, Show)
-
-data AwsTeardownInput = AwsTeardownInput
-  { awsTeardownAdminCredentials :: Credentials
-  , awsTeardownResiduePolicy :: PulumiResiduePolicy
-  }
-  deriving (Eq, Show)
-
 -- | Per-run Pulumi stack names per
 -- @DEVELOPMENT_PLAN/substrates.md → Resource Lifecycle Classes@. These
 -- stacks are auto-managed by the descriptor-bound lifecycle cleanup client
@@ -452,26 +407,6 @@ perRunStackNames = perRunStackDescriptorNames
 -- (which only knows about @aws-ses@).
 longLivedResourceNames :: [String]
 longLivedResourceNames = ResourceClass.resourceNamesOfClass ResourceClass.LongLived
-
--- | Sprint 7.7 — partition residue tuples into (per-run, long-lived)
--- buckets using 'perRunStackNames'. The partition keys must match the
--- substrates-doctrine Resource Lifecycle Classes verbatim; adding a new
--- stack requires updating both this module and the substrates doc.
-partitionResidueByLifecycle
-  :: [(String, String)] -> ([(String, String)], [(String, String)])
-partitionResidueByLifecycle = partition (\(name, _) -> name `elem` perRunStackNames)
-
--- | Sprint 7.7 — canonical destroy order for
--- 'DestroyPulumiResidueFirst'. This is the operator-driven residue policy's
--- own projection:
--- subzone first (depends on EKS for nothing but is cheap to remove),
--- then eks (the heavy stack), then test (HA-RKE2 EC2), then ses last
--- because its re-creation is the most expensive (5–30 min DKIM
--- verification + ~24 h S3 bucket name cooldown).
-pulumiDestroyPlanForResidue :: [(String, String)] -> [(String, String)]
-pulumiDestroyPlanForResidue residue =
-  let canonical = ["aws-eks-subzone", "aws-eks", "aws-test", "aws-ses"]
-   in [pair | stackName <- canonical, pair@(name, _) <- residue, name == stackName]
 
 data AwsCheckQuotasInput = AwsCheckQuotasInput
   { awsCheckQuotasAdminCredentials :: Credentials
@@ -675,21 +610,10 @@ buildDedicatedAdapterIamPolicyDocument rawBucket rawPrefixes = do
         ]
     )
 
--- | Sprint 4.26: the operator @prodbox aws teardown@ preflight refuses on
--- a live long-lived Pulumi stack ('aws-ses' / retained 'public-edge-tls')
--- via 'Prodbox.Lifecycle.Preconditions.noLiveLongLivedPulumiStacks'. That
--- precondition module imports 'Prodbox.Aws', so the check is
--- dependency-injected here as @FilePath -> IO (Either String ())@ (the
--- caller in 'Prodbox.Native' supplies it). @Right ()@ proceeds; @Left
--- narrative@ is rendered as the refusal. The ordinary harness instead uses
--- descriptor-bound resource cleanup and the Credential Provisioner's
--- permit-indexed revocation lane; it never calls this operator teardown.
-type AwsTeardownLongLivedPreflight = FilePath -> IO (Either String ())
-
-runAwsCommand :: FilePath -> AwsTeardownLongLivedPreflight -> AwsCommand -> IO ExitCode
-runAwsCommand repoRoot longLivedPreflight command = do
+runAwsCommand :: FilePath -> AwsCommand -> IO ExitCode
+runAwsCommand repoRoot command = do
   result <-
-    try (executeAwsCommand repoRoot longLivedPreflight command)
+    try (executeAwsCommand repoRoot command)
       :: IO (Either SomeException ExitCode)
   case result of
     Left err
@@ -714,8 +638,8 @@ runInteractiveConfigSetupWithPlan repoRoot planOptions = do
           pure (ExitFailure 1)
     Right exitCode -> pure exitCode
 
-executeAwsCommand :: FilePath -> AwsTeardownLongLivedPreflight -> AwsCommand -> IO ExitCode
-executeAwsCommand repoRoot longLivedPreflight command =
+executeAwsCommand :: FilePath -> AwsCommand -> IO ExitCode
+executeAwsCommand repoRoot command =
   case command of
     AwsPolicy policyTier -> do
       -- Sprint 1.91: the printed grant names the configured capture bucket or
@@ -734,40 +658,6 @@ executeAwsCommand repoRoot longLivedPreflight command =
         Right captureBucket -> do
           writeOutput (buildIamPolicyJson captureBucket policyTier)
           pure ExitSuccess
-    AwsSetup policyTier planOptions -> do
-      input <- interactiveAwsSetupInput repoRoot policyTier
-      runPlanWithOptions
-        planOptions
-        (buildAwsSetupExecutionPlan repoRoot input)
-        $ \plannedInput -> do
-          result <- applyAwsSetup repoRoot plannedInput
-          writeOutput (renderAwsSetupResult result)
-          pure ExitSuccess
-    AwsTeardown planOptions flags -> do
-      decision <- interactiveAwsTeardownInput repoRoot longLivedPreflight flags
-      case decision of
-        Left refusal -> do
-          writeError (fatalError (Text.pack refusal))
-          pure (ExitFailure 1)
-        Right Nothing -> do
-          writeOutputLine
-            ( "AWS teardown: no operational `aws.*` configured and no Pulumi "
-                ++ "residue. Nothing to do."
-            )
-          pure ExitSuccess
-        Right (Just input) ->
-          runPlanWithOptions
-            planOptions
-            (buildAwsTeardownExecutionPlan repoRoot input)
-            $ \plannedInput -> do
-              teardownResult <- applyAwsTeardown repoRoot plannedInput
-              case teardownResult of
-                Left err -> do
-                  writeError (fatalError (Text.pack err))
-                  pure (ExitFailure 1)
-                Right result -> do
-                  writeOutput (renderAwsTeardownResult result)
-                  pure ExitSuccess
     AwsCheckQuotas -> do
       input <- interactiveAwsCheckQuotasInput repoRoot
       statuses <- applyAwsCheckQuotas repoRoot input
@@ -824,34 +714,9 @@ executeConfigSetup repoRoot planOptions = do
       writeOutput (renderConfigSetupResult result)
       pure ExitSuccess
 
-buildAwsSetupExecutionPlan :: FilePath -> AwsSetupInput -> Plan AwsSetupInput
-buildAwsSetupExecutionPlan repoRoot =
-  buildPlan (renderAwsSetupPlan repoRoot)
-
-buildAwsTeardownExecutionPlan :: FilePath -> AwsTeardownInput -> Plan AwsTeardownInput
-buildAwsTeardownExecutionPlan repoRoot =
-  buildPlan (renderAwsTeardownPlan repoRoot)
-
 buildConfigSetupExecutionPlan :: FilePath -> ConfigSetupInput -> Plan ConfigSetupInput
 buildConfigSetupExecutionPlan repoRoot =
   buildPlan (renderConfigSetupPlan repoRoot)
-
-renderAwsSetupPlan :: FilePath -> AwsSetupInput -> String
-renderAwsSetupPlan repoRoot input =
-  unlines
-    [ "AWS_SETUP_PLAN"
-    , "CONFIG_PATH=" ++ canonicalTier0ConfigDisplayPath repoRoot
-    , "POLICY_TIER=" ++ renderPolicyTier (awsSetupPolicyTierInput input)
-    , "ACCESS_KEY_ID=" ++ Text.unpack (access_key_id (awsSetupAdminCredentials input))
-    ]
-
-renderAwsTeardownPlan :: FilePath -> AwsTeardownInput -> String
-renderAwsTeardownPlan repoRoot input =
-  unlines
-    [ "AWS_TEARDOWN_PLAN"
-    , "CONFIG_PATH=" ++ canonicalTier0ConfigDisplayPath repoRoot
-    , "ACCESS_KEY_ID=" ++ Text.unpack (access_key_id (awsTeardownAdminCredentials input))
-    ]
 
 renderConfigSetupPlan :: FilePath -> ConfigSetupInput -> String
 renderConfigSetupPlan repoRoot input =
@@ -1108,134 +973,6 @@ interactiveConfigSetupInput repoRoot = do
     websocketReplicas
     manualPvHostRootRaw
     (if policyIndex == 0 then PolicyFull else PolicyCore)
-
-interactiveAwsSetupInput :: FilePath -> PolicyTier -> IO AwsSetupInput
-interactiveAwsSetupInput repoRoot policyTier = do
-  requireInteractiveTty awsSetupGuard
-  writeOutputLine "AWS setup creates or refreshes the dedicated `prodbox` IAM user, writes"
-  writeOutputLine "operational `aws.*` credentials, and can request baseline service quotas."
-  writeOutputLine ""
-  credentials <- promptAdminCredentialsWithRegionChoice repoRoot
-  AwsSetupInput <$> validateAdminCredentialsInput credentials <*> pure policyTier
-
--- | Sprint 7.7 control-flow refactor: the file-based residue check
--- runs **before** the credential prompt so operators never paste an
--- admin key into a teardown that was about to refuse. The "nothing to
--- do" short-circuit covers the common steady state where the operator
--- ran @prodbox aws teardown@ "just in case" but the IAM user and
--- Pulumi stacks are already absent.
---
--- Return shape:
---
---   * @Left refusalMessage@ — the run is refused before any prompt
---     fires. Caller prints the message verbatim and exits non-zero.
---   * @Right Nothing@ — nothing to do (no residue, no operational
---     @aws.*@). Caller emits a one-line "nothing to do" notice and
---     exits zero.
---   * @Right (Just input)@ — proceed: prompt fired, admin credentials
---     captured, downstream 'applyAwsTeardown' will handle the IAM
---     delete + @aws.*@ clear under the requested 'PulumiResiduePolicy'.
-interactiveAwsTeardownInput
-  :: FilePath
-  -> AwsTeardownLongLivedPreflight
-  -> AwsTeardownFlags
-  -> IO (Either String (Maybe AwsTeardownInput))
-interactiveAwsTeardownInput repoRoot longLivedPreflight flags = do
-  requireInteractiveTty awsTeardownGuard
-  let policy = teardownResiduePolicy flags
-  -- Sprint 4.26: the deferred Sprint 4.11 consolidation. On the default
-  -- operator path ('RefuseOnAnyResidue') the long-lived class
-  -- ('aws-ses' + the retained 'public-edge-tls' certificate) refuses the
-  -- teardown the same way per-run residue does, via the injected
-  -- 'noLiveLongLivedPulumiStacks' precondition. '--destroy-pulumi-residue'
-  -- and '--allow-pulumi-residue' deliberately skip this gate (the former
-  -- destroys the residue, the latter is an operator-acknowledged orphan).
-  -- The HARNESS path never reaches here (it calls 'applyAwsTeardown'
-  -- directly under a Bypass* policy), so Sprint 7.9's aws-ses relaxation
-  -- for the harness postflight is preserved.
-  longLivedRefusal <-
-    if policy == RefuseOnAnyResidue
-      then either Just (const Nothing) <$> longLivedPreflight repoRoot
-      else pure Nothing
-  case longLivedRefusal of
-    Just narrative -> pure (Left narrative)
-    Nothing -> interactiveAwsTeardownInputAfterLongLived repoRoot policy
-
-interactiveAwsTeardownInputAfterLongLived
-  :: FilePath -> PulumiResiduePolicy -> IO (Either String (Maybe AwsTeardownInput))
-interactiveAwsTeardownInputAfterLongLived repoRoot policy = do
-  -- Step 1: file-based residue check — no credentials needed.
-  residue <- checkPulumiResidueBeforeTeardown repoRoot
-  -- Step 2: decide based on residue + policy. Skip the credential
-  -- prompt entirely on refusal and on the nothing-to-do path.
-  case (residue, policy) of
-    (live@(_ : _), RefuseOnAnyResidue) ->
-      pure (Left (renderPulumiResidueRefusal live))
-    _ -> do
-      configForCheck <- loadConfigForWrite repoRoot
-      operationalConfiguredResult <- operationalCredentialsConfiguredFromVault repoRoot configForCheck
-      let operationalConfigured = either (const True) id operationalConfiguredResult
-      case (null residue, operationalConfigured, policy) of
-        (True, False, _) ->
-          -- Nothing to do regardless of policy: no residue and no
-          -- operational identity to clean up.
-          pure (Right Nothing)
-        (False, False, DestroyPulumiResidueFirst) ->
-          -- The destroy subprocesses inherit operational `aws.*` from
-          -- the dhall config; an empty aws.* would make every
-          -- `prodbox aws stack <stack> destroy --yes` fail fast. Refuse
-          -- with an actionable message rather than prompting for the
-          -- admin key (the admin key only powers the subsequent IAM
-          -- delete, not the destroy step).
-          pure
-            ( Left
-                ( "AWS teardown --destroy-pulumi-residue requires populated "
-                    ++ "operational `aws.*` (the destroy subprocesses inherit "
-                    ++ "them from prodbox.dhall). Run `prodbox aws "
-                    ++ "setup` first to populate, or run each `prodbox aws stack "
-                    ++ "<stack> destroy --yes` manually with credentials you "
-                    ++ "provide."
-                )
-            )
-        _ -> do
-          -- Proceed to prompt. Print the standard guidance plus, when
-          -- DestroyPulumiResidueFirst is selected and residue exists,
-          -- a preview of the destroy plan including the long-lived
-          -- aws-ses warning.
-          writeOutputLine "AWS teardown deletes the dedicated `prodbox` IAM user and clears operational"
-          writeOutputLine
-            "`aws.*` credentials from Dhall. The temporary admin credential entered below is not kept."
-          writeOutputLine ""
-          when
-            (policy == DestroyPulumiResidueFirst && not (null residue))
-            (writeDestroyResiduePreview residue)
-          credentials <- promptAdminCredentials =<< currentRegionDefault repoRoot
-          pure
-            ( Right
-                ( Just
-                    AwsTeardownInput
-                      { awsTeardownAdminCredentials = credentials
-                      , awsTeardownResiduePolicy = policy
-                      }
-                )
-            )
-
--- | Print a preview of the @DestroyPulumiResidueFirst@ plan before the
--- credential prompt fires so the operator sees what will run.
-writeDestroyResiduePreview :: [(String, String)] -> IO ()
-writeDestroyResiduePreview residue = do
-  writeOutputLine "Pulumi residue destroy plan (--destroy-pulumi-residue):"
-  mapM_
-    (\(stackName, cmd) -> writeOutputLine ("  - " ++ stackName ++ " → " ++ cmd))
-    (pulumiDestroyPlanForResidue residue)
-  when
-    (any (\(n, _) -> n == "aws-ses") residue)
-    ( writeOutputLine
-        ( "  ! aws-ses is long-lived cross-substrate shared infrastructure; "
-            ++ "destroying it triggers SES re-verify + ~24h S3 bucket cooldown."
-        )
-    )
-  writeOutputLine ""
 
 interactiveAwsCheckQuotasInput :: FilePath -> IO AwsCheckQuotasInput
 interactiveAwsCheckQuotasInput repoRoot = do
@@ -1674,170 +1411,6 @@ validateConfigSetupInput adminCredentials zoneId zoneName demoFqdnRaw demoTtl ac
       , configSetupPolicyTierInput = policyTier
       }
 
-applyAwsSetup :: FilePath -> AwsSetupInput -> IO IamSetupResult
-applyAwsSetup _repoRoot _input =
-  throwAws
-    "AWS setup requires the executable authenticated Credential Provisioner; refusing IAM mutation while its Authority coordinator is unavailable"
-
-applyAwsTeardown :: FilePath -> AwsTeardownInput -> IO (Either String IamTeardownResult)
-applyAwsTeardown repoRoot input = do
-  residue <- checkPulumiResidueBeforeTeardown repoRoot
-  -- Partition kept symmetric (_perRunResidue is computed but only
-  -- inspected through the policy logic below; the partition exists so
-  -- any future stack added per `substrates.md → Resource Lifecycle
-  -- Classes` forces a deliberate per-run vs long-lived classification
-  -- via 'perRunStackNames' / 'longLivedResourceNames').
-  let (_perRunResidue, longLivedResidue) = partitionResidueByLifecycle residue
-  case awsTeardownResiduePolicy input of
-    AcceptOrphanResidue -> runTeardown
-    BypassAllResidueForHarnessRefresh -> runTeardown
-    -- Sprint 7.34: the narrowed postflight policy clears operational @aws.*@
-    -- unconditionally (per-run residue is reconciled first by the
-    -- descriptor-bound lifecycle client, so it never strands @aws.*@ — the Sprint
-    -- 7.9 stranding fix is retained). It is behaviourally identical to
-    -- 'BypassAllResidueForHarnessRefresh' for the @aws.*@ clear, but it is
-    -- PER-RUN-SCOPED: it does not bypass the long-lived protection
-    -- by construction, so the postflight
-    -- is structurally unable to authorize destroying the retained @aws-ses@ /
-    -- @public-edge-tls@ stacks.
-    BypassPerRunResidueForHarnessRefresh -> runTeardown
-    RefuseOnAnyResidue
-      | null residue -> runTeardown
-      | otherwise -> pure (Left (renderPulumiResidueRefusal residue))
-    BypassPerRunResidueOnly
-      | null longLivedResidue -> runTeardown
-      | otherwise -> pure (Left (renderPulumiResidueLongLivedRefusal longLivedResidue))
-    DestroyPulumiResidueFirst
-      | null residue -> runTeardown
-      | otherwise -> do
-          let destroyPlan = pulumiDestroyPlanForResidue residue
-          destroyExit <- dispatchPulumiDestroysForResidue repoRoot destroyPlan
-          case destroyExit of
-            Left err -> pure (Left err)
-            Right () -> runTeardown
- where
-  adminCreds = awsTeardownAdminCredentials input
-
-  -- Reconcile the three 'Operational'-class managed resources (the SES lease
-  -- role, operational @prodbox@ IAM user, and operational @aws.*@ config
-  -- block) toward absent through the managed-resource registry, instead of
-  -- the previous inline delete sequence. Behavior is preserved for the
-  -- present and already-absent cases (same keys + inline policy + user
-  -- deleted, same @aws.*@ clear). The NEW soundness improvement is the
-  -- fail-closed gate: if either operational resource's residue is
-  -- 'ResidueUnreachable' (AWS IAM cannot be observed), teardown refuses
-  -- rather than treating "cannot observe" as "destroyed"
-  -- (@lifecycle_reconciliation_doctrine.md at 583443f, section 3.1@). 'reconcileAbsent'
-  -- deliberately skips 'ResidueUnreachable' for cascade graceful
-  -- degradation, so this gate is required here for the operational class.
-  runTeardown :: IO (Either String IamTeardownResult)
-  runTeardown = do
-    operationalPairs <- discoverOperationalResidue repoRoot adminCreds
-    let unreachable =
-          [ resourceName resource
-          | (resource, status) <- operationalPairs
-          , ResidueStatus.isResidueUnreachable status
-          ]
-    if not (null unreachable)
-      then
-        pure
-          ( Left
-              ( "AWS operational teardown refused: cannot observe the live state of "
-                  ++ intercalate ", " unreachable
-                  ++ " (AWS IAM unreachable). Teardown will not proceed, because "
-                  ++ "\"cannot observe\" is never treated as \"destroyed\" — that "
-                  ++ "would strand the operational IAM user. Resolve AWS connectivity "
-                  ++ "/ admin credentials and re-run `prodbox aws teardown`."
-              )
-          )
-      else do
-        -- Capture the keys that existed BEFORE the reconcile destroys them
-        -- (read-only) and whether the IAM user was present, so the result
-        -- record reflects what was torn down even though the destroy is now
-        -- driven through 'reconcileAbsent'.
-        deletedAccessKeys <- listOperationalAccessKeyIds repoRoot adminCreds
-        let userWasPresent =
-              any
-                ( \(resource, status) ->
-                    resourceName resource == "operational-iam-user"
-                      && ResidueStatus.isResiduePresent status
-                )
-                operationalPairs
-        reconcileOutcome <- reconcileAbsent repoRoot operationalPairs
-        -- Sprint 4.76: the reconcile now reports what it observed, not
-        -- just how the destroys exited. The `unreachable` gate above has
-        -- already refused an unobserved operational resource, so
-        -- `absentReconcileExitCode`'s unobserved arm is unreachable from
-        -- here; consuming the aggregate rather than the destroy exit
-        -- keeps that true if the gate above is ever narrowed.
-        case absentReconcileExitCode reconcileOutcome of
-          ExitFailure code ->
-            pure
-              ( Left
-                  ( "AWS operational teardown failed: the managed-resource "
-                      ++ "reconcile exited with code "
-                      ++ show code
-                      ++ " while destroying the operational IAM user / clearing "
-                      ++ "aws.* config."
-                      ++ operationalReconcileUnfinished reconcileOutcome
-                  )
-              )
-          ExitSuccess ->
-            pure
-              ( Right
-                  IamTeardownResult
-                    { iamTeardownUserName = prodboxIamUserName
-                    , iamTeardownDeletedAccessKeys = deletedAccessKeys
-                    , iamTeardownUserDeleted = userWasPresent
-                    , iamTeardownDhallPath = canonicalTier0ConfigDisplayPath repoRoot
-                    }
-              )
-
--- | Name what the operational reconcile could not finish, so the operator is
--- told which resources are still present rather than only an exit code.
-operationalReconcileUnfinished :: ResourceRegistry.AbsentReconcileOutcome -> String
-operationalReconcileUnfinished outcome =
-  listed " Failed: " (ResourceRegistry.absentReconcileFailed outcome)
-    ++ listed
-      " Not attempted because a resource they require did not complete: "
-      (ResourceRegistry.absentReconcileBlocked outcome)
- where
-  listed _ [] = ""
-  listed label names = label ++ intercalate ", " names ++ "."
-
--- | Sprint 7.8: pure mapping from the 'operationalIamUserExists' probe
--- result to a typed 'ResidueStatus' for the @operational-iam-user@
--- managed resource. 'Right True' → present (with @iam:get-user@
--- evidence); 'Right False' → absent; 'Left' (any AWS error observing
--- the user) → unreachable, so the teardown gate refuses rather than
--- presuming the user is gone. Unit-testable, no IO.
-operationalIamUserResidueFromExists :: Either String Bool -> ResidueStatus.ResidueStatus
-operationalIamUserResidueFromExists existsResult = case existsResult of
-  Right True ->
-    ResidueStatus.ResiduePresent
-      ResidueStatus.ResidueDetails
-        { ResidueStatus.residueEvidence = "iam:get-user " ++ Text.unpack prodboxIamUserName
-        , ResidueStatus.residueStackName = "operational-iam-user"
-        }
-  Right False -> ResidueStatus.ResidueAbsent
-  Left err -> ResidueStatus.ResidueUnreachable (ResidueStatus.ResidueQueryFailed err)
-
--- | Sprint 7.8: pure mapping from the configured @aws.access_key_id@ to
--- a typed 'ResidueStatus' for the @operational-aws-config@ managed
--- resource. A non-empty (after strip) key means the operational
--- credential block is still populated (present); empty means already
--- cleared (absent). There is no unreachable case — the config is read
--- locally. Unit-testable, no IO.
-operationalAwsConfigResidueFromKey :: Text -> ResidueStatus.ResidueStatus
-operationalAwsConfigResidueFromKey accessKeyId
-  | Text.null (Text.strip accessKeyId) = ResidueStatus.ResidueAbsent
-  | otherwise =
-      ResidueStatus.ResiduePresent
-        ResidueStatus.ResidueDetails
-          { ResidueStatus.residueEvidence = "aws.access_key_id set in prodbox.dhall"
-          , ResidueStatus.residueStackName = "operational-aws-config"
-          }
-
 -- | The three 'Operational'-class managed resources, with
 -- their idempotent destroy closures over the admin credentials. The
 -- canonical 'resourceName's MUST match the
@@ -1923,25 +1496,6 @@ deleteAwsSesLeaseRoleForTeardown repoRoot adminCreds = do
         )
     Right () -> pure ExitSuccess
 
-awsSesLeaseRoleResidueFromObservation
-  :: AwsSesLeaseRole.AwsSesLeaseRoleObservation
-  -> ResidueStatus.ResidueStatus
-awsSesLeaseRoleResidueFromObservation observation = case observation of
-  AwsSesLeaseRole.AwsSesLeaseRoleAbsent -> ResidueStatus.ResidueAbsent
-  AwsSesLeaseRole.AwsSesLeaseRolePresent -> present "iam:get-role confirmed present"
-  AwsSesLeaseRole.AwsSesLeaseRoleDrifted drift ->
-    present ("iam:get-role confirmed drift: " ++ show drift)
-  AwsSesLeaseRole.AwsSesLeaseRoleUnobservable err ->
-    ResidueStatus.ResidueUnreachable
-      (ResidueStatus.ResidueQueryFailed (show err))
- where
-  present evidence =
-    ResidueStatus.ResiduePresent
-      ResidueStatus.ResidueDetails
-        { ResidueStatus.residueEvidence = evidence
-        , ResidueStatus.residueStackName = "operational-aws-ses-lease-role"
-        }
-
 -- | Sprint 7.8: clear the operational @aws.*@ credential block in
 -- Vault (factored out of the previous inline
 -- @runTeardown@ body so it can serve as the @operational-aws-config@
@@ -1954,244 +1508,6 @@ clearOperationalAwsConfig :: FilePath -> Credentials -> IO ExitCode
 clearOperationalAwsConfig _repoRoot _adminCreds =
   throwAws
     "Lifecycle-provider credential revocation requires the authenticated Credential Provisioner; host Target-material deletion is disabled"
-
--- | Discover the live 'ResidueStatus' of all three
--- 'operationalManagedResources', paired in dependency/registry order. The
--- lease role is observed through its typed owner interpreter; the IAM-user
--- status comes from 'operationalIamUserExists' piped through
--- 'operationalIamUserResidueFromExists'; the @aws.*@-config status from
--- the configured @aws.access_key_id@ via
--- 'operationalAwsConfigResidueFromKey' after resolving the SecretRef
--- from Vault (a failed config load is treated
--- as unreachable so the fail-closed gate refuses rather than presuming
--- the block is clear).
-discoverOperationalResidue
-  :: FilePath -> Credentials -> IO [(ManagedResource, ResidueStatus.ResidueStatus)]
-discoverOperationalResidue repoRoot adminCreds = do
-  roleScope <- loadAwsSesLeaseRoleObservationScope repoRoot adminCreds
-  roleObservation <-
-    AwsSesLeaseRole.observeAwsSesLeaseRole repoRoot adminCreds roleScope
-  let roleStatus = awsSesLeaseRoleResidueFromObservation roleObservation
-  iamUserExists <- operationalIamUserExists repoRoot adminCreds
-  let iamUserStatus = operationalIamUserResidueFromExists iamUserExists
-  credentialsResult <- readLifecycleProviderTargetCredentials repoRoot
-  let rawAwsConfigStatus =
-        operationalAwsConfigResidueFromCredentialsResult credentialsResult
-  -- Sprint 7.24: the operational @aws.*@ block is a @SecretRef.Vault@ (Sprint
-  -- 7.14), so observing it resolves the reference from host Vault. At harness
-  -- \*preflight* the cluster is not up yet, so Vault is unreachable and the
-  -- observation returns 'ResidueUnreachable'. The fail-closed gate
-  -- (lifecycle_reconciliation_doctrine.md at 583443f, section 3.1) exists to avoid stranding the
-  -- operational IAM USER — and that user is observed authoritatively via the
-  -- admin credential ('operationalIamUserExists'), which is independent of
-  -- Vault. When the user is CONFIRMED ABSENT, the aws-config block is a
-  -- credential for a user that no longer exists, so a Vault-unreachable read of
-  -- it carries no stranding risk: refine it to Absent so a clean-machine
-  -- preflight is not deadlocked on a Vault that only comes up later in the run.
-  let awsConfigStatus = refineAwsConfigResidueAgainstIamUser iamUserStatus rawAwsConfigStatus
-  pure
-    ( zip
-        (operationalManagedResources adminCreds)
-        [roleStatus, iamUserStatus, awsConfigStatus]
-    )
-
--- | Sprint 7.8: read-only listing of the operational IAM user's
--- access-key IDs, factored from 'deleteExistingOperationalKeys' so
--- 'applyAwsTeardown' can record the keys that existed BEFORE the
--- registry reconcile destroys them (preserving the
--- 'iamTeardownDeletedAccessKeys' result field). Returns @[]@ when the
--- user does not exist.
-listOperationalAccessKeyIds :: FilePath -> Credentials -> IO [Text]
-listOperationalAccessKeyIds repoRoot adminCredentials = do
-  -- Sprint 7.20 (P4): this probe runs inside the teardown-completeness guard;
-  -- a transient throttle / service-unavailable must not be misread as residue
-  -- or as a hard failure. Retry transient API errors with backoff; permanent
-  -- errors (including the `NoSuchEntity` that means "gone") fall through to the
-  -- classification below unchanged.
-  listKeysOutput <-
-    runAwsCliCompletedRetryingTransient
-      repoRoot
-      adminCredentials
-      [ "iam"
-      , "list-access-keys"
-      , "--user-name"
-      , Text.unpack prodboxIamUserName
-      ]
-  if processExitCode listKeysOutput == ExitSuccess
-    then do
-      listPayloadValue <-
-        liftAwsEither (decodeJsonPayload "list-access-keys" (processStdout listKeysOutput))
-      listPayloadObject <- liftAwsEither (requireObject "list-access-keys" listPayloadValue)
-      accessKeysArray <-
-        liftAwsEither (requireArrayField "list-access-keys" "AccessKeyMetadata" listPayloadObject)
-      forM (Vector.toList accessKeysArray) $ \item -> do
-        metadataObject <- liftAwsEither (requireObject "AccessKeyMetadata" item)
-        liftAwsEither (requireTextField "AccessKeyMetadata" "AccessKeyId" metadataObject)
-    else case awsErrorCode (errorDetail listKeysOutput) of
-      Just "NoSuchEntity" -> pure []
-      _ -> throwAws ("aws iam list-access-keys failed: " ++ errorDetail listKeysOutput)
-
--- | Sprint 7.7 — destroy-first dispatch helper. Invokes
--- @prodbox aws stack \<stack> destroy --yes@ for each stack in the plan,
--- in canonical order. Stops at first failure and returns its
--- subprocess error. The destroy subprocesses inherit the existing
--- operational @aws.*@ from the dhall config — they do NOT consume the
--- admin credential passed into 'applyAwsTeardown'.
---
--- For 'aws-ses' specifically, emits a stderr warning before invoking
--- its destroy so operators see the SES re-verify + S3 bucket cooldown
--- cost they are accepting.
-dispatchPulumiDestroysForResidue
-  :: FilePath -> [(String, String)] -> IO (Either String ())
-dispatchPulumiDestroysForResidue repoRoot plan = go plan
- where
-  binaryPath = canonicalOperatorBinaryPath repoRoot
-  go :: [(String, String)] -> IO (Either String ())
-  go [] = pure (Right ())
-  go ((stackName, _destroyCmd) : rest) = do
-    when
-      (stackName == "aws-ses")
-      ( writeDiagnosticLine
-          ( "`aws-ses` is long-lived cross-substrate shared infrastructure. "
-              ++ "Destroying it now will trigger a 5-30 min SES domain identity + DKIM "
-              ++ "re-verification on next reprovision, and the S3 capture bucket "
-              ++ "cannot be re-created for ~24 hours. Proceeding because "
-              ++ "`--destroy-pulumi-residue` was set."
-          )
-      )
-    let cliArgs = pulumiDestroyArgsForStack stackName
-        spec =
-          Subprocess
-            { subprocessPath = binaryPath
-            , subprocessArguments = cliArgs
-            , subprocessEnvironment = Nothing
-            , subprocessWorkingDirectory = Just repoRoot
-            }
-    runResult <- runSubprocessStreaming spec
-    case runResult of
-      Failure err ->
-        pure
-          ( Left
-              ( "failed to start `prodbox "
-                  ++ unwords cliArgs
-                  ++ "` for "
-                  ++ stackName
-                  ++ ": "
-                  ++ err
-              )
-          )
-      Success ExitSuccess -> go rest
-      Success (ExitFailure code) ->
-        pure
-          ( Left
-              ( "`prodbox "
-                  ++ unwords cliArgs
-                  ++ "` exited with code "
-                  ++ show code
-                  ++ " while destroying "
-                  ++ stackName
-              )
-          )
-
-  pulumiDestroyArgsForStack :: String -> [String]
-  pulumiDestroyArgsForStack stackName =
-    case stackName of
-      "aws-eks" -> ["aws", "stack", "eks", "destroy", "--yes"]
-      "aws-eks-subzone" -> ["aws", "stack", "aws-subzone", "destroy", "--yes"]
-      "aws-test" -> ["aws", "stack", "test", "destroy", "--yes"]
-      "aws-ses" -> ["aws", "stack", "aws-ses", "destroy", "--yes"]
-      other -> ["aws", "stack", other, "destroy", "--yes"]
-
--- | Sprint 7.6 refuse-path generalized to typed Pulumi-stack residue
--- queries per Sprint 4.16. Returns the list of live stacks paired with
--- the canonical destroy command operators should run to clean them up.
--- An empty list means it is safe to delete the operational IAM user.
---
--- Sprint 4.26: the canonical @(stack-name, destroy-command)@ list is now
--- wholly registry-derived through 'pairPerRunResidue' / 'pairAwsSesResidue'
--- + 'residueGateRefusalList', retiring the parallel hand-maintained
--- @categorizePulumiResidue@ classifier the registry subsumes. The IO half
--- reaches into the in-cluster MinIO backend (via one shared port-forward
--- across the three per-run stacks) and the operator-account S3 backend
--- (admin credentials) so the residue listing reflects what is actually in
--- the Pulumi backends, not stale file-existence approximations.
---
--- Both per-run and long-lived 'ResidueUnreachable' count as blocking
--- residue for this teardown gate (Sprint 4.19/4.20): "cannot read the
--- Pulumi state backend" is not a confirmation that the AWS resources are
--- gone, so @prodbox aws teardown@ must refuse rather than delete the
--- operational IAM user and strand unreadable stacks. 'residueGateRefusalList'
--- encodes that via 'ResidueStatus.residueBlocksTeardownGate' ("present OR
--- unreachable → block"). (The @--cascade@ path keeps its own
--- graceful-degradation handling in
--- 'Prodbox.Lifecycle.ResourceRegistry.resourcesToDestroy'.)
-checkPulumiResidueBeforeTeardown :: FilePath -> IO [(String, String)]
-checkPulumiResidueBeforeTeardown repoRoot = do
-  perRun <- queryPerRunResidueStatuses repoRoot
-  sesObservation <- queryAwsSesResidueStatus repoRoot
-  let ses = ResidueStatus.residueObservationStatus sesObservation
-  pure
-    ( residueGateRefusalList
-        ( pairPerRunResidue
-            PerRunResidueAnswers
-              { perRunAnswerAwsEks =
-                  ResidueStatus.residueObservationStatus (perRunAwsEksTest perRun)
-              , perRunAnswerAwsEksSubzone =
-                  ResidueStatus.residueObservationStatus (perRunAwsEksSubzone perRun)
-              , perRunAnswerAwsTest =
-                  ResidueStatus.residueObservationStatus (perRunAwsTest perRun)
-              }
-            ++ pairAwsSesResidue ses
-        )
-    )
-
-renderPulumiResidueRefusal :: [(String, String)] -> String
-renderPulumiResidueRefusal residue =
-  unlines
-    ( [ "AWS teardown refused: Pulumi-managed AWS stacks still have live resources."
-      , ""
-      , "Deleting the operational IAM user now would strand these stacks from"
-      , "the supported destroy surface (every `prodbox aws stack <stack> destroy`"
-      , "fails fast when operational `aws.*` is empty)."
-      , ""
-      , "Run the canonical destroy command for each stack below first, then"
-      , "re-run `prodbox aws teardown`:"
-      , ""
-      ]
-        ++ map (\(name, cmd) -> "  - " ++ name ++ " → " ++ cmd) residue
-        ++ [ ""
-           , "Or re-run with `--destroy-pulumi-residue` to destroy these stacks"
-           , "automatically before the IAM teardown proceeds (Sprint 7.7)."
-           , ""
-           , "If you must delete the IAM user anyway (recovery scenarios),"
-           , "re-run with `--allow-pulumi-residue` to bypass this check."
-           ]
-    )
-
--- | Sprint 7.7 — refusal renderer for the harness-internal
--- 'BypassPerRunResidueOnly' policy. Lists only the long-lived stacks
--- that block the teardown (per-run stacks are intentionally not
--- mentioned because the descriptor-bound lifecycle client handles them
--- separately). Frames the recovery as "destroy the long-lived stack
--- via its canonical command, then re-run" since the harness has no
--- analog of @--destroy-pulumi-residue@.
-renderPulumiResidueLongLivedRefusal :: [(String, String)] -> String
-renderPulumiResidueLongLivedRefusal longLived =
-  unlines
-    ( [ "AWS teardown refused: long-lived cross-substrate shared Pulumi stacks"
-      , "still have live resources."
-      , ""
-      , "The test harness will not clear operational `aws.*` while these stacks"
-      , "are alive — doing so would strand them from the supported destroy"
-      , "surface (every `prodbox aws stack <stack> destroy` fails fast when"
-      , "operational `aws.*` is empty)."
-      , ""
-      , "Run the canonical destroy command for each stack below first, then"
-      , "re-run the test that triggered this teardown:"
-      , ""
-      ]
-        ++ map (\(name, cmd) -> "  - " ++ name ++ " → " ++ cmd) longLived
-    )
 
 applyAwsCheckQuotas :: FilePath -> AwsCheckQuotasInput -> IO [QuotaStatus]
 applyAwsCheckQuotas repoRoot input =
@@ -3209,80 +2525,6 @@ probeConfiguredOperationalIdentity repoRoot = do
         Nothing -> OperationalIdentityProbeFailed "Provider identity evidence has an invalid shape"
         Just arn -> operationalIdentityFromArn arn
 
-operationalCredentialsConfigured :: Credentials -> Bool
-operationalCredentialsConfigured credentials =
-  not (Text.null (Text.strip (access_key_id credentials)))
-    && not (Text.null (Text.strip (secret_access_key credentials)))
-    && not (Text.null (Text.strip (region credentials)))
-
-operationalCredentialsConfiguredFromVault :: FilePath -> ConfigFile -> IO (Either String Bool)
-operationalCredentialsConfiguredFromVault repoRoot _config = do
-  credentialsResult <- readLifecycleProviderTargetCredentials repoRoot
-  pure $ operationalCredentialsConfiguredResult credentialsResult
-
--- An unresolvable credential remains unobservable; an error message cannot
--- establish whether the credential is configured.
-operationalCredentialsConfiguredResult :: Either String Credentials -> Either String Bool
-operationalCredentialsConfiguredResult credentialsResult =
-  case credentialsResult of
-    Left err -> Left err
-    Right credentials -> Right (operationalCredentialsConfigured credentials)
-
--- Sprint 4.78: __this is the site the ledger row named__, and the one with
--- teeth: it minted 'ResidueAbsent' — the constructor that satisfies the
--- fail-closed teardown gate — from the words @missing@ or @empty@ appearing
--- anywhere in an error message. A Vault refusal reading @token is missing the
--- required policy@ took it, and the gate's own comment says that would strand
--- the operational IAM user.
---
--- The arm is deleted. An unresolvable credential is 'ResidueUnreachable', which
--- is what it always was: measured, the sole producer of this @Either@ is a
--- total constant @Left@ carrying neither word, so no production input ever
--- reached the absent arm and this is behaviour-preserving today.
-operationalAwsConfigResidueFromCredentialsResult
-  :: Either String Credentials -> ResidueStatus.ResidueStatus
-operationalAwsConfigResidueFromCredentialsResult credentialsResult =
-  case credentialsResult of
-    Left err -> ResidueStatus.ResidueUnreachable (ResidueStatus.ResidueQueryFailed err)
-    Right credentials -> operationalAwsConfigResidueFromKey (access_key_id credentials)
-
--- | Sprint 7.24: refine the @operational-aws-config@ residue against the
--- @operational-iam-user@ residue before the teardown fail-closed gate.
---
--- The aws-config block is the Vault-stored credential FOR the operational IAM
--- user. The fail-closed gate (lifecycle_reconciliation_doctrine.md at 583443f, section 3.1) exists
--- so a resource that "cannot be observed" is never presumed gone — its purpose
--- here is to avoid stranding the operational IAM USER. That user is observed
--- authoritatively through the admin credential, which does not depend on Vault.
---
--- So: when the IAM user is CONFIRMED ABSENT and the aws-config could only be
--- read as 'ResidueUnreachable' (host Vault down at preflight), downgrade the
--- aws-config to 'ResidueAbsent' — there is no user to strand, hence no
--- stranding risk. In EVERY other case (user Present, user itself Unreachable,
--- or aws-config Present/Absent) the raw aws-config status is preserved, so the
--- gate still fails closed exactly as before. Pure; unit-testable.
-refineAwsConfigResidueAgainstIamUser
-  :: ResidueStatus.ResidueStatus
-  -- ^ the operational IAM user residue (admin-credential observation)
-  -> ResidueStatus.ResidueStatus
-  -- ^ the raw operational aws-config residue (Vault-resolved reference)
-  -> ResidueStatus.ResidueStatus
-refineAwsConfigResidueAgainstIamUser iamUserStatus rawAwsConfigStatus =
-  case (iamUserStatus, rawAwsConfigStatus) of
-    (ResidueStatus.ResidueAbsent, ResidueStatus.ResidueUnreachable _) ->
-      ResidueStatus.ResidueAbsent
-    _ -> rawAwsConfigStatus
-
--- | LEGACY-ESCAPE[host-lifecycle-provider-credential-reader]: legacy host AWS
--- control flow still names this Lifecycle-provider target-credential reader.
--- Registered in "Prodbox.Legacy.EscapeRegistry"; owned by Sprint @4.50@.
-readLifecycleProviderTargetCredentials :: FilePath -> IO (Either String Credentials)
-readLifecycleProviderTargetCredentials _repoRoot =
-  pure
-    ( Left
-        "Lifecycle-provider credentials are consumer-owned; host plaintext Target-material reads are disabled"
-    )
-
 operationalIdentityFromArn :: Text -> OperationalIdentityProbe
 operationalIdentityFromArn arn =
   case stsIdentityPrincipal <$> parseStsIdentityArn arn of
@@ -3296,26 +2538,6 @@ quotaSpecsForTier policyTier =
   case policyTier of
     PolicyCore -> baselineQuotaSpecs
     PolicyFull -> fullQuotaSpecs
-
-renderAwsSetupResult :: IamSetupResult -> String
-renderAwsSetupResult result =
-  unlines
-    [ "IAM_USER=" ++ Text.unpack (iamSetupUserName result)
-    , "POLICY_TIER=" ++ renderPolicyTier (iamSetupPolicyTier result)
-    , "CREDENTIAL_SOURCE=" ++ Text.unpack (iamSetupCredentialSource result)
-    , "AWS_ACCESS_KEY_ID=" ++ Text.unpack (iamSetupAccessKeyId result)
-    , "CONFIG_PATH=" ++ iamSetupDhallPath result
-    , "QUOTA_REQUESTS_SUBMITTED=" ++ show (length (filter quotaRequested (iamSetupQuotaStatuses result)))
-    ]
-
-renderAwsTeardownResult :: IamTeardownResult -> String
-renderAwsTeardownResult result =
-  unlines
-    [ "IAM_USER=" ++ Text.unpack (iamTeardownUserName result)
-    , "USER_DELETED=" ++ map toLower (show (iamTeardownUserDeleted result))
-    , "DELETED_ACCESS_KEYS=" ++ show (length (iamTeardownDeletedAccessKeys result))
-    , "CONFIG_PATH=" ++ iamTeardownDhallPath result
-    ]
 
 renderConfigSetupResult :: ConfigSetupResult -> String
 renderConfigSetupResult result =
@@ -3366,12 +2588,6 @@ quotaStatusRow status =
   , maybe "" Text.unpack (quotaStatusRequestStatus status)
   , maybe "" Text.unpack (quotaStatusNote status)
   ]
-
-quotaRequested :: QuotaStatus -> Bool
-quotaRequested status =
-  case quotaStatusRequestStatus status of
-    Nothing -> False
-    Just value -> Text.strip value /= ""
 
 renderPolicyTier :: PolicyTier -> String
 renderPolicyTier policyTier =

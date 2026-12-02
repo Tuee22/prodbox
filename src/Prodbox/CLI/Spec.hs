@@ -5,7 +5,6 @@ module Prodbox.CLI.Spec
   , CommandSpec (..)
   , Example (..)
   , OptionSpec (..)
-  , awsTeardownPolicyFromFlags
   , commandRequestParser
   , commandRegistry
   , findCommandSpec
@@ -51,7 +50,6 @@ import Prodbox.CLI.Command
   , AwsCommand (..)
   , AwsCredentialsCommand (..)
   , AwsStackCommand (..)
-  , AwsTeardownFlags (..)
   , BootstrapBrokerCommand (..)
   , BrokerLaunchOptions (..)
   , ChartsCommand (..)
@@ -81,7 +79,6 @@ import Prodbox.CLI.Command
   , PerRunPruneTarget (..)
   , PlanOptions (..)
   , PolicyTier (..)
-  , PulumiResiduePolicy (..)
   , Rke2DeleteFlags (..)
   , ServicesCommand (..)
   , TestCommand (..)
@@ -323,6 +320,7 @@ parserForPath path =
     ["admin", "aws", "credentials", "verify"] -> Just (pure (RunAwsCredentials VerifyAwsCredentials))
     ["admin", "aws", "credentials", "reconcile"] -> Just (pure (RunAwsCredentials ReconcileAwsCredentials))
     ["admin", "aws", "credentials", "revoke"] -> Just (pure (RunAwsCredentials RevokeAwsCredentials))
+    ["admin", "aws", "credentials", "privileges"] -> Just (pure (RunAwsCredentials PrivilegesAwsCredentials))
     ["admin", "services", "list"] -> Just (pure (RunServices ListServices))
     ["admin", "services", "status"] -> Just (pure (RunServices ObserveServices))
     ["admin", "services", "logs"] ->
@@ -393,18 +391,6 @@ parserForPath path =
         fmap
           (RunNative . NativeAws . AwsPolicy)
           (tierOptionParser PolicyCore "Operational IAM policy tier to render")
-    ["aws", "setup"] ->
-      Just $
-        fmap
-          (\(policyTier, planOptions') -> RunNative (NativeAws (AwsSetup policyTier planOptions')))
-          ((,) <$> tierOptionParser PolicyFull "Operational IAM policy tier to provision" <*> planOptionsParser)
-    ["aws", "teardown"] ->
-      Just $
-        fmap
-          ( \(planOptions', flags) ->
-              RunNative (NativeAws (AwsTeardown planOptions' flags))
-          )
-          ((,) <$> planOptionsParser <*> awsTeardownFlagsParser)
     ["aws", "quotas", "check"] -> Just (pure (RunNative (NativeAws AwsCheckQuotas)))
     ["aws", "quotas", "request"] ->
       Just $
@@ -738,8 +724,8 @@ parserForPath path =
         )
     ["test", "unit"] -> Just (withCoverage TestUnit)
     ["test", "integration", "all"] -> Just (withCoverage (TestIntegration IntegrationAll))
-    ["test", "integration", "cli"] -> Just (withCoverage (TestIntegration IntegrationCli))
     ["test", "integration", "aws-iam"] -> Just (withCoverage (TestIntegration IntegrationAwsIam))
+    ["test", "integration", "cli"] -> Just (withCoverage (TestIntegration IntegrationCli))
     ["test", "integration", "dns-aws"] -> Just (withCoverage (TestIntegration IntegrationDnsAws))
     ["test", "integration", "aws-eks"] -> Just (withCoverage (TestIntegration IntegrationAwsEks))
     ["test", "integration", "aws-lifecycle"] -> Just (withCoverage (TestIntegration IntegrationAwsLifecycle))
@@ -1618,72 +1604,6 @@ rke2DeleteParser :: Rke2DeleteFlags -> PlanOptions -> CommandRequest
 rke2DeleteParser flags planOptions =
   RunNative (NativeCluster (Rke2Delete flags planOptions))
 
--- | Sprint 7.7 — parser for the two mutually-exclusive Pulumi-residue
--- flags on @prodbox aws teardown@.
---
--- * @--destroy-pulumi-residue@ → 'DestroyPulumiResidueFirst': run each
---   live stack's canonical destroy command before the IAM teardown.
--- * @--allow-pulumi-residue@ → 'AcceptOrphanResidue' (Sprint 7.6 escape
---   hatch): bypass the residue refuse-path entirely.
--- * neither → 'RefuseOnAnyResidue' (default): refuse if any stack is live.
---
--- Mutual exclusion is enforced by the @flag' \<|> flag' \<|> pure@
--- idiom: each @flag'@ requires its flag's presence to match. When both
--- flags appear, the first @flag'@ matches and consumes its flag, but
--- the second flag is unconsumed by any matching parser and
--- optparse-applicative reports it as an unknown option, exiting
--- non-zero at parse time with an actionable message. The pure helper
--- 'awsTeardownPolicyFromFlags' covers the same matrix for unit tests.
-awsTeardownFlagsParser :: Parser AwsTeardownFlags
-awsTeardownFlagsParser =
-  AwsTeardownFlags
-    <$> ( flag'
-            DestroyPulumiResidueFirst
-            ( long "destroy-pulumi-residue"
-                <> help
-                  ( "Run `prodbox aws stack <stack> destroy --yes` for each "
-                      ++ "live Pulumi-managed AWS stack (in canonical "
-                      ++ "order: aws-eks-subzone, aws-eks, aws-test, "
-                      ++ "aws-ses) before deleting the operational IAM "
-                      ++ "user. Mutually exclusive with "
-                      ++ "--allow-pulumi-residue. Destroying the "
-                      ++ "long-lived aws-ses stack triggers a 5-30 min "
-                      ++ "SES re-verification + ~24h S3 bucket name "
-                      ++ "cooldown."
-                  )
-            )
-            <|> flag'
-              AcceptOrphanResidue
-              ( long "allow-pulumi-residue"
-                  <> help
-                    ( "Bypass the refuse-path check that prevents "
-                        ++ "deleting the operational IAM user while "
-                        ++ "Pulumi-managed AWS stacks still have live "
-                        ++ "resources. Operator-acknowledged recovery "
-                        ++ "only; stacks become orphaned. Mutually "
-                        ++ "exclusive with --destroy-pulumi-residue."
-                    )
-              )
-            <|> pure RefuseOnAnyResidue
-        )
-
--- | Sprint 7.7 — pure smart constructor exposed for unit tests. The
--- parser itself cannot easily call this because optparse-applicative
--- 'switch' loses the "exactly one flag" signal once both Bools become
--- True; the 'flag' + \<|>' idiom in 'awsTeardownFlagsParser' enforces
--- mutual exclusion at parse time. This helper covers the same matrix
--- so the unit tests can assert on the four legal combinations without
--- exercising the full optparse-applicative dispatch.
-awsTeardownPolicyFromFlags :: Bool -> Bool -> Either String PulumiResiduePolicy
-awsTeardownPolicyFromFlags True True =
-  Left
-    ( "Flags --allow-pulumi-residue and --destroy-pulumi-residue are "
-        ++ "mutually exclusive; pass at most one."
-    )
-awsTeardownPolicyFromFlags True False = Right AcceptOrphanResidue
-awsTeardownPolicyFromFlags False True = Right DestroyPulumiResidueFirst
-awsTeardownPolicyFromFlags False False = Right RefuseOnAnyResidue
-
 defaultNamespaces :: [String] -> [String]
 defaultNamespaces namespaces =
   case namespaces of
@@ -2075,39 +1995,6 @@ awsGroup =
         "Render the doctrine-owned IAM policy document."
         [optionalOption "tier" Nothing "TIER" "Operational IAM policy tier to render"]
         [example ["aws", "policy", "--tier", "full"] "Render the full IAM policy document."]
-    , leaf
-        "setup"
-        "Create or refresh operational IAM user"
-        "Provision or refresh the operational IAM user."
-        [ optionalOption "tier" Nothing "TIER" "Operational IAM policy tier to provision"
-        , flagOption "dry-run" Nothing Nothing "Render the IAM setup plan without mutating state"
-        , optionalOption "plan-file" Nothing "PATH" "Write the rendered plan to a file"
-        ]
-        [example ["aws", "setup", "--tier", "full"] "Create or refresh the operational IAM user."]
-    , leaf
-        "teardown"
-        "Delete operational IAM user"
-        "Delete the operational IAM user. Default mode opens with a Pulumi-residue check and refuses if any AWS substrate stack (`aws-eks`, `aws-eks-subzone`, `aws-test`, `aws-ses`) still owns live resources. `--destroy-pulumi-residue` orchestrates `prodbox aws stack <stack> destroy --yes` (the `<stack>` CLI verb is `eks`/`aws-subzone`/`test`/`aws-ses`, not the registry name) in canonical order before deleting the operational IAM user; destroying the long-lived `aws-ses` stack triggers a 5-30 min SES re-verification and ~24h S3 bucket-name cooldown. `--allow-pulumi-residue` is the operator-acknowledged recovery escape hatch that bypasses the residue check entirely (stacks become orphaned). `--destroy-pulumi-residue` and `--allow-pulumi-residue` are mutually exclusive at parse time."
-        [ flagOption "dry-run" Nothing Nothing "Render the IAM teardown plan without mutating state"
-        , optionalOption "plan-file" Nothing "PATH" "Write the rendered plan to a file"
-        , flagOption
-            "destroy-pulumi-residue"
-            Nothing
-            Nothing
-            "Run `prodbox aws stack <stack> destroy --yes` for each live Pulumi-managed AWS stack in canonical order before deleting the operational IAM user (mutually exclusive with --allow-pulumi-residue)"
-        , flagOption
-            "allow-pulumi-residue"
-            Nothing
-            Nothing
-            "Bypass the Pulumi-residue refuse-path that prevents deleting the operational IAM user while AWS substrate stacks still have live resources (operator-acknowledged recovery only; mutually exclusive with --destroy-pulumi-residue)"
-        ]
-        [ example
-            ["aws", "teardown"]
-            "Delete the operational IAM user (refuses if any AWS substrate stack is live)."
-        , example
-            ["aws", "teardown", "--destroy-pulumi-residue"]
-            "Destroy live AWS substrate stacks in canonical order, then delete the operational IAM user."
-        ]
     , group
         "quotas"
         "Inspect or request AWS quotas"
@@ -3046,11 +2933,11 @@ edgeGroup =
   group
     "edge"
     "Public DNS + TLS edge"
-    "The AWS-gated public edge: Route 53 DNS records and ZeroSSL DNS-01 TLS. Requires operational aws.* (run `prodbox aws setup` first)."
+    "The AWS-gated public edge: Route 53 DNS records and ZeroSSL DNS-01 TLS. Requires operational aws.* (run `prodbox admin aws credentials reconcile` first)."
     [ leaf
         "reconcile"
         "Reconcile the public edge"
-        "Reconcile the public edge: the ZeroSSL DNS-01 ClusterIssuer and the Route 53 bootstrap record. Requires operational aws.*; fails fast naming `prodbox aws setup` when it is empty."
+        "Reconcile the public edge: the ZeroSSL DNS-01 ClusterIssuer and the Route 53 bootstrap record. Requires operational aws.*; fails fast naming `prodbox admin aws credentials reconcile` when it is empty."
         [ flagOption "dry-run" Nothing Nothing "Render the edge plan without mutating state"
         , optionalOption "plan-file" Nothing "PATH" "Write the rendered plan to a file"
         ]
@@ -3427,6 +3314,15 @@ adminGroup =
                 [ example
                     ["admin", "aws", "credentials", "revoke"]
                     "Retire the generated Lifecycle-provider credential."
+                ]
+            , leaf
+                "privileges"
+                "Check the generated credential's least privilege"
+                "Test identities only, after `reconcile`. Takes the elevated credential through the ephemeral ingress and asks IAM's own policy simulator, read-only, whether the generated user may assume only its one provider role and whether that role may do its registered compute, DNS and role work and nothing about users or access keys. The generated secret is never used; nothing is stored and no AWS resource changes. Exits non-zero if any allowed action is refused or a forbidden one is permitted."
+                []
+                [ example
+                    ["admin", "aws", "credentials", "privileges"]
+                    "Verify the generated credential holds exactly its intended privileges."
                 ]
             ]
             []

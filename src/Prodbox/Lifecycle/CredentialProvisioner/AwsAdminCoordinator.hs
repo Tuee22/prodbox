@@ -25,11 +25,12 @@ import Control.Exception
 import Data.ByteString (ByteString)
 import Data.IORef (newIORef, readIORef, writeIORef)
 import Data.Text (Text)
+import Data.Text qualified as Text
 import Numeric.Natural (Natural)
 import Prodbox.ControlPlane.AwsAdminProvisionerClient
   ( AwsAdminPreparedProvisioning (..)
   , AwsAdminProvisionerClient
-  , AwsAdminProvisionerClientError
+  , AwsAdminProvisionerClientError (..)
   , attestAwsAdminProvisioning
   , authorizeAwsAdminProvisioning
   , completeAwsAdminProvisioning
@@ -40,6 +41,7 @@ import Prodbox.ControlPlane.AwsAdminProvisionerEndpoint
   ( AwsAdminPodObservation
   , AwsAdminProvisionerObservation (..)
   , AwsAdminProvisionerPhase (..)
+  , challengeFor
   )
 import Prodbox.Lifecycle.CredentialProvisioner.AwsAdminExecution
   ( AwsAdminExecutionError
@@ -58,6 +60,7 @@ import Prodbox.Lifecycle.CredentialProvisioner.AwsAdminPermit
   , awsAdminPermitIntentOperationId
   , decodeSignedAwsAdminPermit
   , signedAwsAdminPermitBinding
+  , signedAwsAdminPermitIntent
   , withSomeSignedAwsAdminPermit
   )
 import Prodbox.Lifecycle.CredentialProvisioner.AwsAdminWorkerProtocol
@@ -130,25 +133,40 @@ coordinateAwsAdminProvisioning
   -> AwsAdminPermitIntent
   -> IO (Either AwsAdminCoordinatorError AwsAdminWorkerReceipt)
 coordinateAwsAdminProvisioning client kubernetes credentials requestedIntent = do
-  preparedResult <- prepareAwsAdminProvisioning client requestedIntent
+  firstPrepared <- prepareAwsAdminProvisioning client requestedIntent
+  preparedResult <- case firstPrepared of
+    Left (AwsAdminProvisionerClientUnavailable detail)
+      | leftoverAttemptRefusal detail -> do
+          -- An interrupted run's own Job (or Pod) is still present, and the
+          -- Authority will not reserve over a present attempt. Retire exactly
+          -- that Job, then ask once more; any further refusal is reported.
+          retired <-
+            cleanupAwsAdminJob
+              kubernetes
+              0
+              (AwsAdminPreparedProvisioning requestedIntent (challengeFor requestedIntent))
+              Nothing
+          case retired of
+            Left cleanupFailure -> pure (Left cleanupFailure)
+            Right () -> Right <$> prepareAwsAdminProvisioning client requestedIntent
+    other -> pure (Right other)
   case preparedResult of
-    Left err -> pure (Left (AwsAdminCoordinatorPrepareFailed err))
-    Right prepared -> do
+    Left cleanupFailure -> pure (Left cleanupFailure)
+    Right (Left err@(AwsAdminProvisionerClientRefused detail))
+      | detail == "completed-operation-mismatch" -> do
+          -- The previous attempt completed at the Authority and only its caller
+          -- died, so a freshly compiled intent (new deadline) cannot match the
+          -- retained one. Take the recorded result of that same operation.
+          recovered <- recoverCompleted client operationId
+          case recovered of
+            Right (Just (permit, receipt)) -> finishRecovered permit receipt
+            _ -> pure (Left (AwsAdminCoordinatorPrepareFailed err))
+    Right (Left err) -> pure (Left (AwsAdminCoordinatorPrepareFailed err))
+    Right (Right prepared) -> do
       recovered <- recoverCompleted client operationId
       case recovered of
         Left err -> pure (Left err)
-        Right (Just (permit, receipt)) ->
-          mask_ $ do
-            let heartbeat =
-                  authorityTimeMicros
-                    (awsAdminJobHeartbeat (signedAwsAdminPermitBinding permit))
-            cleanup <-
-              cleanupAwsAdminJob
-                kubernetes
-                heartbeat
-                prepared
-                (Just (cleanupBinding permit))
-            pure (receipt <$ cleanup)
+        Right (Just (permit, receipt)) -> finishRecovered' prepared permit receipt
         Right Nothing -> do
           heartbeatResult <- acquireAwsAdminJobHeartbeat kubernetes
           case heartbeatResult of
@@ -158,6 +176,23 @@ coordinateAwsAdminProvisioning client kubernetes credentials requestedIntent = d
   operationId =
     operatorMaterialOperationIdText
       (awsAdminPermitIntentOperationId requestedIntent)
+
+  finishRecovered permit =
+    let retainedIntent = signedAwsAdminPermitIntent permit
+     in finishRecovered' (AwsAdminPreparedProvisioning retainedIntent (challengeFor retainedIntent)) permit
+
+  finishRecovered' prepared permit receipt =
+    mask_ $ do
+      let heartbeat =
+            authorityTimeMicros
+              (awsAdminJobHeartbeat (signedAwsAdminPermitBinding permit))
+      cleanup <-
+        cleanupAwsAdminJob
+          kubernetes
+          heartbeat
+          prepared
+          (Just (cleanupBinding permit))
+      pure (receipt <$ cleanup)
 
   coordinatePrepared heartbeat prepared = mask $ \restore -> do
     cleanupRef <- newIORef Nothing
@@ -276,10 +311,14 @@ cleanupAwsAdminJob
   -> Maybe AwsAdminCleanupBinding
   -> IO (Either AwsAdminCoordinatorError ())
 cleanupAwsAdminJob kubernetes heartbeat prepared binding = do
-  _ <- deleteAwsAdminJob kubernetes heartbeat prepared binding
+  deleted <- deleteAwsAdminJob kubernetes heartbeat prepared binding
   absent <- observeAwsAdminJobAbsent kubernetes prepared binding
   pure $ case absent of
-    Left detail -> Left (AwsAdminCoordinatorAbsenceUnobservable detail)
+    Left detail ->
+      Left
+        ( AwsAdminCoordinatorAbsenceUnobservable
+            (either (\refusal -> detail <> "; the delete answered: " <> refusal) (const detail) deleted)
+        )
     Right False -> Left AwsAdminCoordinatorStillPresent
     -- The delete response is provisional. Positive UID-bound absence is the
     -- authoritative terminal observation and closes response loss.
@@ -303,3 +342,11 @@ isAsyncException :: SomeException -> Bool
 isAsyncException exception = case fromException exception :: Maybe AsyncException of
   Just _ -> True
   Nothing -> False
+
+-- | The Authority's refusal to reserve while the previous attempt's workload
+-- still exists. The refusal text names the typed recovery error.
+leftoverAttemptRefusal :: Text -> Bool
+leftoverAttemptRefusal detail =
+  any
+    (`Text.isInfixOf` detail)
+    ["AwsAdminAuthorizedRecoveryJobPresent", "AwsAdminAuthorizedRecoveryPodPresent"]

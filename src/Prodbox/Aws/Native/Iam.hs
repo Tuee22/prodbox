@@ -25,6 +25,11 @@ module Prodbox.Aws.Native.Iam
   , AccessKeyMetadata (..)
   , IamTag (..)
   , newIamClient
+  , PolicyDecision (..)
+  , simulatePrincipalPolicy
+  , simulatePrincipalPolicyPausing
+  , encodeSimulatePrincipalPolicyForm
+  , parseSimulatePrincipalPolicyResponse
   , iamEndpoint
   , iamScope
   , encodeCreateUserForm
@@ -57,11 +62,14 @@ module Prodbox.Aws.Native.Iam
   )
 where
 
+import Control.Concurrent (threadDelay)
 import Control.Monad (void)
 import Data.Bifunctor (first)
 import Data.ByteString (ByteString)
 import Data.ByteString.Char8 qualified as BS8
+import Data.List (sort)
 import Data.Text (Text)
+import Data.Text qualified as Text
 import Data.Text.Encoding (decodeUtf8, encodeUtf8)
 import Network.HTTP.Types.URI (urlDecode)
 import Prodbox.Aws.CredentialHandle
@@ -571,6 +579,92 @@ runListAccessKeys handle sender userName = do
       | isNoSuchEntity err -> Right []
       | otherwise -> Left err
     Right body -> first AwsResponseParseFailure (parseListAccessKeysResponse body)
+
+-- | What IAM's own evaluator decides for one action against one principal.
+-- Anything other than an explicit allow is a refusal; the two denial forms are
+-- kept apart because only an explicit deny is a statement the policy made.
+data PolicyDecision
+  = PolicyAllowed
+  | PolicyImplicitDeny
+  | PolicyExplicitDeny
+  deriving (Eq, Show)
+
+-- | One simulated evaluation of several actions against one resource: the
+-- principal's policies are decided by IAM itself, so no generated secret is
+-- ever used. The caller's own identity needs @iam:SimulatePrincipalPolicy@.
+-- A throttled call is retried a few times with a pause, then reported as the
+-- failure it is; it is never read as a decision.
+simulatePrincipalPolicy
+  :: CredentialHandle origin
+  -> NativeAwsSender
+  -> Text
+  -> Text
+  -> [Text]
+  -> IO (Either AwsClientError [(Text, PolicyDecision)])
+simulatePrincipalPolicy = simulatePrincipalPolicyPausing 3000000
+
+-- | The same, with the pause between throttled attempts (microseconds) given.
+simulatePrincipalPolicyPausing
+  :: Int
+  -> CredentialHandle origin
+  -> NativeAwsSender
+  -> Text
+  -> Text
+  -> [Text]
+  -> IO (Either AwsClientError [(Text, PolicyDecision)])
+simulatePrincipalPolicyPausing pause handle sender principalArn resource actions = attempt (4 :: Int)
+ where
+  attempt retries = do
+    raw <-
+      performAwsRequest
+        sender
+        (\ts -> signIamForm handle ts (encodeSimulatePrincipalPolicyForm principalArn resource actions))
+        "iam:SimulatePrincipalPolicy"
+        Idempotent
+        XmlErrorFormat
+    case raw of
+      Left err
+        | retries > 0 && isThrottled err -> threadDelay pause >> attempt (retries - 1)
+        | otherwise -> pure (Left err)
+      Right body -> pure (first AwsResponseParseFailure (parseSimulatePrincipalPolicyResponse actions body))
+  isThrottled err = case err of
+    AwsServiceError fault -> awsFaultCode fault `elem` ["Throttling", "ThrottlingException"]
+    _ -> False
+
+-- | Several actions against one resource per call, each decision attributable
+-- by its action name.
+encodeSimulatePrincipalPolicyForm :: Text -> Text -> [Text] -> [(ByteString, ByteString)]
+encodeSimulatePrincipalPolicyForm principalArn resource actions =
+  [ ("Action", "SimulatePrincipalPolicy")
+  , ("Version", "2010-05-08")
+  , ("PolicySourceArn", encodeUtf8 principalArn)
+  , ("ResourceArns.member.1", encodeUtf8 resource)
+  ]
+    <> [ (encodeUtf8 ("ActionNames.member." <> Text.pack (show index)), encodeUtf8 action)
+       | (index, action) <- zip [1 :: Int ..] actions
+       ]
+
+-- | Exactly one result for each asked action and no other; a missing, extra,
+-- repeated or unrecognised decision is a parse failure, never an assumed allow
+-- or deny.
+parseSimulatePrincipalPolicyResponse
+  :: [Text] -> ByteString -> Either String [(Text, PolicyDecision)]
+parseSimulatePrincipalPolicyResponse expected body = do
+  _ <-
+    note
+      "SimulatePrincipalPolicy: missing <EvaluationResults>"
+      (extractFirst "<EvaluationResults>" "</EvaluationResults>" body)
+  let names = map decodeUtf8 (extractAll "<EvalActionName>" "</EvalActionName>" body)
+      decisions = map decodeUtf8 (extractAll "<EvalDecision>" "</EvalDecision>" body)
+  if length names /= length decisions || sort names /= sort expected || length names /= length expected
+    then Left "SimulatePrincipalPolicy: the evaluated actions are not exactly the asked actions"
+    else mapM decide (zip names decisions)
+ where
+  decide (name, decision)
+    | decision == "allowed" = Right (name, PolicyAllowed)
+    | decision == "implicitDeny" = Right (name, PolicyImplicitDeny)
+    | decision == "explicitDeny" = Right (name, PolicyExplicitDeny)
+    | otherwise = Left "SimulatePrincipalPolicy: unrecognised <EvalDecision>"
 
 runListUserPolicies
   :: CredentialHandle origin

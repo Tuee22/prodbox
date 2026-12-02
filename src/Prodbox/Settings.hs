@@ -1416,7 +1416,7 @@ operationalAwsRegionTextForRendering settings =
 requireOperationalAwsRegion :: ValidatedSettings -> Either String AwsRegion
 requireOperationalAwsRegion settings =
   maybe
-    (Left "aws.region must be configured. Run `prodbox aws setup`.")
+    (Left "aws.region must be configured. Run `prodbox admin aws credentials reconcile`.")
     Right
     (coordinateOperationalAwsRegion (validatedCoordinates settings))
 

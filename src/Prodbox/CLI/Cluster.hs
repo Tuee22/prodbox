@@ -4096,7 +4096,7 @@ applyPublicEdgeReconcile repoRoot settings prodboxId labelValue =
       failWith
         ( err
             ++ " The public edge needs operational AWS credentials for Route 53"
-            ++ " DNS + ZeroSSL TLS. Run `prodbox aws setup`, then re-run with"
+            ++ " DNS + ZeroSSL TLS. Run `prodbox admin aws credentials reconcile`, then re-run with"
             ++ " `--with-edge`."
         )
     Right () -> ensureAcmeRuntime repoRoot settings prodboxId labelValue

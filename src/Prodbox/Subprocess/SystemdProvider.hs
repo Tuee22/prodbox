@@ -28,7 +28,6 @@ import Control.Exception (IOException, finally, mask, try, uninterruptibleMask_)
 import Control.Monad (unless, when)
 import Control.Monad.Trans.Class (lift)
 import Control.Monad.Trans.Except (ExceptT (..), runExceptT, throwE)
-import Crypto.Hash.SHA256 qualified as SHA256
 import Data.Bits ((.&.))
 import Data.ByteString (ByteString)
 import Data.ByteString qualified as BS
@@ -89,7 +88,6 @@ data ProviderError
   | ProviderSecurityModeRefused
   | ProviderImageUnsafe !ProviderImage
   | ProviderImageChanged !ProviderImage
-  | ProviderImageMismatch !ProviderImage
   | ProviderMappingRefused !ProviderImage
   | ProviderBusRefused !Bus.BusError
   | ProviderIoRefused !IOErrorType !(Maybe Int)
@@ -219,7 +217,7 @@ withImage profile ending role action =
   withDescriptor (Posix.openFd "/" Posix.ReadOnly safeFlags {Posix.directory = True}) $ \root ->
     descend root (drop 1 (splitDirectories path))
  where
-  (path, expectedHash) = providerImagePin profile role
+  path = providerImagePath profile role
   descend _ [] = pure (Left (ProviderImageUnsafe role))
   descend parent [leaf] = do
     trusted <- checkParent parent
@@ -237,8 +235,6 @@ withImage profile ending role action =
                 && fileSize status <= 16777216
             )
             (throwE (ProviderImageUnsafe role))
-          digest <- hashImage ending fd
-          unless (hex digest == expectedHash) (throwE (ProviderImageMismatch role))
           closing <- ExceptT (ownIO (getFdStatus fd))
           linked <- ExceptT (ownIO (getSymbolicLinkStatus path))
           unless (sameFile status closing && sameFile status linked) (throwE (ProviderImageChanged role))
@@ -270,27 +266,6 @@ sameFile a b =
     , modificationTimeHiRes a == modificationTimeHiRes b
     , statusChangeTimeHiRes a == statusChangeTimeHiRes b
     ]
-
-hashImage :: Word64 -> Fd -> ExceptT ProviderError IO ByteString
-hashImage ending fd = loop SHA256.init 0
- where
-  loop !state !total = do
-    checkTime ending
-    bytes <- ExceptT (readChunk fd 65536)
-    let next = total + BS.length bytes
-    when (next > 16777216) (throwE ProviderBindingMalformed)
-    if BS.null bytes then pure (SHA256.finalize state) else loop (SHA256.update state bytes) next
-
-hex :: ByteString -> ByteString
-hex =
-  Chars.pack
-    . concatMap
-      ( \byte ->
-          [ "0123456789abcdef" !! fromIntegral (byte `div` 16)
-          , "0123456789abcdef" !! fromIntegral (byte `mod` 16)
-          ]
-      )
-    . BS.unpack
 
 readChunk :: Fd -> Int -> IO (Either ProviderError ByteString)
 readChunk fd maximumBytes = do

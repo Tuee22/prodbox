@@ -96,6 +96,31 @@ lifecycleAuthorityBootstrapReconcileSuite =
       trace `shouldNotContain` [TraceGenesisTarget]
       trace `shouldContain` [TraceGenesisCopy]
 
+    it "resumes genesis at the copy while a fresh store credential is refused, and only then" $ do
+      let refused = Left "AuthorityAggregateBackupHttpStatus 503"
+          withCopyScript script = do
+            fixture <- newFixture GenesisFrozen [BackupHealthy]
+            remaining <- newIORef script
+            pauses <- newIORef (0 :: Int)
+            let boundary = fixtureBoundary fixture
+                scripted =
+                  boundary
+                    { copyGenesisAuthorityBackup = \plan -> do
+                        pending <- readIORef remaining
+                        case pending of
+                          (answer : rest) -> writeIORef remaining rest >> pure answer
+                          [] -> copyGenesisAuthorityBackup boundary plan
+                    }
+            result <-
+              reconcileAuthorityBackupAdmissionRetryingCopy 3 (modifyIORef' pauses (+ 1)) scripted
+            (,) result <$> readIORef pauses
+      (cleared, clearedPauses) <- withCopyScript [refused, refused]
+      cleared `shouldBe` Right (AuthorityBackupAdmissionReady authorityEpochGenesis)
+      clearedPauses `shouldBe` 2
+      (stuck, stuckPauses) <- withCopyScript (replicate 5 refused)
+      stuck `shouldBe` Left (AuthorityBackupGenesisCopyFailed "AuthorityAggregateBackupHttpStatus 503")
+      stuckPauses `shouldBe` 3
+
     it "converges from applied control writes whose responses are lost" $ do
       fixture <- newFixture GenesisFrozen [BackupHealthy]
       writeIORef (fixtureLoseControlResponses fixture) True

@@ -10,6 +10,7 @@
 -- projection of what the ledger holds; it never invents absence.
 module Prodbox.Lifecycle.AdmissionLedgerProjection
   ( ledgerJournalObservation
+  , providerCredentialOperations
   ) where
 
 import Data.Map.Strict qualified as Map
@@ -17,6 +18,7 @@ import Data.Text (Text)
 import Data.Text qualified as Text
 import Numeric.Natural (Natural)
 import Prodbox.Lifecycle.AdmissionHistory (JournalObservation (..), OperationState (..))
+import Prodbox.Lifecycle.Authority.ProviderAdmissionEpoch (ProviderCredentialRecoveryView (..))
 import Prodbox.Lifecycle.Authority.Submission
   ( ClientId (..)
   , ClientSequence (..)
@@ -49,3 +51,17 @@ clientOperations (ClientId client, ClientSubmissions floorSequence records) =
 
 naturalText :: Natural -> Text
 naturalText = Text.pack . show
+
+-- | The Provisioner's credential family lives in the Authority aggregate's
+-- provider admission epoch, not in the submission ledger, so a ledger-only
+-- projection reads a scope holding a live credential as never admitted. Any
+-- state other than idle is admitted history under one stable name; only a
+-- reserved, unfinished mutation is unresolved.
+providerCredentialOperations :: ProviderCredentialRecoveryView -> [(Text, OperationState)]
+providerCredentialOperations view = case view of
+  ProviderCredentialRecoveryIdle -> []
+  ProviderCredentialRecoveryPending _ -> [(providerCredentialOperationName, OperationUnresolved)]
+  _ -> [(providerCredentialOperationName, OperationSettled)]
+
+providerCredentialOperationName :: Text
+providerCredentialOperationName = "provider-credential"

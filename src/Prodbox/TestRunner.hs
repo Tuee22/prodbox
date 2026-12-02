@@ -11,6 +11,7 @@ module Prodbox.TestRunner
   , runSelectedPhaseTwoScenario
   , runSelectedPhaseTwoBrokerScenario
   , runSelectedPhaseThreeScenario
+  , runSelectedPhaseFourScenario
   , renderNamedLocalTestList
   , ClusterEvidence (..)
   , TestGate (..)
@@ -238,6 +239,7 @@ import Prodbox.Test.Phase01Runner
 import Prodbox.Test.Phase02BrokerRunner (runPhase02BrokerScenario)
 import Prodbox.Test.Phase02Runner (runPhase02Scenario)
 import Prodbox.Test.Phase03Runner (runPhase03Scenario)
+import Prodbox.Test.Phase04Runner (runPhase04Scenario)
 import Prodbox.TestPlan
   ( HarnessPreparationStep (..)
   , NativeSuitePlan (..)
@@ -418,6 +420,9 @@ renderNamedLocalTestList =
 -- test identity; nothing is resolved from the environment.
 runSelectedPhaseThreeScenario :: FilePath -> IO ExitCode
 runSelectedPhaseThreeScenario = runPhase03Scenario
+
+runSelectedPhaseFourScenario :: FilePath -> IO ExitCode
+runSelectedPhaseFourScenario = runPhase04Scenario
 
 runSelectedPhaseTwoBrokerScenario :: FilePath -> IO ExitCode
 runSelectedPhaseTwoBrokerScenario = runPhase02BrokerScenario

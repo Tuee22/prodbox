@@ -19,6 +19,7 @@ module Prodbox.ControlPlane.AwsAdminProvisionerEndpoint
   , AwsAdminAuthorityRepositoryResolver
   , AwsAdminProviderCredentialBoundary (..)
   , awsAdminProvisionerAuthenticatedHandler
+  , challengeFor
   , awsAdminProvisionerMaximumBytes
   , awsAdminProvisionerResponseMaximumBytes
   )
@@ -298,7 +299,7 @@ awsAdminProvisionerAuthenticatedHandler
         withOperationRepository operationId $ \repository -> do
           current <- observeAwsAdminAuthority repository
           case current >>= intentForOperation operationId of
-            Left err -> pure (responseForError err)
+            Left err -> pure (attestRefusal current err)
             Right intent -> do
               nowResult <- observeNow
               case nowResult of
@@ -384,6 +385,13 @@ awsAdminProvisionerAuthenticatedHandler
         pure $ case observed of
           Left detail -> unavailable ("provider-credential/recovery/" <> detail)
           Right view -> AwsAdminProviderCredentialRecoveryObserved view
+
+    -- A refused attest names the state it found, so a stranded operation can be
+    -- told apart from a never-prepared one.
+    attestRefusal current err = case (current, err) of
+      (Right state, AwsAdminAuthorityRepositoryStateRejected AwsAdminAuthorityTransitionRefused) ->
+        refused ("state-transition-rejected/attest-found-" <> authorityStatePhaseText state)
+      _ -> responseForError err
 
     withIntentRepository intent action =
       withOperationRepository (operationIdForIntent intent) action
@@ -791,3 +799,12 @@ responseStatus response = case response of
 
 responseBody :: AwsAdminProvisionerResponse -> ByteString
 responseBody = LazyByteString.toStrict . encodeControlPlaneResponse
+
+authorityStatePhaseText :: AwsAdminAuthorityState -> Text
+authorityStatePhaseText state = case state of
+  AwsAdminAuthorityVacant -> "vacant"
+  AwsAdminAuthorityPrepared _ -> "prepared"
+  AwsAdminAuthorityAttested _ _ -> "attested"
+  AwsAdminAuthorityAuthorized _ -> "authorized"
+  AwsAdminAuthorityCompleted _ _ -> "completed"
+  AwsAdminAuthorityCompletedWithLineage {} -> "completed-with-lineage"

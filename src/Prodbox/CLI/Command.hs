@@ -2,13 +2,11 @@ module Prodbox.CLI.Command
   ( AdminActionCommand (..)
   , AwsAuditStack (..)
   , AwsCommand (..)
-  , AwsTeardownFlags (..)
   , BootstrapBrokerCommand (..)
   , BrokerLaunchOptions (..)
   , ControlPlaneLaunchOptions (..)
   , CredentialProvisionerCommand (..)
   , CredentialProvisionerIngressSchema (..)
-  , PulumiResiduePolicy (..)
   , ChartsCommand (..)
   , buildPlan
   , CommandListingFormat (..)
@@ -143,6 +141,7 @@ data AwsCredentialsCommand
   | VerifyAwsCredentials
   | ReconcileAwsCredentials
   | RevokeAwsCredentials
+  | PrivilegesAwsCredentials
   deriving (Eq, Show)
 
 -- | Diagnostics for the platform components. Only the catalog listing exists;
@@ -416,8 +415,6 @@ data UsersCommand
 
 data AwsCommand
   = AwsPolicy PolicyTier
-  | AwsSetup PolicyTier PlanOptions
-  | AwsTeardown PlanOptions AwsTeardownFlags
   | AwsCheckQuotas
   | AwsRequestQuotas PolicyTier
   | AwsReapTestEbs Bool
@@ -433,64 +430,6 @@ data AwsAuditStack
   = AwsAuditEks
   | AwsAuditTest
   deriving (Eq, Show, Enum, Bounded)
-
--- | Operator-facing flags on @prodbox aws teardown@. Sprint 7.7
--- replaced the single @--allow-pulumi-residue@ Bool with a tri-state
--- 'PulumiResiduePolicy' that also exposes @--destroy-pulumi-residue@.
--- The two CLI flags are mutually exclusive at parse time.
-data AwsTeardownFlags = AwsTeardownFlags
-  { teardownResiduePolicy :: PulumiResiduePolicy
-  }
-  deriving (Eq, Show)
-
--- | Sprint 7.7 — operator-facing teardown residue policy. Maps onto two
--- mutually-exclusive CLI flags plus one harness-internal mode. The
--- enum lives in 'Prodbox.CLI.Command' (next to 'AwsTeardownFlags') and
--- is re-exported from 'Prodbox.Aws' for call sites that import the
--- teardown machinery from there.
---
--- * 'RefuseOnAnyResidue' — default. Operator-driven @prodbox aws teardown@
---   without flags. If any Pulumi stack reports live resources, refuse to
---   delete the operational IAM user and emit an actionable message.
--- * 'DestroyPulumiResidueFirst' — operator-driven via
---   @--destroy-pulumi-residue@. Run @prodbox aws stack \<stack> destroy --yes@
---   for each live stack (per-run AND long-lived) in canonical order, then
---   proceed with the IAM teardown. Long-lived 'aws-ses' destruction
---   emits a stderr warning about SES re-verify + S3 bucket cooldown.
--- * 'AcceptOrphanResidue' — operator-driven via @--allow-pulumi-residue@.
---   Operator-acknowledged orphan: proceed even when stacks are alive.
--- * 'BypassPerRunResidueOnly' — harness-internal only, never CLI-settable.
---   End-of-run @runAwsIamHarnessTeardown@ semantics: bypass per-run
---   stack residue (which the postflight destroys in the same unwind)
---   but still refuse on long-lived shared infrastructure ('aws-ses')
---   so the operator keeps operational @aws.*@ available to destroy it.
--- * 'BypassAllResidueForHarnessRefresh' — harness-internal only, never
---   CLI-settable. Start-of-run @runAwsIamHarnessSetup@ preflight
---   semantics: the preflight is a transient @aws.*@ refresh that
---   immediately re-materializes @aws.*@ from
---   @aws_admin_for_test_simulation.*@ in the same function call, so
---   neither per-run nor long-lived residue strands anything. Refusal
---   on long-lived residue here would block every test-harness run
---   because @aws-ses@ is the intended steady state.
--- * 'BypassPerRunResidueForHarnessRefresh' — Sprint 7.34, harness-internal
---   only, never CLI-settable. End-of-run @runAwsIamHarnessTeardown@ postflight
---   semantics: it clears operational @aws.*@ unconditionally (per-run residue
---   is reconciled first by the descriptor-bound lifecycle cleanup client and never strands
---   @aws.*@ — the Sprint 7.9 stranding fix is retained), but it is
---   PER-RUN-SCOPED: unlike 'BypassAllResidueForHarnessRefresh' it does not
---   authorize destroying long-lived cross-substrate residue (@aws-ses@ / the
---   retained @public-edge-tls@ certificate), restoring the long-lived
---   protection ('residuePolicyProtectsLongLived'). This closes the policy half
---   of the @F-SES@ class from @LCPC-2026-07-11@: the postflight is structurally
---   unable to destroy the retained @aws-ses@ stack.
-data PulumiResiduePolicy
-  = RefuseOnAnyResidue
-  | DestroyPulumiResidueFirst
-  | AcceptOrphanResidue
-  | BypassPerRunResidueOnly
-  | BypassAllResidueForHarnessRefresh
-  | BypassPerRunResidueForHarnessRefresh
-  deriving (Eq, Show)
 
 data AwsStackCommand
   = PulumiEksResources PlanOptions

@@ -8,33 +8,105 @@
 -- the Authority; a caller that exposes this publicly owes that record first.
 module Prodbox.Control.PlatformReconcile
   ( ReconcileContext (..)
+  , PlatformReconcileFailure (..)
+  , withScopedPlatformContext
   , reconcileComponent
   , reconcileSelection
   , publishComponentImages
+  , runPlatformKubectl
+  , verifyFixedReplicaDeployment
   ) where
 
 import Control.Exception (IOException, try)
-import Control.Monad (void)
-import Data.Aeson (Value)
+import Control.Monad (unless, void)
+import Control.Monad.IO.Class (liftIO)
+import Control.Monad.Trans.Except (ExceptT (..), except, runExceptT, throwE)
+import Data.Aeson (Value, eitherDecodeStrict, withObject, (.!=), (.:), (.:?))
+import Data.Aeson.Types (Parser, parseEither)
 import Data.ByteString qualified as ByteString
 import Data.ByteString.Char8 qualified as BS8
-import Data.List (isPrefixOf)
+import Data.List (stripPrefix)
+import Data.Text qualified as Text
+import Numeric.Natural (Natural)
+import Prodbox.Bootstrap.VaultManagementPod (vaultTagged)
+import Prodbox.Config.BootstrapProjection
+  ( BootstrapProjection
+  , bootstrapKindPlan
+  , bootstrapRuntimeSocket
+  , bootstrapScope
+  )
+import Prodbox.Config.DeploymentScope (scopeKindName, scopeRoot)
+import Prodbox.Config.KindPlan
+  ( PublicationMapping (publicationNodePort)
+  , kindPlanMappings
+  , kindPlanRegistryMapping
+  )
+import Prodbox.Config.RetainedArtifacts (isCanonicalSha256Digest)
+import Prodbox.Control.BrokerDeploy (ensureHostRuntimeImage, runtimeImageTag)
+import Prodbox.Control.KindIntent
+  ( KindIntentObservation (KindIntentMatches)
+  , observeKindOwnerFamilyIntent
+  )
+import Prodbox.Control.KindKubeconfigFile (withKindKubeconfigSnapshotBound)
+import Prodbox.Control.ManagementPolicy (managementNamespace)
 import Prodbox.Control.PlatformCatalog
 import Prodbox.Control.PlatformHelm (ensureChartArchive, helmUpgradeInstall)
-import Prodbox.Control.PlatformImages (ensurePinnedImage, pinnedImageReference)
+import Prodbox.Control.PlatformImages
+  ( ensurePinnedImage
+  , observeRetainedPlatformImage
+  , pinnedImageReference
+  , platformAcquiredImageId
+  )
 import Prodbox.Control.PlatformRegistry
   ( loadImageIntoNode
   , nodeImageReference
   , platformRegistryManifest
+  , platformRegistryNodePort
   , publishImage
+  , verifyPublishedPlatformImage
+  , verifyStoredPlatformImage
+  )
+import Prodbox.Control.PlatformRegistryMirror (configurePlatformRegistryMirror)
+import Prodbox.Control.PlatformRetainedStorage (admitLocalPulsarStorage)
+import Prodbox.Control.PlatformSelection (SelectionError, validateComponentSelection)
+import Prodbox.Control.RuntimeImagePublication
+  ( PublishedRuntimeImage (publishedManifestDigest)
+  , observedRegistryHostPort
+  , publishRuntimeImage
+  , runtimeImageNodeReference
+  , runtimeImageTargetReference
   )
 import Prodbox.Control.ServiceSupport (ServiceStep (..), runWithEnvironment)
+import Prodbox.Control.Status (observeNodeCaBindingUnderLease)
+import Prodbox.Gateway.RoleConfig (localGatewayChartValues)
+import Prodbox.Infra.BootstrapImageArchive
+  ( BootstrapImageArchitecture (BootstrapImageAmd64)
+  , BootstrapImageComponent (BootstrapMinioClient, BootstrapMinioServer)
+  , bootstrapImageRepository
+  , bootstrapImageTag
+  )
+import Prodbox.Infra.BootstrapImageSourceNative
+  ( BootstrapSourceArtifact
+  , BootstrapSourceEffects (..)
+  , bootstrapSourceArtifactIdentity
+  , bootstrapSourceArtifactReference
+  , ensureBootstrapSourceArtifactsWith
+  )
+import Prodbox.Lib.ChartPlatform
+  ( LocalApplicationEdge (..)
+  , valuesForLocalKeycloak
+  , valuesForLocalMinio
+  , valuesForLocalRuntime
+  , valuesForLocalVscode
+  )
 import Prodbox.PublicChartPins (publicChartPinFor)
 import Prodbox.PublicImagePins (publicImagePinFor)
-import System.Directory (doesFileExist)
+import Prodbox.Subprocess
+  ( Subprocess (subprocessArguments, subprocessPath)
+  , captureSubprocessBounded
+  )
+import Prodbox.Workload.Settings qualified as Workload
 import System.FilePath ((</>))
-import System.IO (IOMode (ReadMode), withBinaryFile)
-import System.Posix.Files (setFileMode)
 
 -- | Everything an effect needs, all belonging to one selected deployment.
 data ReconcileContext = ReconcileContext
@@ -51,10 +123,98 @@ data ReconcileContext = ReconcileContext
   -- ^ The Docker network the node is on (for the MetalLB pool).
   , ctxRegistryHostPort :: !Int
   -- ^ The host port that reaches the registry's node port.
+  , ctxRegistryMirrorNode :: !(Maybe String)
+  -- ^ A version 4 scope binds the mirror write to its exact observed node ID.
+  , ctxKindIngress :: !(Maybe (PublicationMapping, PublicationMapping))
+  , ctxBootstrap :: !(Maybe BootstrapProjection)
+  , ctxPlatformSelection :: ![PlatformComponent]
+  , ctxRuntimeReplicas :: ![(PlatformComponent, Natural)]
+  , ctxRepoRoot :: !FilePath
   , ctxStagingTar :: !FilePath
   , ctxScopeRoot :: !FilePath
   -- ^ The deployment's retained root; the Keycloak administrator password lives here.
+  , ctxScopeCurrent :: !(IO Bool)
+  -- ^ Recheck the authored scope under the caller's lease before an effect.
   }
+
+data PlatformReconcileFailure
+  = PlatformSelectionRefused !SelectionError
+  | PlatformComponentFailed !PlatformComponent !String
+  deriving (Eq, Show)
+
+-- | Bind one local interpreter to its admitted scope. The supplied check
+-- belongs to the caller's retained operation and must remain live throughout
+-- the callback. Older publications keep their original management bootstrap.
+withScopedPlatformContext
+  :: BootstrapProjection
+  -> FilePath
+  -> IO Bool
+  -> (ReconcileContext -> IO (Either String value))
+  -> IO (Either String value)
+withScopedPlatformContext projection repoRoot stable action =
+  case kindPlanRegistryMapping plan of
+    Nothing -> runFor nodeName (root </> "control" </> "kubeconfig") Nothing
+    Just _ -> do
+      snapshot <- withKindKubeconfigSnapshotBound projection $ \config kubeconfig -> runExceptT $ do
+        observed <-
+          ExceptT
+            ( dockerCall
+                socket
+                30
+                ["inspect", "--type=container", "--format", "{{.Id}}", nodeName]
+                ByteString.empty
+            )
+        node <- except $ case observed of
+          (0, output, _) -> case lines output of
+            [identifier] | isCanonicalSha256Digest ("sha256:" ++ identifier) -> Right identifier
+            _ -> Left "the selected kind node did not report its exact ID"
+          _ -> Left "the selected kind node is unobservable"
+        observedIntent <- liftIO (observeKindOwnerFamilyIntent projection)
+        owner <- case observedIntent of
+          KindIntentMatches operation -> pure operation
+          _ -> throwE "the selected kind node has no matching owner operation"
+        bound <- liftIO (observeNodeCaBindingUnderLease projection owner node config stable)
+        unless bound (throwE "the kind node and Kubernetes CA binding could not be verified")
+        ExceptT (runFor node kubeconfig (Just node))
+      pure (either (Left . ("the selected kubeconfig is unavailable: " ++) . show) id snapshot)
+ where
+  scope = bootstrapScope projection
+  plan = bootstrapKindPlan projection
+  root = scopeRoot scope
+  network = scopeKindName scope
+  nodeName = network ++ "-control-plane"
+  socket = bootstrapRuntimeSocket projection
+  runFor node kubeconfig mirror = runExceptT $ do
+    current <- liftIO stable
+    unless current (throwE "the selected scope changed")
+    observed <-
+      ExceptT
+        (dockerCall socket 30 ["port", node, show platformRegistryNodePort ++ "/tcp"] ByteString.empty)
+    case observed of
+      (0, output, _)
+        | Just port <- observedRegistryHostPort plan output ->
+            ExceptT $
+              action
+                ReconcileContext
+                  { ctxDockerSocket = socket
+                  , ctxImagesRoot = repoRoot </> ".build" </> "platform-images-v1"
+                  , ctxChartsRoot = repoRoot </> ".build" </> "platform-charts-v1"
+                  , ctxHelmHome = root </> "helm-home"
+                  , ctxKubeconfig = kubeconfig
+                  , ctxNode = node
+                  , ctxDockerNetwork = network
+                  , ctxRegistryHostPort = port
+                  , ctxRegistryMirrorNode = mirror
+                  , ctxKindIngress = kindPlanMappings plan <$ mirror
+                  , ctxBootstrap = projection <$ mirror
+                  , ctxPlatformSelection = []
+                  , ctxRuntimeReplicas = []
+                  , ctxRepoRoot = repoRoot
+                  , ctxStagingTar = root </> "platform-load.tar"
+                  , ctxScopeRoot = root
+                  , ctxScopeCurrent = stable
+                  }
+      _ -> throwE "the selected node's registry port is unobservable"
 
 docker
   :: ReconcileContext
@@ -62,25 +222,50 @@ docker
   -> [String]
   -> ByteString.ByteString
   -> IO (Either String (Int, String, String))
-docker ctx seconds arguments =
+docker ctx seconds arguments input =
+  withCurrentScope ctx (dockerCall (ctxDockerSocket ctx) seconds arguments input)
+
+dockerCall
+  :: FilePath
+  -> Int
+  -> [String]
+  -> ByteString.ByteString
+  -> IO (Either String (Int, String, String))
+dockerCall socket seconds arguments =
   runWithEnvironment
     [("PATH", "/usr/bin:/bin"), ("HOME", "/nonexistent"), ("DOCKER_CONFIG", "/nonexistent")]
     seconds
     "/usr/bin/docker"
-    (["--host", "unix://" ++ ctxDockerSocket ctx] ++ arguments)
+    (["--host", "unix://" ++ socket] ++ arguments)
 
-kubectl
+runPlatformKubectl
   :: ReconcileContext
   -> Int
   -> [String]
   -> ByteString.ByteString
   -> IO (Either String (Int, String, String))
-kubectl ctx seconds arguments =
-  runWithEnvironment
-    [("PATH", "/usr/bin:/bin")]
-    seconds
-    "/usr/bin/kubectl"
-    (["--kubeconfig", ctxKubeconfig ctx, "--request-timeout=60s"] ++ arguments)
+runPlatformKubectl ctx seconds arguments input =
+  withCurrentScope ctx $
+    runWithEnvironment
+      [("PATH", "/usr/bin:/bin")]
+      seconds
+      "/usr/bin/kubectl"
+      ( [ "--kubeconfig"
+        , ctxKubeconfig ctx
+        , "--cache-dir"
+        , ctxScopeRoot ctx </> "platform-kube-cache"
+        , "--request-timeout=60s"
+        ]
+          ++ arguments
+      )
+      input
+
+withCurrentScope :: ReconcileContext -> IO (Either String value) -> IO (Either String value)
+withCurrentScope ctx action = do
+  current <- ctxScopeCurrent ctx
+  if current
+    then action
+    else pure (Left "the selected local platform scope or configuration changed")
 
 step :: String -> Either String (Int, String, String) -> Either String ()
 step name result = case result of
@@ -89,12 +274,12 @@ step name result = case result of
   Left failure -> Left (name ++ " failed: " ++ failure)
 
 apply :: ReconcileContext -> String -> ByteString.ByteString -> IO (Either String ())
-apply ctx name manifest = step ("apply " ++ name) <$> kubectl ctx 120 ["apply", "-f", "-"] manifest
+apply ctx name manifest = step ("apply " ++ name) <$> runPlatformKubectl ctx 120 ["apply", "-f", "-"] manifest
 
 rollout :: ReconcileContext -> String -> String -> IO (Either String ())
 rollout ctx namespace resource =
   step ("rollout " ++ resource)
-    <$> kubectl
+    <$> runPlatformKubectl
       ctx
       480
       ["--namespace", namespace, "rollout", "status", resource, "--timeout=420s"]
@@ -114,57 +299,77 @@ sequenceEffects (effect : rest) = do
   result <- effect
   either (pure . Left) (const (sequenceEffects rest)) result
 
--- | Acquire each of the component's pinned images locally and push it to the
--- registry through the host port, under the reference its workload pulls.
+-- | Verify the complete component image plan before acquiring or publishing
+-- any image. Publish through the host port for the scoped node registry.
 publishComponentImages :: ReconcileContext -> PlatformComponent -> IO (Either String ())
-publishComponentImages ctx component = sequenceEffects (map publishOne (componentImages component))
+publishComponentImages ctx component =
+  case componentImages component >>= traverse prepareImage of
+    Left failure -> pure (Left failure)
+    Right images -> sequenceEffects (map publishOne images)
  where
+  prepareImage (source, mirrored) = do
+    digest <- maybe (Left ("no pinned digest for " ++ source)) Right (publicImagePinFor source)
+    void (pinnedImageReference source digest)
+    path <-
+      maybe (Left ("unexpected mirror host in " ++ mirrored)) Right (stripPrefix nodePrefix mirrored)
+    pure ((source, digest), hostPrefix ++ path)
+  nodePrefix = "127.0.0.1:" ++ show platformRegistryNodePort ++ "/"
+  hostPrefix = "127.0.0.1:" ++ show (ctxRegistryHostPort ctx) ++ "/"
+
   -- The registry's host port can lag its rollout, so a failed push is retried.
   publishWithRetry attempts local target = do
     published <- publishImage (docker ctx) local target
     if serviceStepOk published || attempts <= 1
       then pure published
       else sleepSeconds 2 >> publishWithRetry (attempts - 1 :: Int) local target
-  publishOne (source, mirrored)
-    | not ("127.0.0.1:30080" `isPrefixOf` mirrored) =
-        pure (Left ("unexpected mirror host in " ++ mirrored))
-    | otherwise = case publicImagePinFor source of
-        Nothing -> pure (Left ("no pinned digest for " ++ source))
-        Just digest -> do
-          acquired <- ensurePinnedImage (ctxDockerSocket ctx) (ctxImagesRoot ctx) (source, digest)
-          case (acquired, pinnedImageReference source digest) of
-            (Left failure, _) -> pure (Left ("acquiring " ++ source ++ ": " ++ failure))
-            (_, Left failure) -> pure (Left failure)
-            (Right _, Right local) -> do
-              let target =
-                    "127.0.0.1:"
-                      ++ show (ctxRegistryHostPort ctx)
-                      ++ drop (length ("127.0.0.1:30080" :: String)) mirrored
-              published <- publishWithRetry (30 :: Int) local target
-              pure
-                ( if serviceStepOk published
-                    then Right ()
-                    else Left (serviceStepName published ++ ": " ++ serviceStepDetail published)
-                )
+  publishOne (sourcePin@(_, digest), target) = do
+    retained <- withCurrentScope ctx (observeRetainedPlatformImage (ctxImagesRoot ctx) digest)
+    case retained of
+      Left failure -> pure (Left failure)
+      Right Nothing -> acquireAndPublish sourcePin target
+      Right (Just identifier) -> do
+        existing <-
+          withCurrentScope ctx $
+            Right <$> verifyStoredPlatformImage (ctxRegistryHostPort ctx) target identifier
+        case existing of
+          Right (Right ()) -> pure (Right ())
+          Right (Left _) -> acquireAndPublish sourcePin target
+          Left failure -> pure (Left failure)
+  acquireAndPublish sourcePin@(source, _) target = do
+    acquired <-
+      withCurrentScope ctx (ensurePinnedImage (ctxDockerSocket ctx) (ctxImagesRoot ctx) sourcePin)
+    case acquired of
+      Left failure -> pure (Left ("acquiring " ++ source ++ ": " ++ failure))
+      Right image -> do
+        published <- publishWithRetry (30 :: Int) (platformAcquiredImageId image) target
+        if serviceStepOk published
+          then do
+            observed <-
+              verifyPublishedPlatformImage (ctxRegistryHostPort ctx) target (platformAcquiredImageId image)
+            pure $ case observed of
+              Left failure -> Left ("registry read-back for " ++ target ++ " failed: " ++ show failure)
+              Right () -> Right ()
+          else pure (Left (serviceStepName published ++ ": " ++ serviceStepDetail published))
 
 helmInstall
   :: ReconcileContext -> PlatformComponent -> String -> String -> Value -> IO (Either String ())
 helmInstall ctx component chartReference release values = case publicChartPinFor chartReference of
   Nothing -> pure (Left ("no pinned chart for " ++ chartReference))
   Just pin -> do
-    archive <- ensureChartArchive (ctxChartsRoot ctx) pin
+    archive <- withCurrentScope ctx (ensureChartArchive (ctxChartsRoot ctx) pin)
     case archive of
       Left failure -> pure (Left failure)
       Right path -> do
         installed <-
-          helmUpgradeInstall
-            (ctxHelmHome ctx)
-            (ctxKubeconfig ctx)
-            release
-            (componentNamespace component)
-            path
-            values
-            300
+          withCurrentScope ctx $
+            helmUpgradeInstall
+              (ctxHelmHome ctx)
+              (ctxKubeconfig ctx)
+              release
+              (componentNamespace component)
+              path
+              values
+              300
         pure (void installed)
 
 -- | Bring one component up. Registry first on a fresh node: its image goes into the
@@ -172,42 +377,75 @@ helmInstall ctx component chartReference release values = case publicChartPinFor
 reconcileComponent :: ReconcileContext -> PlatformComponent -> IO (Either String ())
 reconcileComponent ctx component =
   sequenceEffects
-    [ reconcileComponentEffects ctx component
-    , apply
-        ctx
-        (componentName component ++ " governance")
-        (governanceManifest (componentNamespace component))
+    [ apply ctx (name ++ " namespace") (namespaceManifest namespace)
+    , apply ctx (name ++ " governance") (governanceManifest namespace)
+    , awaitNamespaceQuota ctx namespace
+    , reconcileComponentEffects ctx component
     ]
+ where
+  name = componentName component
+  namespace = componentNamespace component
 
--- | The effects proper, before the namespace's quota and default limits.
+awaitNamespaceQuota :: ReconcileContext -> String -> IO (Either String ())
+awaitNamespaceQuota ctx namespace =
+  step ("observe " ++ namespace ++ " quota")
+    <$> runPlatformKubectl
+      ctx
+      45
+      [ "--namespace"
+      , namespace
+      , "wait"
+      , "--for=jsonpath={.status.hard.pods}=" ++ show (quotaPods platformNamespaceQuota)
+      , "resourcequota/platform-quota"
+      , "--timeout=30s"
+      ]
+      ByteString.empty
+
+-- | Workload effects after the namespace quota and default limits are in force.
 reconcileComponentEffects :: ReconcileContext -> PlatformComponent -> IO (Either String ())
 reconcileComponentEffects ctx component = case component of
   PlatformRegistry -> case publicImagePinFor "docker.io/library/registry:2" of
     Nothing -> pure (Left "no pinned digest for the registry image")
     Just digest -> do
       let source = "docker.io/library/registry:2"
-      acquired <- ensurePinnedImage (ctxDockerSocket ctx) (ctxImagesRoot ctx) (source, digest)
-      case (acquired, pinnedImageReference source digest, nodeImageReference source digest) of
-        (Left failure, _, _) -> pure (Left failure)
-        (_, Left failure, _) -> pure (Left failure)
-        (_, _, Left failure) -> pure (Left failure)
-        (Right _, Right local, Right nodeRef) -> do
-          loaded <- loadImageIntoNode (docker ctx) (ctxNode ctx) (ctxStagingTar ctx) local nodeRef
+      acquired <-
+        withCurrentScope ctx (ensurePinnedImage (ctxDockerSocket ctx) (ctxImagesRoot ctx) (source, digest))
+      case (acquired, nodeImageReference source digest) of
+        (Left failure, _) -> pure (Left failure)
+        (_, Left failure) -> pure (Left failure)
+        (Right image, Right nodeRef) -> do
+          loaded <-
+            loadImageIntoNode
+              (docker ctx)
+              (ctxNode ctx)
+              (ctxStagingTar ctx)
+              (platformAcquiredImageId image)
+              nodeRef
           if not (serviceStepOk loaded)
             then pure (Left ("loading the registry image: " ++ serviceStepDetail loaded))
             else
               sequenceEffects
                 [ apply ctx "registry" (platformRegistryManifest nodeRef)
                 , rollout ctx "platform-registry" "deployment/registry"
+                , case ctxRegistryMirrorNode ctx of
+                    Nothing -> pure (Right ())
+                    Just node -> configurePlatformRegistryMirror (docker ctx) node (ctxDockerNetwork ctx)
                 ]
   PlatformRedis ->
     sequenceEffects
       [ publishComponentImages ctx component
       , apply ctx "redis" (redisManifest "127.0.0.1:30080/prodbox/redis-mirror:7.4.2")
       , rollout ctx (componentNamespace component) "deployment/redis"
+      , apply ctx "Redis network policy" redisNetworkPolicyManifest
       ]
   PlatformCertManager -> viaHelm
-  PlatformEnvoyGateway -> viaHelm
+  PlatformEnvoyGateway ->
+    sequenceEffects
+      [ viaHelm
+      , case ctxKindIngress ctx of
+          Nothing -> pure (Right ())
+          Just (http, https) -> reconcileKindEdge ctx http https
+      ]
   PlatformPostgresOperator -> viaHelm
   PlatformMetalLb -> do
     pool <- poolFromNetwork
@@ -221,7 +459,8 @@ reconcileComponentEffects ctx component = case component of
   PlatformPulsar ->
     sequenceEffects
       [ publishComponentImages ctx component
-      , apply ctx "pulsar namespace" (namespaceManifest (componentNamespace component))
+      , withCurrentScope ctx (admitLocalPulsarStorage (ctxScopeRoot ctx))
+      , apply ctx "Pulsar network policy" (pulsarNetworkPolicyManifest (componentNamespace component))
       , apply ctx "pulsar volumes" (pulsarRetainedVolumes (componentNamespace component))
       , apply ctx "pulsar" (pulsarManifest (componentNamespace component) retainedStorageClass)
       , rollout ctx (componentNamespace component) "statefulset/zookeeper"
@@ -229,6 +468,11 @@ reconcileComponentEffects ctx component = case component of
       , rollout ctx (componentNamespace component) "statefulset/pulsar-broker"
       ]
   PlatformKeycloak -> reconcileKeycloak ctx component
+  PlatformGateway -> reconcileLocalGateway ctx
+  PlatformMinio -> reconcileApplicationMinio ctx
+  PlatformApi -> reconcileLocalRuntime ctx PlatformApi Workload.Api
+  PlatformWebsocket -> reconcileLocalRuntime ctx PlatformWebsocket Workload.Websocket
+  PlatformVscode -> reconcileLocalVscode ctx
  where
   viaHelm = case componentHelm component of
     Nothing -> pure (Left (componentName component ++ " has no Helm delivery"))
@@ -261,6 +505,351 @@ reconcileComponentEffects ctx component = case component of
           | attempts <= 1 -> pure (Left failure)
           | otherwise -> sleepSeconds 4 >> retry (attempts - 1)
 
+reconcileKindEdge
+  :: ReconcileContext -> PublicationMapping -> PublicationMapping -> IO (Either String ())
+reconcileKindEdge ctx http https =
+  sequenceEffects
+    [ apply ctx "kind Envoy edge" (envoyKindEdgeManifest http https)
+    , waitFor "certificate/local-edge-root" "Ready"
+    , waitFor "certificate/local-edge" "Ready"
+    , waitFor "gateway/edge" "Programmed"
+    , confirmService (30 :: Int)
+    ]
+ where
+  namespace = componentNamespace PlatformEnvoyGateway
+  run seconds args = runPlatformKubectl ctx seconds (["--namespace", namespace] ++ args) ByteString.empty
+  waitFor target condition =
+    step ("wait for " ++ target)
+      <$> run 200 ["wait", "--for=condition=" ++ condition, target, "--timeout=180s"]
+  confirmService remaining = do
+    observed <-
+      run
+        30
+        [ "get"
+        , "services"
+        , "-l"
+        , "gateway.envoyproxy.io/owning-gateway-namespace="
+            ++ namespace
+            ++ ",gateway.envoyproxy.io/owning-gateway-name=edge"
+        , "-o"
+        , "json"
+        ]
+    case observed of
+      Right (0, output, _)
+        | Right () <- eitherDecodeStrict (BS8.pack output) >>= parseEither serviceMappings ->
+            pure (Right ())
+        | remaining > 1 -> sleepSeconds 2 >> confirmService (remaining - 1)
+      _ ->
+        pure (Left "the selected Envoy Service's MetalLB address and reserved NodePorts are unconfirmed")
+  serviceMappings = withObject "Envoy Service list" $ \listing -> do
+    services <- listing .: "items"
+    case services of
+      [service] -> withObject "Envoy Service" serviceMapping service
+      _ -> fail "expected one Service for the selected Gateway"
+  serviceMapping service = do
+    spec <- service .: "spec"
+    status <- service .: "status"
+    (mode, ports) <-
+      withObject
+        "Envoy Service specification"
+        (\fields -> (,) <$> fields .: "type" <*> (fields .: "ports" :: Parser [Value]))
+        spec
+    selected <-
+      traverse
+        (withObject "Envoy Service port" (\fields -> (,) <$> fields .: "port" <*> fields .: "nodePort"))
+        ports
+    loadBalancer <- withObject "Envoy Service status" (.: "loadBalancer") status
+    ingress <- withObject "MetalLB status" (.: "ingress") loadBalancer
+    addresses <- traverse (withObject "MetalLB ingress" (.: "ip")) ingress :: Parser [String]
+    unless
+      ( mode == ("LoadBalancer" :: String)
+          && length selected == 2
+          && (80 :: Int, publicationNodePort http) `elem` selected
+          && (443, publicationNodePort https) `elem` selected
+          && any (not . null) addresses
+      )
+      (fail "the Envoy Service differs from the selected HTTP and HTTPS mappings")
+
+reconcileLocalGateway :: ReconcileContext -> IO (Either String ())
+reconcileLocalGateway ctx = runExceptT $ do
+  projection <-
+    maybe (throwE "the Gateway requires a selected v4 kind deployment") pure (ctxBootstrap ctx)
+  image <- ExceptT (publishScopedRuntimeImage ctx)
+  values <- except (localGatewayChartValues projection (ctxPlatformSelection ctx) image)
+  let namespace = componentNamespace PlatformGateway
+  ExceptT (installLocalChart ctx PlatformGateway values)
+  ExceptT (rollout ctx namespace "statefulset/gateway-node-a")
+
+installLocalChart :: ReconcileContext -> PlatformComponent -> Value -> IO (Either String ())
+installLocalChart ctx component values =
+  fmap void $
+    withCurrentScope ctx $
+      helmUpgradeInstall
+        (ctxHelmHome ctx)
+        (ctxKubeconfig ctx)
+        name
+        (componentNamespace component)
+        (ctxRepoRoot ctx </> "charts" </> name)
+        values
+        420
+ where
+  name = componentName component
+
+reconcileLocalRuntime
+  :: ReconcileContext -> PlatformComponent -> Workload.WorkloadModeDhall -> IO (Either String ())
+reconcileLocalRuntime ctx component mode = runExceptT $ do
+  edge <- except (localApplicationEdge ctx)
+  let name = componentName component
+      namespace = componentNamespace component
+      replicas = maybe 1 id (lookup component (ctxRuntimeReplicas ctx))
+  image <- ExceptT (publishScopedRuntimeImage ctx)
+  values <-
+    except
+      ( valuesForLocalRuntime
+          replicas
+          mode
+          edge
+          managementNamespace
+          (componentNamespace PlatformRedis)
+          image
+      )
+  ExceptT (installLocalChart ctx component values)
+  ExceptT (rollout ctx namespace ("deployment/" ++ name))
+  checkRuntimeReplicaCount ctx namespace name replicas
+
+checkRuntimeReplicaCount :: ReconcileContext -> String -> String -> Natural -> ExceptT String IO ()
+checkRuntimeReplicaCount ctx namespace name desired = do
+  readOwned ["get", "deployment", name] (verifyFixedReplicaDeployment namespace name desired)
+  readOwned ["get", "hpa"] (parseEither (withObject "local autoscalers" autoscalers))
+ where
+  readOwned args decoder = do
+    readBack <-
+      liftIO (runPlatformKubectl ctx 30 (args ++ ["-n", namespace, "-o", "json"]) ByteString.empty)
+    except $ case readBack of
+      Right (0, output, _) -> eitherDecodeStrict (BS8.pack output) >>= decoder
+      _ -> Left ("The selected " ++ name ++ " replica allocation is unobservable.")
+  autoscalers value = do
+    items <- value .: "items" :: Parser [Value]
+    targeted <- traverse (withObject "local autoscaler" targetsDeployment) items
+    if or targeted then fail "An autoscaler targets the fixed local Deployment." else pure ()
+  targetsDeployment item = do
+    spec <- item .: "spec"
+    target <- spec .: "scaleTargetRef"
+    kind <- target .: "kind"
+    workload <- target .: "name"
+    pure (kind == ("Deployment" :: String) && workload == name)
+
+verifyFixedReplicaDeployment :: String -> String -> Natural -> Value -> Either String ()
+verifyFixedReplicaDeployment namespace name desired =
+  parseEither $ withObject "local workload Deployment" $ \deployment -> do
+    metadata <- deployment .: "metadata"
+    uid <- metadata .: "uid" :: Parser Text.Text
+    deleting <- metadata .:? "deletionTimestamp" :: Parser (Maybe Text.Text)
+    observedNamespace <- metadata .: "namespace"
+    observedName <- metadata .: "name"
+    generation <- metadata .: "generation" :: Parser Natural
+    unless
+      ( observedNamespace == namespace
+          && observedName == name
+          && not (Text.null uid)
+          && deleting == Nothing
+          && generation > 0
+      )
+      (fail "The local Deployment identity did not match the selected workload.")
+    spec <- deployment .: "spec"
+    status <- deployment .: "status"
+    recorded <- spec .: "replicas"
+    observed <- status .: "observedGeneration"
+    counts <- traverse (status .:) ["replicas", "updatedReplicas", "readyReplicas", "availableReplicas"]
+    unless
+      (desired > 0 && recorded == desired && observed == generation && all (== desired) counts)
+      (fail "The selected fixed replica count has not reached the observed Deployment generation.")
+
+reconcileLocalVscode :: ReconcileContext -> IO (Either String ())
+reconcileLocalVscode ctx = runExceptT $ do
+  edge <- except (localApplicationEdge ctx)
+  let component = PlatformVscode
+      namespace = componentNamespace component
+  (size, values) <-
+    except
+      (valuesForLocalVscode edge managementNamespace retainedStorageClass applicationVscodeVolumeName)
+  ExceptT (publishComponentImages ctx component)
+  ExceptT (apply ctx "retained VS Code workspace" (applicationVscodeRetainedVolume size))
+  ExceptT (installLocalChart ctx component values)
+  ExceptT (rollout ctx namespace "statefulset/vscode")
+
+localApplicationEdge :: ReconcileContext -> Either String LocalApplicationEdge
+localApplicationEdge ctx = do
+  (_, https) <- maybe (Left "the workload requires selected kind ingress") Right (ctxKindIngress ctx)
+  pure
+    LocalApplicationEdge
+      { localApplicationPublicHost = kindEdgePublishedHost https
+      , localApplicationGatewayNamespace = componentNamespace PlatformEnvoyGateway
+      , localApplicationKeycloakNamespace = componentNamespace PlatformKeycloak
+      }
+
+reconcileApplicationMinio :: ReconcileContext -> IO (Either String ())
+reconcileApplicationMinio ctx = runExceptT $ do
+  let component = PlatformMinio
+      namespace = componentNamespace component
+  artifacts <-
+    ExceptT $
+      withCurrentScope ctx $
+        either (Left . show) Right
+          <$> ensureBootstrapSourceArtifactsWith
+            (BootstrapSourceEffects captureOnRuntime)
+            (ctxRepoRoot ctx)
+            BootstrapImageAmd64
+  image <- publishApplicationMinioImage ctx artifacts BootstrapMinioServer "minio-mirror"
+  gatewayAccess <-
+    if PlatformGateway `elem` ctxPlatformSelection ctx
+      then
+        Just . (,) (componentNamespace PlatformGateway)
+          <$> publishApplicationMinioImage ctx artifacts BootstrapMinioClient "mc-mirror"
+      else pure Nothing
+  (size, values) <-
+    except $
+      valuesForLocalMinio
+        image
+        gatewayAccess
+        managementNamespace
+        vaultTagged
+        retainedStorageClass
+        applicationMinioVolumeName
+  ExceptT (apply ctx "retained application MinIO volume" (applicationMinioRetainedVolume size))
+  ExceptT (installLocalChart ctx component values)
+  ExceptT (rollout ctx namespace "statefulset/minio")
+  case gatewayAccess of
+    Nothing -> pure ()
+    Just _ -> ExceptT (observeApplicationMinioGatewayAccess ctx)
+ where
+  captureOnRuntime limits process =
+    captureSubprocessBounded limits $
+      if subprocessPath process == "docker"
+        then
+          process
+            { subprocessPath = "/usr/bin/docker"
+            , subprocessArguments = ["--host", "unix://" ++ ctxDockerSocket ctx] ++ subprocessArguments process
+            }
+        else process
+
+observeApplicationMinioGatewayAccess :: ReconcileContext -> IO (Either String ())
+observeApplicationMinioGatewayAccess ctx = runExceptT $ do
+  job <- readResource ["get", "job", jobName]
+  uid <- except (parseEither jobIdentity job)
+  pods <- readResource ["get", "pods", "-l", "batch.kubernetes.io/job-name=" ++ jobName]
+  except (parseEither (readBack uid) pods)
+ where
+  namespace = componentNamespace PlatformMinio
+  jobName = "application-minio-gateway-bootstrap"
+  readResource args = do
+    observed <-
+      liftIO (runPlatformKubectl ctx 30 (args ++ ["-n", namespace, "-o", "json"]) ByteString.empty)
+    except $ case observed of
+      Right (0, output, _) -> eitherDecodeStrict (BS8.pack output)
+      _ -> Left "the selected application MinIO bootstrap observation is unavailable"
+  jobIdentity = withObject "MinIO bootstrap Job" $ \job -> do
+    metadata <- job .: "metadata"
+    status <- job .: "status"
+    claimed <- withObject "MinIO bootstrap status" (.: "succeeded") status
+    unless (claimed == (1 :: Int)) (fail "the MinIO bootstrap Job did not confirm completion")
+    withObject "MinIO bootstrap identity" (.: "uid") metadata :: Parser Text.Text
+  readBack :: Text.Text -> Value -> Parser ()
+  readBack uid = withObject "MinIO bootstrap Pods" $ \listing -> do
+    items <- listing .: "items" :: Parser [Value]
+    replies <- concat <$> traverse (podReply uid) items
+    case replies of
+      [message] -> do
+        account <- either fail pure (eitherDecodeStrict (BS8.pack message))
+        withObject "MinIO Gateway user" confirmAccount account
+      _ -> fail "expected one completed MinIO bootstrap container under the selected Job"
+  podReply uid = withObject "MinIO bootstrap Pod" $ \pod -> do
+    metadata <- pod .: "metadata"
+    owners <- withObject "MinIO bootstrap Pod identity" (.: "ownerReferences") metadata
+    owned <- traverse (withObject "MinIO bootstrap Pod owner" (.: "uid")) owners
+    unless (owned == [uid]) (fail "the MinIO bootstrap Pod belongs to a different Job")
+    status <- pod .: "status"
+    containers <-
+      withObject "MinIO bootstrap Pod status" (\fields -> fields .:? "containerStatuses" .!= []) status
+    concat <$> traverse containerReply containers
+  containerReply = withObject "MinIO bootstrap container" $ \container -> do
+    name <- container .: "name"
+    state <- container .: "state"
+    terminated <- withObject "MinIO bootstrap container state" (.:? "terminated") state
+    case (name :: String, terminated) of
+      ("apply-gateway-access", Just result) ->
+        withObject
+          "MinIO bootstrap container exit"
+          ( \fields -> do
+              exit <- fields .: "exitCode"
+              if exit == (0 :: Int) then (: []) <$> fields .: "message" else pure []
+          )
+          result
+      _ -> pure []
+  confirmAccount account = do
+    status <- account .: "status"
+    user <- account .: "accessKey"
+    state <- account .: "userStatus"
+    policy <- account .: "policyName"
+    groups <- account .:? "memberOf" .!= ([] :: [Value])
+    unless
+      ( status == ("success" :: String)
+          && user == ("prodbox-gateway" :: String)
+          && state == ("enabled" :: String)
+          && policy == ("prodbox-gateway-policy" :: String)
+          && null groups
+      )
+      (fail "the Gateway user does not have the exact application object policy")
+
+publishApplicationMinioImage
+  :: ReconcileContext
+  -> [BootstrapSourceArtifact]
+  -> BootstrapImageComponent
+  -> String
+  -> ExceptT String IO String
+publishApplicationMinioImage ctx artifacts component mirror = do
+  let tag = bootstrapImageTag component
+      exactSource = "docker.io/" <> bootstrapImageRepository component <> ":" <> tag
+      repository = "/prodbox/" ++ mirror ++ ":" ++ Text.unpack tag
+      hostPort = ctxRegistryHostPort ctx
+      hostReference = "127.0.0.1:" ++ show hostPort ++ repository
+  imageId <- case filter ((== exactSource) . bootstrapSourceArtifactReference) artifacts of
+    [source] -> pure (Text.unpack (bootstrapSourceArtifactIdentity source))
+    _ -> throwE ("the pinned MinIO image was not uniquely observed for " ++ mirror)
+  published <- liftIO (publishImage (docker ctx) imageId hostReference)
+  unless (serviceStepOk published) $
+    throwE ("publishing the application MinIO image failed " ++ serviceStepDetail published)
+  observed <- liftIO (verifyPublishedPlatformImage hostPort hostReference imageId)
+  either (throwE . show) pure observed
+  pure ("127.0.0.1:" ++ show platformRegistryNodePort ++ repository)
+
+publishScopedRuntimeImage :: ReconcileContext -> IO (Either String String)
+publishScopedRuntimeImage ctx = runExceptT $ do
+  reference <- liftIO runtimeImageTag
+  tag <-
+    maybe
+      (throwE "the compiled runtime image reference has an unexpected repository")
+      pure
+      (stripPrefix (runtimeImageTargetReference platformRegistryNodePort "") reference)
+  ExceptT
+    (withCurrentScope ctx (ensureHostRuntimeImage (ctxDockerSocket ctx) (ctxScopeRoot ctx) reference))
+  inspected <-
+    ExceptT $
+      docker ctx 45 ["image", "inspect", "--format", "{{.Id}}", reference] ByteString.empty
+  imageId <- except $ case inspected of
+    (0, out, _) -> case lines out of
+      [value] | isCanonicalSha256Digest value -> Right value
+      _ -> Left "the generated runtime image address is unconfirmed"
+    _ -> Left "the generated runtime image is unobservable"
+  let port = ctxRegistryHostPort ctx
+  published <- ExceptT (publishRuntimeImage (docker ctx) port imageId tag)
+  observed <-
+    liftIO $
+      verifyPublishedPlatformImage port (runtimeImageTargetReference port tag) imageId
+  case observed of
+    Left failure -> throwE ("the generated runtime image was not confirmed " ++ show failure)
+    Right () -> pure (runtimeImageNodeReference (publishedManifestDigest published))
+
 sleepSeconds :: Int -> IO ()
 sleepSeconds seconds = do
   _ <-
@@ -278,43 +867,49 @@ sleepSeconds seconds = do
 -- | Reconcile a selection in dependency order, stopping at the first failure and
 -- naming it. A component outside the selection is neither created nor touched.
 reconcileSelection
-  :: ReconcileContext -> [PlatformComponent] -> IO (Either (PlatformComponent, String) ())
-reconcileSelection ctx selected = go (dependencyOrder selected)
+  :: ReconcileContext -> [PlatformComponent] -> IO (Either PlatformReconcileFailure ())
+reconcileSelection ctx selected = case validateComponentSelection selected of
+  Left failure -> pure (Left (PlatformSelectionRefused failure))
+  Right () -> go (dependencyOrder selected)
  where
   go [] = pure (Right ())
   go (component : rest) = do
-    result <- reconcileComponent ctx component
+    result <- reconcileComponent (ctx {ctxPlatformSelection = selected}) component
     case result of
-      Left failure -> pure (Left (component, failure))
+      Left failure -> pure (Left (PlatformComponentFailed component failure))
       Right () -> go rest
 
--- | Keycloak and what it stands on: its namespace, a PostgreSQL cluster on the
--- retained volumes (data directories owned by PostgreSQL's uid first), an
--- administrator Secret created once with a random password and kept thereafter,
--- then Keycloak itself reading the operator's user Secret for its database.
+-- | Keycloak and its Percona PostgreSQL cluster on retained volumes. The
+-- selected kind chart resolves its application credentials through Vault.
 reconcileKeycloak :: ReconcileContext -> PlatformComponent -> IO (Either String ())
-reconcileKeycloak ctx component =
-  sequenceEffects
-    [ publishComponentImages ctx PlatformPostgresOperator
-    , publishComponentImages ctx component
-    , apply ctx "keycloak namespace" (namespaceManifest namespace)
-    , apply ctx "postgres volumes" postgresRetainedVolumes
-    , ownDirectory "own-data" "/var/lib/prodbox/postgres/data"
-    , ownDirectory "own-repo" "/var/lib/prodbox/postgres/repo"
-    , apply ctx "postgres cluster" (postgresRetainedClusterManifest namespace databaseName)
-    , waitClusterReady (90 :: Int)
-    , ensureAdminSecret
-    , apply ctx "keycloak" (keycloakManifest namespace ("kc-pguser-" ++ databaseName) adminSecret)
-    , rollout ctx namespace "deployment/keycloak"
-    ]
+reconcileKeycloak ctx component = runExceptT $ do
+  edge <- except (localApplicationEdge ctx)
+  values <-
+    except $
+      valuesForLocalKeycloak
+        (localApplicationPublicHost edge)
+        (localApplicationGatewayNamespace edge)
+        managementNamespace
+        databaseName
+  ExceptT $
+    sequenceEffects
+      [ publishComponentImages ctx PlatformPostgresOperator
+      , publishComponentImages ctx component
+      , apply ctx "postgres volumes" postgresRetainedVolumes
+      , ownDirectory "own-data" "/var/lib/prodbox/postgres/data"
+      , ownDirectory "own-repo" "/var/lib/prodbox/postgres/repo"
+      , apply ctx "postgres cluster" (postgresRetainedClusterManifest namespace databaseName)
+      , waitClusterReady (90 :: Int)
+      , installLocalChart ctx component values
+      , rollout ctx namespace "deployment/keycloak"
+      ]
  where
   namespace = componentNamespace component
   databaseName = "kc"
-  adminSecret = "kc-admin"
   databaseImage = "127.0.0.1:30080/prodbox/percona-distribution-postgresql-mirror:17.9-1"
   ownDirectory name path = do
     _ <-
-      kubectl
+      runPlatformKubectl
         ctx
         60
         ["--namespace", namespace, "delete", "pod", name, "--ignore-not-found=true", "--wait=true"]
@@ -324,7 +919,7 @@ reconcileKeycloak ctx component =
       Left failure -> pure (Left failure)
       Right () ->
         step ("wait " ++ name)
-          <$> kubectl
+          <$> runPlatformKubectl
             ctx
             180
             [ "--namespace"
@@ -337,7 +932,7 @@ reconcileKeycloak ctx component =
             ByteString.empty
   waitClusterReady attempts = do
     state <-
-      kubectl
+      runPlatformKubectl
         ctx
         60
         [ "--namespace"
@@ -354,66 +949,3 @@ reconcileKeycloak ctx component =
       _
         | attempts <= 1 -> pure (Left "the PostgreSQL cluster did not become ready")
         | otherwise -> sleepSeconds 5 >> waitClusterReady (attempts - 1)
-  -- The password is kept in a private file of the retained scope root, created
-  -- once, so a recreated node gets the same administrator password the retained
-  -- database already holds. The Secret is applied from standard input, never argv.
-  ensureAdminSecret = do
-    password <- retainedPassword (ctxScopeRoot ctx </> "keycloak-admin-password")
-    case password of
-      Left failure -> pure (Left failure)
-      Right value ->
-        apply
-          ctx
-          "administrator Secret"
-          ( BS8.pack
-              ( unlines
-                  [ "apiVersion: v1"
-                  , "kind: Secret"
-                  , "metadata: {name: " ++ adminSecret ++ ", namespace: " ++ namespace ++ "}"
-                  , "stringData: {username: admin, password: " ++ value ++ "}"
-                  ]
-              )
-          )
-
--- | The password stored at @path@; created with 24 random bytes (hexadecimal) and
--- mode 0600 when the file does not exist yet. An unreadable or malformed file is
--- an error, never a reason to generate a different password.
-retainedPassword :: FilePath -> IO (Either String String)
-retainedPassword path = do
-  present <- doesFileExist path
-  if present
-    then do
-      content <- try (readFileStrictString path) :: IO (Either IOException String)
-      pure $ case content of
-        Right text
-          | length (trim text) == 48 && all (`elem` ("0123456789abcdef" :: String)) (trim text) ->
-              Right (trim text)
-        Right _ -> Left (path ++ " does not hold a 48-digit hexadecimal password")
-        Left failure -> Left ("cannot read " ++ path ++ ": " ++ show failure)
-    else do
-      password <- randomPassword
-      written <- try (createPrivate password) :: IO (Either IOException ())
-      pure
-        ( either
-            (\failure -> Left ("cannot create " ++ path ++ ": " ++ show failure))
-            (const (Right password))
-            written
-        )
- where
-  trim = filter (`notElem` ("\n\r " :: String))
-  createPrivate password = do
-    writeFile path ""
-    setFileMode path 0o600
-    writeFile path (password ++ "\n")
-  readFileStrictString file = do
-    bytes <- ByteString.readFile file
-    pure (BS8.unpack bytes)
-
--- | 24 random bytes as hexadecimal, from the kernel's random source.
-randomPassword :: IO String
-randomPassword = do
-  bytes <- withBinaryFile "/dev/urandom" ReadMode (\handle -> ByteString.hGet handle 24)
-  pure (concatMap hexByte (ByteString.unpack bytes))
- where
-  hexByte byte = [digits !! fromIntegral (byte `div` 16), digits !! fromIntegral (byte `mod` 16)]
-  digits = "0123456789abcdef"

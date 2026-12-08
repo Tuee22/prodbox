@@ -45,6 +45,7 @@ import Prodbox.CLI.Command
   , OperationCommand (..)
   , PerRunPruneTarget (..)
   , PlanOptions (..)
+  , ScopedAwsQuotaCommand (..)
   , ServicesCommand (..)
   , TestCommand (..)
   , TestScope (..)
@@ -79,7 +80,11 @@ import Prodbox.Lifecycle.AdminAction.Runner
 import Prodbox.Lifecycle.Authority.AdminAction
   ( AdminAction (..)
   )
+import Prodbox.Lifecycle.Authority.LocalPlatformOperation
+  ( LocalRemovalTarget (RemoveLocalRedis, RemoveLocalWebsocket)
+  )
 import Prodbox.Lifecycle.AwsRemedy (awsStackCliName)
+import Prodbox.Lifecycle.StorageCanary (storageCanaryActionText)
 import Prodbox.Native
   ( commandPrerequisites
   , nativeRuntimeCommand
@@ -98,6 +103,13 @@ parserSuite =
       "every leaf example roundtrips to its registered command path"
       leafParserRoundtripProperty
     mapM_ happyCase (collectLeafExamples commandRegistry)
+    it "requires confirmation for storage-canary deletion" $
+      parseArgs ["admin", "aws", "stack", "storage-canary", "delete"] `shouldSatisfy` isLeft
+    it "requires both a valid digest and confirmation for storage-canary recovery" $ do
+      let apply = ["admin", "aws", "recovery", "apply", "storage-canary"]
+      parseArgs (apply ++ ["--yes"]) `shouldSatisfy` isLeft
+      parseArgs (apply ++ ["--plan-digest", replicate 64 'a']) `shouldSatisfy` isLeft
+      parseArgs (apply ++ ["--yes", "--plan-digest", replicate 64 'A']) `shouldSatisfy` isLeft
     it "ordinary deletion and local control reject the cascade flag" $
       [ commandPath
       | (commandPath, exampleSpec) <- collectLeafExamples commandRegistry
@@ -107,9 +119,39 @@ parserSuite =
         `shouldBe` []
     mapM_ unhappyCase (collectLeafExamples commandRegistry)
     mapM_ forbiddenCase forbiddenArgvCases
+    it "rejects the retired direct AWS IAM suite" $
+      parseArgs ["test", "integration", "aws-iam"] `shouldSatisfy` isLeft
+    it "rejects the retired VPC canary suite" $
+      parseArgs ["test", "integration", "aws-lifecycle-canary"] `shouldSatisfy` isLeft
+    it "rejects the retired integrated interrupted-create surface" $
+      parseArgs ["test", "integration", "create-interrupted"] `shouldSatisfy` isLeft
     it "preserves the explicit global configuration selection" $
       parseArgs ["--config", "/tmp/run.dhall", "config", "validate"]
         `shouldBe` Right (Options False (Just "/tmp/run.dhall") (RunNative (NativeConfig ConfigValidate)))
+    it "requires the explicit supported local platform target" $ do
+      parseArgs ["reconcile"] `shouldSatisfy` isLeft
+      parseArgs ["reconcile", "--target", "aws"] `shouldSatisfy` isLeft
+      parseArgs ["reconcile", "--target", "local", "--config", "/tmp/run.dhall"]
+        `shouldBe` Right (Options False (Just "/tmp/run.dhall") RunLocalPlatformReconcile)
+    it "requires confirmation and the supported component for local removal" $ do
+      let standard = ["admin", "services", "delete"]
+      parseArgs (standard ++ ["redis"]) `shouldSatisfy` isLeft
+      parseArgs (standard ++ ["registry", "--yes"]) `shouldSatisfy` isLeft
+      parseArgs ["services", "delete", "redis", "--yes"] `shouldSatisfy` isLeft
+      parseArgs (standard ++ ["redis", "--yes", "--config", "/tmp/run.dhall"])
+        `shouldBe` Right
+          (Options False (Just "/tmp/run.dhall") (RunServices (DeleteSelectedComponent RemoveLocalRedis)))
+      parseArgs (standard ++ ["websocket", "--yes", "--config", "/tmp/run.dhall"])
+        `shouldBe` Right
+          (Options False (Just "/tmp/run.dhall") (RunServices (DeleteSelectedComponent RemoveLocalWebsocket)))
+    it "allows the exact restart operation only on the maintenance Registry command" $ do
+      let operation = "local-platform:operator/cli:2"
+          standard = ["admin", "services", "restart"]
+      parseArgs (standard ++ ["redis"]) `shouldSatisfy` isLeft
+      parseArgs ["services", "restart", "registry"] `shouldSatisfy` isLeft
+      parseArgs (standard ++ ["registry", "--operation-id", operation, "--config", "/tmp/run.dhall"])
+        `shouldBe` Right
+          (Options False (Just "/tmp/run.dhall") (RunServices (RestartSelectedRegistry (Just operation))))
     it "retains the explicit Docker socket on the fresh Phase 1 command" $
       parseArgs ["test", "run", "phase-01", "--runtime-socket", "/tmp/clean/docker.sock"]
         `shouldBe` Right
@@ -217,7 +259,8 @@ parserSuite =
       nativeRuntimeCommand gatewayStatus `shouldSatisfy` isNothing
     it "parses every closed Admin Action runner action and its exact immutable metadata" $ do
       mapM_
-        (\(token, expected) -> parsedAdminAction token `shouldBe` Right expected)
+        ( \(token, expected) -> parsedAdminAction token `shouldBe` Right (expected, expected == ReconcileQuota)
+        )
         [ ("destroy-aws-ses", DestroyAwsSes)
         , ("migrate-legacy-backend", MigrateLegacyBackend)
         , ("reconcile-quota", ReconcileQuota)
@@ -271,8 +314,12 @@ leafParserRoundtripProperty =
  where
   roundtrips (commandPath, exampleSpec) =
     case parseArgs (exampleCommand exampleSpec) of
-      Right options -> commandPathOfRequest (optRequest options) == commandPath
+      Right options -> commandPathOfRequest (optRequest options) == serviceDiagnosticPath commandPath
       Left _ -> False
+  serviceDiagnosticPath ["admin", "services", action]
+    | action `elem` ["list", "status", "logs"] = ["services", action]
+  serviceDiagnosticPath ["admin", "services", "reconcile"] = ["reconcile"]
+  serviceDiagnosticPath commandPath = commandPath
 
 collectLeafExamples :: CommandSpec -> [([String], Example)]
 collectLeafExamples = go []
@@ -332,7 +379,7 @@ parsedTargetWorkerSchema schemaToken = do
         ) -> Right (targetSecretWorkerExpectedSchema options)
     _ -> Left "expected parsed Target worker command"
 
-parsedAdminAction :: String -> Either String AdminAction
+parsedAdminAction :: String -> Either String (AdminAction, Bool)
 parsedAdminAction token = do
   parsed <-
     parseArgs
@@ -354,26 +401,26 @@ parsedAdminAction token = do
       ]
   case optRequest parsed of
     RunNative
-      ( NativeAdminAction
-          ( AdminActionRun
-              AdminActionRunnerOptions
-                { adminActionRunnerExpectedAction = action
-                , adminActionRunnerOperationId = operationId
-                , adminActionRunnerDeadlineMicros = deadline
-                , adminActionRunnerPodNameFile = podNameFile
-                , adminActionRunnerPodUidFile = podUidFile
-                , adminActionRunnerServiceAccountTokenFile = tokenFile
-                }
-              (PlanOptions dryRun Nothing)
-            )
-        )
+      command@( NativeAdminAction
+                  ( AdminActionRun
+                      AdminActionRunnerOptions
+                        { adminActionRunnerExpectedAction = action
+                        , adminActionRunnerOperationId = operationId
+                        , adminActionRunnerDeadlineMicros = deadline
+                        , adminActionRunnerPodNameFile = podNameFile
+                        , adminActionRunnerPodUidFile = podUidFile
+                        , adminActionRunnerServiceAccountTokenFile = tokenFile
+                        }
+                      (PlanOptions dryRun Nothing)
+                    )
+                )
         | operationId == "admin-operation-1"
             && deadline == 123456
             && podNameFile == "/var/run/prodbox/pod/name"
             && podUidFile == "/var/run/prodbox/pod/uid"
             && tokenFile == "/var/run/secrets/prodbox-vault/token"
             && dryRun ->
-            Right action
+            Right (action, canRunWithoutRepoRoot command)
     _ -> Left "admin-action parser did not preserve its immutable metadata"
 
 isLeft :: Either left right -> Bool
@@ -399,6 +446,8 @@ commandPathOfRequest request =
     RunLifecycleStatus -> ["status"]
     RunPlanDelete -> ["plan", "delete"]
     RunPlanReconcile -> ["plan", "reconcile"]
+    RunLocalPlatformReconcile -> ["reconcile"]
+    RunDevGatewayConfig _ _ -> ["dev", "config", "gateway"]
     RunOperations operation ->
       "operations" : case operation of
         ListOperations -> ["list"]
@@ -410,9 +459,25 @@ commandPathOfRequest request =
     RunAwsCredentials ReconcileAwsCredentials -> ["admin", "aws", "credentials", "reconcile"]
     RunAwsCredentials RevokeAwsCredentials -> ["admin", "aws", "credentials", "revoke"]
     RunAwsCredentials PrivilegesAwsCredentials -> ["admin", "aws", "credentials", "privileges"]
-    RunServices ListServices -> ["admin", "services", "list"]
-    RunServices ObserveServices -> ["admin", "services", "status"]
-    RunServices (ServicesLogs _ _) -> ["admin", "services", "logs"]
+    RunAwsCredentials ExerciseAwsCredentials -> ["admin", "aws", "credentials", "privileges"]
+    RunAwsCredentials InspectAwsCredentialPolicy -> ["admin", "aws", "credentials", "policy"]
+    RunScopedAwsQuota action ->
+      [ "admin"
+      , "aws"
+      , "quotas"
+      , case action of
+          CheckScopedAwsQuota -> "check"
+          RequestScopedAwsQuota {} -> "request"
+          ObserveScopedAwsQuotaRequests -> "status"
+      ]
+    RunStorageCanary action -> ["admin", "aws", "stack", "storage-canary", Text.unpack (storageCanaryActionText action)]
+    RunStorageCanaryRecoveryPlan -> ["admin", "aws", "recovery", "plan", "storage-canary"]
+    RunStorageCanaryRecoveryApply _ -> ["admin", "aws", "recovery", "apply", "storage-canary"]
+    RunServices ListServices -> ["services", "list"]
+    RunServices ObserveServices -> ["services", "status"]
+    RunServices (ServicesLogs _ _) -> ["services", "logs"]
+    RunServices DeleteSelectedComponent {} -> ["admin", "services", "delete"]
+    RunServices (RestartSelectedRegistry _) -> ["admin", "services", "restart"]
     RunScopedVaultPki action ->
       [ "admin"
       , "vault"
@@ -464,9 +529,6 @@ commandPathOfRequest request =
         NativeAws awsCommand ->
           "aws"
             : case awsCommand of
-              AwsPolicy _ -> ["policy"]
-              AwsCheckQuotas -> ["quotas", "check"]
-              AwsRequestQuotas _ -> ["quotas", "request"]
               AwsReapTestEbs _ -> ["ebs", "reap-test"]
               AwsAudit _ _ -> ["audit"]
         NativeBootstrapBroker brokerCommand ->
@@ -493,8 +555,8 @@ commandPathOfRequest request =
         NativeConfig configCommand ->
           "config"
             : case configCommand of
-              ConfigSetup _ -> ["setup"]
-              ConfigSetupFreshTest _ -> ["setup"]
+              ConfigSetup {} -> ["setup"]
+              ConfigSetupFreshTest {} -> ["setup"]
               ConfigShow -> ["show"]
               ConfigValidate -> ["validate"]
               ConfigSchema -> ["schema"]
@@ -592,11 +654,9 @@ commandPathOfRequest request =
                   : case integrationSuite of
                     IntegrationAll -> ["all"]
                     IntegrationCli -> ["cli"]
-                    IntegrationAwsIam -> ["aws-iam"]
                     IntegrationDnsAws -> ["dns-aws"]
                     IntegrationAwsEks -> ["aws-eks"]
                     IntegrationAwsLifecycle -> ["aws-lifecycle"]
-                    IntegrationAwsLifecycleCanary -> ["aws-lifecycle-canary"]
                     IntegrationEnv -> ["env"]
                     IntegrationGatewayDaemon -> ["gateway-daemon"]
                     IntegrationGatewayPods -> ["gateway-pods"]

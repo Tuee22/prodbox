@@ -32,6 +32,7 @@ module Prodbox.Lifecycle.CredentialProvisioner.JointIamDisposition
     -- * Authorization
   , JointIamDispositionAuthorization
   , mkJointIamDispositionAuthorization
+  , mkJointIamDispositionAuthorizationFor
   , jointIamDispositionClass
   , jointIamDispositionPrincipal
   , jointIamDispositionPolicyName
@@ -60,7 +61,9 @@ import Data.Text.Encoding qualified as TextEncoding
 import Prodbox.Aws.SigV4 (hexSha256)
 import Prodbox.Lifecycle.CredentialProvisioner.OperatorMaterial
   ( AwsCredentialClass
+  , AwsCredentialDescriptor
   , awsCredentialDescriptor
+  , awsCredentialDescriptorClass
   , awsCredentialDescriptorPolicy
   , awsCredentialDescriptorPrincipal
   )
@@ -114,8 +117,17 @@ mkJointIamDispositionAuthorization
   -> Maybe Text
   -- ^ the assumed role this class owns, when it owns one
   -> Either JointIamDispositionError JointIamDispositionAuthorization
-mkJointIamDispositionAuthorization credentialClass role = do
-  let descriptor = awsCredentialDescriptor credentialClass
+mkJointIamDispositionAuthorization credentialClass =
+  mkJointIamDispositionAuthorizationFor (awsCredentialDescriptor credentialClass)
+
+-- | Use the already compiled descriptor when a registered class has an
+-- Authority-scoped principal.
+mkJointIamDispositionAuthorizationFor
+  :: AwsCredentialDescriptor
+  -> Maybe Text
+  -> Either JointIamDispositionError JointIamDispositionAuthorization
+mkJointIamDispositionAuthorizationFor descriptor role = do
+  let credentialClass = awsCredentialDescriptorClass descriptor
       principal = awsCredentialDescriptorPrincipal descriptor
       policyName = awsCredentialDescriptorPolicy descriptor
   if Text.null principal

@@ -24,6 +24,8 @@ module Prodbox.ControlPlane.AdmissionJournalMirror
   , observeJournalRemovalFence
   , recordJournalRemovalFence
   , withJournalCustodyLease
+  , retainLocalConfigCiphertext
+  , observeLocalConfigCiphertext
   , JournalInitialization (..)
   , observeJournalInitialization
   , renderMirror
@@ -36,6 +38,7 @@ import Control.Monad (guard)
 import Data.Aeson ((.:), (.=))
 import Data.Aeson qualified as Aeson
 import Data.Aeson.Types qualified as AesonTypes
+import Data.Bifunctor qualified as Bifunctor
 import Data.ByteString qualified as ByteString
 import Data.ByteString.Char8 qualified as Char8
 import Data.ByteString.Lazy qualified as LazyByteString
@@ -46,20 +49,41 @@ import Foreign.C.Error (throwErrnoIfMinus1_)
 import Foreign.C.String (CString, withCString)
 import Foreign.C.Types (CInt (..))
 import Prodbox.Aws.SigV4 (hexSha256)
+import Prodbox.Config.RetainedArtifacts (isCanonicalSha256Digest)
 import Prodbox.Control.KindLease (KindLeaseOutcome (KindLeaseCompleted), withLockedKindScope)
 import Prodbox.ControlPlane.AuthorityAdmissionEndpoint
   ( AuthorityAdmissionRepository (..)
   , AuthorityAdmissionSnapshot (..)
   )
-import Prodbox.Lifecycle.AdmissionHistory (JournalObservation (..), OperationState (..))
+import Prodbox.Lifecycle.AdmissionHistory
+  ( JournalObservation (..)
+  , OperationState (..)
+  , awsRetirementJournalOperation
+  )
 import Prodbox.Lifecycle.AdmissionLedgerProjection
   ( ledgerJournalObservation
+  , ledgerOperationName
   , providerCredentialOperations
   )
 import Prodbox.Lifecycle.Authority.Admission
   ( AuthorityAdmissionAggregate
+  , authorityAggregateAdmission
+  , authorityAggregateBackupRetirement
+  , authorityAggregateLocalPlatform
+  , authorityAggregatePhase04AwsRetired
   , authorityAggregateProviderCredentialRecoveryView
   , authorityAggregateSubmissionLedger
+  )
+import Prodbox.Lifecycle.Authority.BackupRetirement
+  ( backupGenesisJournalOperation
+  , backupRetirementBinding
+  , backupRetirementComplete
+  , backupRetirementOperationId
+  )
+import Prodbox.Lifecycle.Authority.Config (ConfigReference (..))
+import Prodbox.Lifecycle.Authority.Genesis (AuthorityAdmissionState (..))
+import Prodbox.Lifecycle.Authority.LocalPlatformOperation
+  ( LocalPlatformJournal (LocalPlatformPending)
   )
 import Prodbox.Lifecycle.Authority.Operation
   ( OperationRecord
@@ -314,6 +338,64 @@ createJournalMember directory name bytes = do
           pure True
   pure (either (const False) id (created :: Either IOException Bool))
 
+-- | Local application configuration is replicated outside MinIO in the
+-- journal's protected custody. This covers object loss and node replacement.
+retainLocalConfigCiphertext
+  :: FilePath -> ConfigReference -> ByteString.ByteString -> IO (Either Text ())
+retainLocalConfigCiphertext custody reference ciphertext =
+  case localConfigMember reference of
+    Left failure -> pure (Left failure)
+    Right name
+      | ByteString.null ciphertext
+          || ByteString.length ciphertext > localConfigCiphertextLimit
+          || not (localConfigDigestMatches reference ciphertext) ->
+          pure (Left "invalid local config ciphertext")
+      | otherwise -> do
+          retained <- withJournalCustodyLease custody $ \held stable -> do
+            current <- stable
+            if current
+              then do
+                existing <- readJournalMember held name localConfigCiphertextLimit
+                case existing of
+                  JournalMemberMissing -> do
+                    _ <- createJournalMember held name ciphertext
+                    pure ()
+                  _ -> pure ()
+                confirmed <- readJournalMember held name localConfigCiphertextLimit
+                pure $
+                  if confirmed == JournalMemberRead ciphertext
+                    then Right ()
+                    else Left "local config ciphertext publication could not be confirmed"
+              else pure (Left "the local config custody changed")
+          pure (maybe (Left "local config custody is unavailable") id retained)
+
+observeLocalConfigCiphertext
+  :: FilePath -> ConfigReference -> IO (Either Text (Maybe ByteString.ByteString))
+observeLocalConfigCiphertext custody reference = case localConfigMember reference of
+  Left failure -> pure (Left failure)
+  Right name -> do
+    observed <- withJournalCustodyLease custody $ \held _ ->
+      readJournalMember held name localConfigCiphertextLimit
+    pure $ case observed of
+      Just JournalMemberMissing -> Right Nothing
+      Just (JournalMemberRead bytes)
+        | localConfigDigestMatches reference bytes -> Right (Just bytes)
+        | otherwise -> Left "local config ciphertext commitment mismatch"
+      _ -> Left "local config custody is unavailable"
+
+localConfigCiphertextLimit :: Int
+localConfigCiphertextLimit = 8 * 1024 * 1024
+
+localConfigMember :: ConfigReference -> Either Text FilePath
+localConfigMember (ConfigReference digest)
+  | isCanonicalSha256Digest ("sha256:" ++ Text.unpack digest) =
+      Right ("config-" ++ Text.unpack digest ++ ".ciphertext")
+  | otherwise = Left "invalid local config reference"
+
+localConfigDigestMatches :: ConfigReference -> ByteString.ByteString -> Bool
+localConfigDigestMatches (ConfigReference digest) ciphertext =
+  hexSha256 ciphertext == Text.encodeUtf8 digest
+
 mirrorCommitmentName :: FilePath
 mirrorCommitmentName = "admission.sha256"
 
@@ -440,13 +522,30 @@ initialiseBoundGenesis directory custody held stable repository = do
     GenesisComplete _ -> checkExisting
     GenesisUnconfirmed -> pure (Left "the Authority journal initialization is unobservable")
  where
-  checkExisting =
-    initialiseMirrorWith
-      directory
-      (observeRetainedJournalMirror directory custody)
-      (pure False)
-      (writeRetainedMirror directory custody)
-      repository
+  checkExisting = do
+    current <- readAuthorityAdmission repository
+    retained <- observeRetainedJournalMirror directory custody
+    case (current, retained) of
+      (Right snapshot, JournalRead operations)
+        | let aggregate = authorityAdmissionSnapshotState snapshot
+        , operations == admissionOperationsBeforeBackupGenesis aggregate
+        , operations /= admissionOperations aggregate ->
+            fmap (Bifunctor.first Text.unpack) $
+              commitRetainedAdmission
+                directory
+                custody
+                held
+                stable
+                repository
+                (authorityAdmissionRevision snapshot)
+                aggregate
+      _ ->
+        initialiseMirrorWith
+          directory
+          (observeRetainedJournalMirror directory custody)
+          (pure False)
+          (writeRetainedMirror directory custody)
+          repository
   armGenesis journal = do
     identifier <- genesisOperationId journal held
     observedStore <- readAuthorityAdmission repository
@@ -617,8 +716,35 @@ armedCommitLimit = 512
 
 admissionOperations :: AuthorityAdmissionAggregate -> [(Text, OperationState)]
 admissionOperations aggregate =
+  admissionOperationsBeforeBackupGenesis aggregate
+    ++ [(awsRetirementJournalOperation, OperationSettled) | authorityAggregatePhase04AwsRetired aggregate]
+    ++ case authorityAggregateAdmission aggregate of
+      GenesisFrozen -> []
+      EstablishingBackup _ ->
+        [
+          ( backupGenesisJournalOperation
+          , if maybe False backupRetirementComplete (authorityAggregateBackupRetirement aggregate)
+              then OperationSettled
+              else OperationUnresolved
+          )
+        ]
+      BackupEstablished {} -> [(backupGenesisJournalOperation, OperationSettled)]
+      BackupRepairFrozen {} -> [(backupGenesisJournalOperation, OperationUnresolved)]
+
+-- Existing mirrors have the same retained Provider and deletion entries.
+-- Migration is only permitted after comparing this exact predecessor.
+admissionOperationsBeforeBackupGenesis :: AuthorityAdmissionAggregate -> [(Text, OperationState)]
+admissionOperationsBeforeBackupGenesis aggregate =
   observedOperations (ledgerJournalObservation (authorityAggregateSubmissionLedger aggregate))
     ++ providerCredentialOperations (authorityAggregateProviderCredentialRecoveryView aggregate)
+    ++ [ ( backupRetirementOperationId (backupRetirementBinding progress)
+         , if backupRetirementComplete progress then OperationSettled else OperationUnresolved
+         )
+       | Just progress <- [authorityAggregateBackupRetirement aggregate]
+       ]
+    ++ [ (ledgerOperationName operation, OperationUnresolved)
+       | Just (LocalPlatformPending operation _ _) <- [authorityAggregateLocalPlatform aggregate]
+       ]
 
 admissionDigest :: AuthorityAdmissionAggregate -> ByteString.ByteString
 admissionDigest = hexSha256 . LazyByteString.toStrict . serialise

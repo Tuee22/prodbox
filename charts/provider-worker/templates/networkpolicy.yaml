@@ -50,10 +50,10 @@ spec:
     - to:
         - namespaceSelector:
             matchLabels:
-              kubernetes.io/metadata.name: vault
+              kubernetes.io/metadata.name: {{ .Values.vaultNetwork.namespace | quote }}
           podSelector:
             matchLabels:
-              app.kubernetes.io/name: prodbox-vault
+              {{ .Values.vaultNetwork.podLabelKey }}: {{ .Values.vaultNetwork.podLabelValue | quote }}
       ports:
         - protocol: TCP
           port: {{ .Values.ports.vault }}
@@ -73,3 +73,31 @@ spec:
       ports:
         - protocol: TCP
           port: {{ .Values.ports.publicHttps }}
+{{- if .Values.vaultNetwork.manageIngress }}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: vault-allow-provider-worker
+  namespace: {{ .Values.vaultNetwork.namespace | quote }}
+  labels:
+    {{- include "provider-worker.labels" . | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      {{ .Values.vaultNetwork.podLabelKey }}: {{ .Values.vaultNetwork.podLabelValue | quote }}
+  policyTypes:
+    - Ingress
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: {{ .Values.global.namespace | quote }}
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: prodbox-provider-worker
+              app.kubernetes.io/instance: {{ .Release.Name }}
+      ports:
+        - protocol: TCP
+          port: {{ .Values.ports.vault }}
+{{- end }}

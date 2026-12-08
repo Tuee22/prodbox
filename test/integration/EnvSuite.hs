@@ -24,10 +24,6 @@ import Prodbox.Capacity.Render qualified as CapacityRender
 import Prodbox.ControlPlane.RpcAdmissionBirthConfig
 import Prodbox.Lib.ChartPlatform (ResolvedCustomImage (..), valuesForLifecycleAuthorityWithRpcBirth)
 import Prodbox.Settings qualified as Settings
-import Prodbox.Settings.SecretRef
-  ( SecretRef (SecretRefVault)
-  , VaultSecretRef (..)
-  )
 import System.Directory
   ( createDirectoryIfMissing
   , doesFileExist
@@ -150,7 +146,8 @@ integrationEnvSuite = do
 
         exitCode `shouldBe` ExitSuccess
         stderrText `shouldBe` ""
-        stdoutText `shouldContain` "aws.access_key_id=Vault:secret/aws/lifecycle-provider#access_key_id"
+        stdoutText `shouldContain` ("aws.region=" ++ fixtureAwsRegion FixtureUsEast1)
+        stdoutText `shouldNotContain` "aws.access_key_id="
         stdoutText `shouldContain` "acme.email=****test"
         doesFileExist (tmpDir </> "prodbox-config.json") `shouldReturn` False
 
@@ -290,12 +287,7 @@ invalidResourceConfig =
 envFixtureConfig :: Settings.ConfigFile
 envFixtureConfig =
   syntheticConfigFile
-    { Settings.aws =
-        (Settings.aws syntheticConfigFile)
-          { Settings.awsCredentialSessionToken =
-              Just (envVaultRef (Text.pack "aws/lifecycle-provider") (Text.pack "session_token"))
-          , Settings.awsCredentialRegion = Text.pack (fixtureAwsRegion FixtureUsEast1)
-          }
+    { Settings.aws = Settings.AwsRegionSection (Text.pack (fixtureAwsRegion FixtureUsEast1))
     , Settings.route53 = Settings.Route53Section {Settings.zone_id = Text.pack "Z1234567890ABC"}
     , Settings.domain =
         (Settings.domain syntheticConfigFile)
@@ -306,12 +298,3 @@ envFixtureConfig =
           { Settings.email = Text.pack "test@example.test"
           }
     }
-
-envVaultRef :: Text -> Text -> SecretRef
-envVaultRef path field =
-  SecretRefVault
-    VaultSecretRef
-      { vaultSecretMount = Text.pack "secret"
-      , vaultSecretPath = path
-      , vaultSecretField = field
-      }

@@ -43,10 +43,10 @@ spec:
     - to:
         - namespaceSelector:
             matchLabels:
-              kubernetes.io/metadata.name: vault
+              kubernetes.io/metadata.name: {{ .Values.vault.namespace | quote }}
           podSelector:
             matchLabels:
-              app.kubernetes.io/name: prodbox-vault
+              {{ .Values.vault.podLabelName | quote }}: {{ .Values.vault.podLabelValue | quote }}
       ports:
         - protocol: TCP
           port: {{ .Values.ports.vault }}
@@ -59,6 +59,7 @@ spec:
           port: {{ .Values.ports.dns }}
         - protocol: TCP
           port: {{ .Values.ports.dns }}
+    {{- if not .Values.gateway.parentNamespace }}
     - to:
         - ipBlock:
             cidr: 0.0.0.0/0
@@ -71,6 +72,7 @@ spec:
       ports:
         - protocol: TCP
           port: {{ .Values.smtp.port }}
+    {{- end }}
 ---
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
@@ -90,10 +92,10 @@ spec:
     - to:
         - namespaceSelector:
             matchLabels:
-              kubernetes.io/metadata.name: vault
+              kubernetes.io/metadata.name: {{ .Values.vault.namespace | quote }}
           podSelector:
             matchLabels:
-              app.kubernetes.io/name: prodbox-vault
+              {{ .Values.vault.podLabelName | quote }}: {{ .Values.vault.podLabelValue | quote }}
       ports:
         - protocol: TCP
           port: {{ .Values.ports.vault }}

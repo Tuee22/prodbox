@@ -52,7 +52,7 @@ module Prodbox.Aws.Native.Wire
   )
 where
 
-import Control.Exception (SomeException, fromException, try)
+import Control.Exception (SomeAsyncException, SomeException, fromException, tryJust)
 import Data.Aeson qualified as Aeson
 import Data.Aeson.Key qualified as Key
 import Data.Aeson.KeyMap qualified as KeyMap
@@ -91,9 +91,9 @@ import Prodbox.Aws.SigV4
   )
 import Prodbox.Http.Client (sharedTlsManager)
 
--- | Whether an operation may be blindly retried after an unconfirmed transport
--- failure. Exactly one native op is 'Mutating' (@iam:CreateAccessKey@); all
--- others are 'Idempotent'.
+-- | Whether a lost transport response requires effect observation before a
+-- retry. Use 'Mutating' for operations that may allocate an identity, create
+-- a new version or otherwise change state on a repeated request.
 data Idempotency = Idempotent | Mutating
   deriving (Eq, Show)
 
@@ -364,9 +364,9 @@ httpSend = httpSendWithResponseByteLimit defaultNativeAwsResponseByteLimit
 -- client and signing APIs continue to consume the unchanged 'NativeAwsSender'.
 httpSendWithResponseByteLimit :: NativeAwsResponseByteLimit -> NativeAwsSender
 httpSendWithResponseByteLimit responseByteLimit request = do
-  parsed <- try (parseRequest (shrUrl request)) :: IO (Either SomeException Request)
+  parsed <- tryJust synchronousException (parseRequest (shrUrl request))
   case parsed of
-    Left ex -> pure (Left (TransportFailure (show ex) DefinitelyNotSent))
+    Left _ -> pure (Left (TransportFailure "invalid native AWS HTTP endpoint" DefinitelyNotSent))
     Right base -> do
       let prepared =
             base
@@ -375,7 +375,8 @@ httpSendWithResponseByteLimit responseByteLimit request = do
               , requestBody = RequestBodyBS (shrBody request)
               }
       outcome <-
-        try
+        tryJust
+          synchronousException
           ( withResponse prepared sharedTlsManager $ \response ->
               readBoundedNativeAwsHttpOutcome
                 responseByteLimit
@@ -383,10 +384,27 @@ httpSendWithResponseByteLimit responseByteLimit request = do
                 (responseHeaders response)
                 (responseBody response)
           )
-          :: IO (Either SomeException (Either TransportFailure HttpOutcome))
       pure $ case outcome of
         Right bounded -> bounded
-        Left ex -> Left (TransportFailure (show ex) (dispatchPhaseOf ex))
+        Left ex -> Left (TransportFailure (transportFailureReason ex) (dispatchPhaseOf ex))
+
+synchronousException :: SomeException -> Maybe SomeException
+synchronousException ex = case fromException ex :: Maybe SomeAsyncException of
+  Just _ -> Nothing
+  Nothing -> Just ex
+
+-- The exception request can include signed authorization and session headers.
+transportFailureReason :: SomeException -> String
+transportFailureReason ex = case fromException ex of
+  Just (InvalidUrlException _ _) -> "invalid native AWS HTTP endpoint"
+  Just (HttpExceptionRequest _ content) -> case content of
+    ConnectionFailure _ -> "native AWS HTTP connection failed"
+    ConnectionTimeout -> "native AWS HTTP connection timed out"
+    ResponseTimeout -> "native AWS HTTP response timed out"
+    NoResponseDataReceived -> "native AWS HTTP response was empty"
+    ConnectionClosed -> "native AWS HTTP connection closed"
+    _ -> "native AWS HTTP exchange failed"
+  Nothing -> "native AWS HTTP transport failed"
 
 -- | Conservative exception→phase mapping. Only unambiguously pre-connection
 -- failures are 'DefinitelyNotSent'; every other arm (including a non-HTTP

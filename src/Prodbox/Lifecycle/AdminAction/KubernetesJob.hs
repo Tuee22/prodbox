@@ -32,12 +32,14 @@ import Data.Aeson
 import Data.ByteString (ByteString)
 import Data.ByteString.Char8 qualified as ByteString8
 import Data.ByteString.Lazy qualified as LazyByteString
-import Data.List (find)
+import Data.List (find, isInfixOf)
 import Data.Map.Strict (Map)
 import Data.Map.Strict qualified as Map
+import Data.Maybe (fromMaybe, listToMaybe)
 import Data.Text (Text)
 import Data.Text qualified as Text
 import Data.Text.Encoding qualified as TextEncoding
+import Data.Time.Clock.POSIX (getPOSIXTime)
 import Numeric.Natural (Natural)
 import Prodbox.Error (errorMsg)
 import Prodbox.Lifecycle.AdminAction.Coordinator
@@ -64,7 +66,7 @@ import Prodbox.Lifecycle.AdminAction.Protocol
   , signedAdminActionPermitBinding
   )
 import Prodbox.Lifecycle.Authority.AdminAction (AdminAction (..))
-import Prodbox.Lifecycle.Lease (authorityTimeMicros)
+import Prodbox.Lifecycle.Lease (authorityTimeFromMicros, authorityTimeMicros)
 import Prodbox.Observation.AbsenceMarker
   ( AbsenceProbe (..)
   , reportsAbsence
@@ -119,7 +121,8 @@ adminActionKubernetesBoundary connection =
   AdminActionKubernetesBoundary
     { createAdminActionJob = createJob
     , observeAdminActionJob = observeJob
-    , attestAdminActionJob = \now intent raw ->
+    , attestAdminActionJob = \_ intent raw -> do
+        now <- authorityTimeFromMicros . floor . (* 1000000) <$> getPOSIXTime
         pure (attestAdminActionPod now intent raw)
     , attachAdminActionIngress = attachIngress
     , deleteAdminActionJob = deleteJob
@@ -134,9 +137,11 @@ adminActionKubernetesBoundary connection =
         (adminActionCreateSubprocess connection)
     pure $ case attempted of
       Left err -> Left (bounded (errorMsg err))
-      -- Exit failure may be an exact AlreadyExists after a lost response.  A
-      -- fresh Pod observation and all signed attestation fields decide it.
-      Right _ -> Right ()
+      -- The coordinator still observes the exact Job and Pod after a failed
+      -- create, including when an earlier response may have been lost.
+      Right output -> case processExitCode output of
+        ExitSuccess -> Right ()
+        ExitFailure _ -> Left "Kubernetes refused the Admin Action Job create"
 
   observeJob intent = waitForObservation observationAttempts
    where
@@ -151,16 +156,18 @@ adminActionKubernetesBoundary connection =
               ExitFailure _ -> Left "Admin Action Job Pod is not observable"
               ExitSuccess -> parsePodListForIntent intent (ByteString8.pack (processStdout output))
       case result of
-        Right (Just observed) -> do
-          serviceAccountUid <- observeServiceAccountUid connection
-          pure $ do
-            uid <- serviceAccountUid
-            Right
-              ( Just
-                  observed
-                    { observedAdminActionServiceAccountUid = uid
-                    }
-              )
+        Right (Just observed)
+          | remaining > 1
+          , observedAdminActionPhase observed `elem` ["", "Pending", "Running"]
+          , not (observedAdminActionContainerReady observed)
+          , observedAdminActionRestartCount observed == 0
+          , observedAdminActionDeletionTimestamp observed == Nothing ->
+              threadDelay observationDelayMicros >> waitForObservation (remaining - 1)
+          | otherwise -> do
+              serviceAccountUid <- observeServiceAccountUid connection
+              pure $ do
+                uid <- serviceAccountUid
+                Right (Just observed {observedAdminActionServiceAccountUid = uid})
         Right Nothing
           | remaining <= 1 -> pure (Right Nothing)
           | otherwise -> threadDelay observationDelayMicros >> waitForObservation (remaining - 1)
@@ -174,11 +181,29 @@ adminActionKubernetesBoundary connection =
         attachLimits
         frame
         (adminActionAttachSubprocess connection permit)
-    pure $ case attempted of
-      Left _ -> Left "Admin Action attach transport failed"
+    case attempted of
+      Left _ -> attachFailure permit "Admin Action attach transport failed"
       Right output -> case processExitCode output of
-        ExitFailure _ -> Left "Admin Action worker refused"
-        ExitSuccess -> Right (ByteString8.pack (processStdout output))
+        ExitFailure _ ->
+          attachFailure permit (adminActionAttachFailure (processStderr output))
+        ExitSuccess -> pure (Right (ByteString8.pack (processStdout output)))
+
+  attachFailure permit fallback = do
+    let pod = adminActionJobPodName (signedAdminActionPermitBinding permit)
+    observed <-
+      captureSubprocessBounded
+        observeLimits
+        ( kubectl
+            connection
+            ["logs", "--tail=12", "--limit-bytes=8192", Text.unpack pod, "--container", adminActionContainer]
+        )
+    let reason = do
+          output <- either (const Nothing) Just observed
+          unless (processExitCode output == ExitSuccess) Nothing
+          adminActionWorkerRefusal (processStdout output)
+    pure (Left (fromMaybe fallback reason))
+
+  adminActionContainer = Text.unpack adminActionContainerName
 
   deleteJob intent maybeBinding = do
     resolved <- case maybeBinding of
@@ -211,6 +236,46 @@ adminActionKubernetesBoundary connection =
         Left detail
           | remaining <= 1 -> pure (Left detail)
           | otherwise -> threadDelay observationDelayMicros >> waitForAbsence (remaining - 1)
+
+-- Only fixed runner codes and transport categories leave the attach boundary.
+-- Kubernetes stderr and Pod logs can have unrelated output.
+adminActionAttachFailure :: String -> Text
+adminActionAttachFailure detail = fromMaybe transport (adminActionWorkerRefusal detail)
+ where
+  transport
+    | "unexpected EOF" `isInfixOf` detail = "Admin Action attach ended with unexpected EOF"
+    | "unable to upgrade connection" `isInfixOf` detail =
+        "Admin Action attach could not upgrade the connection"
+    | "Forbidden" `isInfixOf` detail = "Kubernetes forbade Admin Action attach"
+    | "not found" `isInfixOf` detail = "the Admin Action attach workload could not be found"
+    | otherwise = "Admin Action worker refused"
+
+adminActionWorkerRefusal :: String -> Maybe Text
+adminActionWorkerRefusal output =
+  listToMaybe
+    [ Text.pack reason
+    | "admin-action" : "runner" : "refused:" : reason : _ <- map words (lines output)
+    , reason `elem` workerReasons
+    ]
+ where
+  workerReasons =
+    [ "AdminActionRunnerStdinReadFailed"
+    , "AdminActionRunnerStdinTooLarge"
+    , "AdminActionRunnerFrameRejected"
+    , "AdminActionRunnerPodIdentityReadFailed"
+    , "AdminActionRunnerPodIdentityInvalid"
+    , "AdminActionRunnerPodIdentityMismatch"
+    , "AdminActionRunnerProjectedIdentityMismatch"
+    , "AdminActionRunnerPermitMetadataMismatch"
+    , "AdminActionRunnerClockUnavailable"
+    , "AdminActionRunnerVaultLoginUnavailable"
+    , "AdminActionRunnerAuthorityKeyUnavailable"
+    , "AdminActionRunnerPermitRejected"
+    , "AdminActionRunnerInterpreterUnavailable"
+    , "AdminActionRunnerExecutionFailed"
+    , "AdminActionRunnerSessionRevocationFailed"
+    , "AdminActionRunnerCompletionUnavailable"
+    ]
 
 data PodListDto = PodListDto ![PodDto]
 
@@ -321,7 +386,11 @@ podObservation intent pod = do
     Just (ContainerDto _ reference) -> Right reference
   imageDigest <-
     maybe (Left "Admin Action container image is not immutable") Right (imageSuffix imageReference)
-  operationId <- annotation "prodbox.dev/operation-id"
+  operationId <-
+    maybe
+      (Left "Admin Action Pod operation label is missing")
+      Right
+      (Map.lookup "prodbox.dev/operation-id" (podDtoLabels pod))
   action <- annotation "admin.prodbox.dev/action"
   deadline <- naturalAnnotation "admin.prodbox.dev/deadline-micros"
   heartbeat <- naturalAnnotation "admin.prodbox.dev/host-heartbeat-micros"

@@ -32,6 +32,12 @@ import Data.Text qualified as Text
 import Data.Text.Encoding qualified as TextEncoding
 import Prodbox.DockerConfig (withEphemeralDockerConfig)
 import Prodbox.Error (AppError (errorMsg))
+import Prodbox.Http.Client
+  ( HttpConfig (..)
+  , httpDownloadHttpsToFile
+  , httpDownloadSha256
+  , renderHttpDownloadError
+  )
 import Prodbox.Infra.BootstrapImageArchive
 import Prodbox.Infra.BootstrapImageSource
 import Prodbox.Subprocess
@@ -72,6 +78,7 @@ import System.Posix.IO
   )
 import System.Posix.Unistd (fileSynchronise)
 import System.Posix.User (getEffectiveGroupID, getEffectiveUserID)
+import System.Timeout (timeout)
 
 -- Failures name a stage and bounded public diagnostics, never downloaded bodies.
 data BootstrapSourceStage
@@ -259,7 +266,7 @@ cacheParser = withObject "bootstrap input receipt" $ \fields -> do
 
 freshInputs :: BootstrapSourceRuntime -> FilePath -> FilePath -> BootstrapSourceRecipe -> Build ()
 freshInputs runtime root location recipe = do
-  archives <- mapM (downloadInput runtime root) (bootstrapSourceRecipeDownloads recipe)
+  archives <- mapM (downloadInput root) (bootstrapSourceRecipeDownloads recipe)
   (sourceArchive, sdkArchive) <- case archives of
     [source, sdk] -> pure (source, sdk)
     _ -> throwE (BootstrapSourceInvalid SourceDownload "the closed recipe must contain source and SDK")
@@ -314,49 +321,43 @@ freshInputs runtime root location recipe = do
   actual <- strictFile SourceCache (64 * 1024) (location </> "inputs.json")
   verifyCachedInputs location recipe actual
 
-downloadInput :: BootstrapSourceRuntime -> FilePath -> BootstrapSourceDownload -> Build FilePath
-downloadInput runtime root input = do
+downloadInput :: FilePath -> BootstrapSourceDownload -> Build FilePath
+downloadInput root input = do
   let downloads = root </> "downloads"
-      destination = downloads </> Text.unpack (bootstrapDownloadSha256 input) <> ".tar.gz"
+      expectedDigest = bootstrapDownloadSha256 input
+      destination = downloads </> Text.unpack expectedDigest <> ".tar.gz"
   ensureDirectory downloads
   present <- filePresent SourceDownload destination
   unless present $ do
-    withBuildDirectory downloads $ \scratch -> do
-      let temporary = scratch </> "download"
-      void
-        ( command
-            SourceDownload
-            runtime
-            330
-            "curl"
-            [ "--fail"
-            , "--location"
-            , "--proto"
-            , "=https"
-            , "--tlsv1.2"
-            , "--connect-timeout"
-            , "15"
-            , "--max-time"
-            , "300"
-            , "--max-filesize"
-            , show (bootstrapDownloadMaximumBytes input)
-            , "--output"
-            , temporary
-            , Text.unpack (bootstrapDownloadUrl input)
-            ]
-        )
-      bytes <- lazyFile SourceDownload (bootstrapDownloadMaximumBytes input) temporary
-      require
-        SourceDownload
-        "the official source/SDK checksum differs"
-        (digest bytes == bootstrapDownloadSha256 input)
-      atomicBytes SourceDownload destination bytes
+    withBuildDirectory downloads $ \scratch -> ExceptT $
+      withTempFile scratch "download" $ \temporary handle ->
+        runExceptT (io SourceDownload (hClose handle) >> acquire temporary destination)
   bytes <- lazyFile SourceDownload (bootstrapDownloadMaximumBytes input) destination
   require
     SourceDownload
     "the retained source/SDK checksum differs"
     (digest bytes == bootstrapDownloadSha256 input)
   pure destination
+ where
+  acquire temporary destination = do
+    delivered <-
+      io SourceDownload $
+        timeout 300_000_000 $
+          httpDownloadHttpsToFile
+            (HttpConfig 15_000_000)
+            (fromInteger (bootstrapDownloadMaximumBytes input))
+            (Text.unpack (bootstrapDownloadUrl input))
+            temporary
+    case delivered of
+      Nothing -> throwE (BootstrapSourceInvalid SourceDownload "source download exceeded its deadline")
+      Just (Left failure) ->
+        throwE (BootstrapSourceInvalid SourceDownload (firstLine (renderHttpDownloadError failure)))
+      Just (Right download) -> do
+        require
+          SourceDownload
+          "the official source/SDK checksum differs"
+          (Text.pack (httpDownloadSha256 download) == bootstrapDownloadSha256 input)
+        io SourceDownload (publishFile temporary destination)
 
 copiedCertificate :: BootstrapSourceRuntime -> FilePath -> Build ByteString.ByteString
 copiedCertificate runtime root =
@@ -787,15 +788,19 @@ atomicBytes stage destination bytes = io stage $
     setFileMode temporary 0o600
     LazyByteString.hPut handle bytes
     hFlush handle
-    bracket
-      (openFd temporary ReadOnly (defaultFileFlags {nofollow = True, cloexec = True}))
-      closeFd
-      fileSynchronise
-    renameFile temporary destination
-    bracket
-      (openFd (takeDirectory destination) ReadOnly (defaultFileFlags {nofollow = True, cloexec = True}))
-      closeFd
-      fileSynchronise
+    publishFile temporary destination
+
+publishFile :: FilePath -> FilePath -> IO ()
+publishFile temporary destination = do
+  bracket
+    (openFd temporary ReadOnly (defaultFileFlags {nofollow = True, cloexec = True}))
+    closeFd
+    fileSynchronise
+  renameFile temporary destination
+  bracket
+    (openFd (takeDirectory destination) ReadOnly (defaultFileFlags {nofollow = True, cloexec = True}))
+    closeFd
+    fileSynchronise
 
 withBuildDirectory :: FilePath -> (FilePath -> Build value) -> Build value
 withBuildDirectory parent action = ExceptT $ do

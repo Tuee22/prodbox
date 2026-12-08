@@ -19,6 +19,7 @@ module Prodbox.Aws.Native.Route53
   , newRoute53Client
   , route53Endpoint
   , route53Scope
+  , probeListHostedZonesPermission
   , changeRecordSetsPath
   , getChangePath
   , listRecordSetsQuery
@@ -33,6 +34,7 @@ module Prodbox.Aws.Native.Route53
   )
 where
 
+import Control.Monad (void)
 import Data.Bifunctor (first)
 import Data.ByteString (ByteString)
 import Data.ByteString qualified as BS
@@ -43,6 +45,7 @@ import Data.Text qualified as Text
 import Data.Text.Encoding (decodeUtf8, encodeUtf8)
 import Prodbox.Aws.CredentialHandle
   ( CredentialHandle
+  , SessionCredentialHandle
   , credentialHandleSecurityToken
   , toSigV4Credentials
   )
@@ -123,6 +126,19 @@ route53Endpoint = AwsEndpoint "https://route53.amazonaws.com" "route53.amazonaws
 -- | Route 53 signs under AWS's fixed global-service region.
 route53Scope :: AwsScope
 route53Scope = AwsScope awsGlobalServiceRegion "route53"
+
+-- | Prove that the role session can make the authorized read. No hosted-zone
+-- names, IDs or other response values are needed by the permissions probe.
+probeListHostedZonesPermission
+  :: SessionCredentialHandle -> NativeAwsSender -> IO (Either AwsClientError ())
+probeListHostedZonesPermission handle sender =
+  fmap void $
+    performAwsRequest
+      sender
+      (\timestamp -> signRoute53 handle timestamp "GET" "/2013-04-01/hostedzone" [("maxitems", "1")] "")
+      "route53:ListHostedZones"
+      Idempotent
+      XmlErrorFormat
 
 changeRecordSetsPath :: Text -> ByteString
 changeRecordSetsPath zoneId =

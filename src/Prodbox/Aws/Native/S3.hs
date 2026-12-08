@@ -1,16 +1,16 @@
 {-# LANGUAGE OverloadedStrings #-}
 
--- | Narrow native S3 bucket client used by the one-shot Credential
--- Provisioner.  It owns only the deterministic long-lived bucket bootstrap
--- vocabulary: positive presence observation, create-if-absent, and exact
--- hardening configuration/read-back.  Object transport and arbitrary bucket
--- selection are deliberately outside this module.
+-- | Native bucket bootstrap and exact ownership observation for the
+-- Credential Provisioner and the storage-canary adapter.
 module Prodbox.Aws.Native.S3
   ( S3Client (..)
   , S3BucketObservation (..)
   , S3BucketHardening (..)
+  , S3CanaryOwnership (..)
   , expectedLongLivedBucketHardening
   , newS3Client
+  , createStorageCanaryBucket
+  , observeStorageCanaryOwnership
   , s3Endpoint
   , s3Scope
   , s3BucketPath
@@ -28,13 +28,16 @@ module Prodbox.Aws.Native.S3
   )
 where
 
-import Control.Monad (void)
+import Control.Monad (unless, void)
 import Crypto.Hash (Digest, MD5, hash)
 import Data.ByteArray (convert)
 import Data.ByteString (ByteString)
 import Data.ByteString.Base64 qualified as Base64
 import Data.ByteString.Char8 qualified as ByteString8
+import Data.ByteString.Lazy qualified as LazyByteString
 import Data.List (sort)
+import Data.Maybe (isNothing)
+import Data.Set qualified as Set
 import Data.Text (Text)
 import Data.Text qualified as Text
 import Data.Text.Encoding (decodeUtf8, encodeUtf8)
@@ -45,13 +48,13 @@ import Prodbox.Aws.CredentialHandle
   , toSigV4Credentials
   )
 import Prodbox.Aws.Native.Wire
-  ( AwsClientError (AwsResponseParseFailure, AwsServiceError)
+  ( AwsClientError (AwsResponseParseFailure, AwsServiceError, AwsSigningError)
   , AwsEndpoint (AwsEndpoint)
   , AwsErrorFormat (XmlErrorFormat)
   , AwsScope (AwsScope)
   , AwsServiceFault (awsFaultCode, awsFaultHttpStatus)
   , AwsTimestamp
-  , Idempotency (Idempotent)
+  , Idempotency (Idempotent, Mutating)
   , NativeAwsSender
   , SignedHttpRequest
   , buildSignedRequest
@@ -60,14 +63,24 @@ import Prodbox.Aws.Native.Wire
 import Prodbox.Aws.Native.Xml (extractAll, extractFirst, xmlEscape)
 import Prodbox.Aws.Region (awsGlobalServiceRegion)
 import Prodbox.Aws.SigV4 (hexSha256)
+import Prodbox.Lifecycle.DnsRecord (AwsAccountId, awsAccountIdText)
 import Prodbox.Lifecycle.OwnedResourceTags
   ( OwnedResourceTag
   , longLivedPulumiStateBucketTags
   )
+import Prodbox.Lifecycle.StorageCanary qualified as Canary
+import Prodbox.Settings.Coordinate (awsRegionText, s3BucketNameText)
+import Text.XML qualified as XML
 
 data S3BucketObservation
   = S3BucketAbsent
   | S3BucketPresent
+  deriving (Eq, Show)
+
+data S3CanaryOwnership
+  = S3CanaryBucketAbsent
+  | S3CanaryBucketOwned
+  | S3CanaryBucketOwnershipMismatch
   deriving (Eq, Show)
 
 -- | Exact hardening state required before a long-lived bucket may be used by
@@ -96,6 +109,7 @@ data S3Client = S3Client
   , createBucket :: Text -> IO (Either AwsClientError ())
   , putBucketHardening :: Text -> IO (Either AwsClientError ())
   , observeBucketHardening :: Text -> IO (Either AwsClientError S3BucketHardening)
+  , observeOwnedBucketHardening :: AwsAccountId -> Text -> IO (Either AwsClientError S3BucketHardening)
   }
 
 newS3Client :: CredentialHandle origin -> NativeAwsSender -> S3Client
@@ -104,8 +118,15 @@ newS3Client handle sender =
     { observeBucket = runObserveBucket handle sender
     , createBucket = runCreateBucket handle sender
     , putBucketHardening = runPutBucketHardening handle sender
-    , observeBucketHardening = runObserveBucketHardening handle sender
+    , observeBucketHardening = runObserveBucketHardening handle sender []
+    , observeOwnedBucketHardening = observeOwnedHardening
     }
+ where
+  observeOwnedHardening owner =
+    runObserveBucketHardening
+      handle
+      sender
+      [("x-amz-expected-bucket-owner", encodeUtf8 (awsAccountIdText owner))]
 
 s3Endpoint :: ByteString -> AwsEndpoint
 s3Endpoint region =
@@ -119,14 +140,85 @@ s3Scope region = AwsScope region "s3"
 s3BucketPath :: Text -> ByteString
 s3BucketPath bucket = "/" <> encodeUtf8 bucket
 
+-- | Ownership tags are written atomically by CreateBucket. An uncertain
+-- response is settled by observing that tag set on the recorded coordinate.
+createStorageCanaryBucket
+  :: CredentialHandle origin
+  -> NativeAwsSender
+  -> Canary.StorageCanaryScope
+  -> IO (Either AwsClientError ())
+createStorageCanaryBucket handle sender scope
+  | not (matchesCanaryRegion handle scope) = pure (Left canaryRegionMismatch)
+  | otherwise =
+      void
+        <$> requestWithIdempotency
+          handle
+          sender
+          Mutating
+          [("x-amz-bucket-namespace", "account-regional")]
+          "s3:CreateBucket"
+          "PUT"
+          (s3BucketNameText (Canary.canaryBucket scope))
+          []
+          (renderCanaryCreateBucketXml (credentialHandleRegion handle) (Canary.canaryOwnershipTags scope))
+
+observeStorageCanaryOwnership
+  :: CredentialHandle origin
+  -> NativeAwsSender
+  -> Canary.StorageCanaryScope
+  -> IO (Either AwsClientError S3CanaryOwnership)
+observeStorageCanaryOwnership handle sender scope
+  | not (matchesCanaryRegion handle scope) = pure (Left canaryRegionMismatch)
+  | otherwise = do
+      result <-
+        requestWithHeaders
+          handle
+          sender
+          [("x-amz-expected-bucket-owner", encodeUtf8 (awsAccountIdText (Canary.canaryAccount scope)))]
+          "s3:GetBucketTagging"
+          "GET"
+          (s3BucketNameText (Canary.canaryBucket scope))
+          [("tagging", "")]
+          ""
+      pure $ case result of
+        Left err
+          | isHttpNotFound err && isFaultCode "NoSuchBucket" err -> Right S3CanaryBucketAbsent
+          | isHttpNotFound err && isFaultCode "NoSuchTagSet" err -> Right S3CanaryBucketOwnershipMismatch
+          | otherwise -> Left err
+        Right body -> do
+          tags <- firstParse parseBucketTagging body
+          pure $
+            if tags == sort (Canary.canaryOwnershipTags scope)
+              then S3CanaryBucketOwned
+              else S3CanaryBucketOwnershipMismatch
+
+matchesCanaryRegion :: CredentialHandle origin -> Canary.StorageCanaryScope -> Bool
+matchesCanaryRegion handle scope =
+  credentialHandleRegion handle == encodeUtf8 (awsRegionText (Canary.canaryRegion scope))
+
+canaryRegionMismatch :: AwsClientError
+canaryRegionMismatch = AwsSigningError "the S3 canary and the credential must use the same region"
+
+renderCanaryCreateBucketXml :: ByteString -> [OwnedResourceTag] -> ByteString
+renderCanaryCreateBucketXml region tags =
+  "<CreateBucketConfiguration xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\">"
+    <> locationConstraint region
+    <> "<Tags>"
+    <> foldMap renderTag tags
+    <> "</Tags></CreateBucketConfiguration>"
+
 renderCreateBucketXml :: ByteString -> ByteString
 renderCreateBucketXml region
   | region == awsGlobalServiceRegion = ""
   | otherwise =
       "<CreateBucketConfiguration xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\">"
-        <> "<LocationConstraint>"
-        <> xmlEscape region
-        <> "</LocationConstraint></CreateBucketConfiguration>"
+        <> locationConstraint region
+        <> "</CreateBucketConfiguration>"
+
+locationConstraint :: ByteString -> ByteString
+locationConstraint region
+  | region == awsGlobalServiceRegion = ""
+  | otherwise = "<LocationConstraint>" <> xmlEscape region <> "</LocationConstraint>"
 
 renderBucketVersioningXml :: ByteString
 renderBucketVersioningXml =
@@ -155,13 +247,14 @@ renderBucketTaggingXml tags =
   "<Tagging xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\"><TagSet>"
     <> foldMap renderTag tags
     <> "</TagSet></Tagging>"
- where
-  renderTag (key, value) =
-    "<Tag><Key>"
-      <> xmlEscape (encodeUtf8 key)
-      <> "</Key><Value>"
-      <> xmlEscape (encodeUtf8 value)
-      <> "</Value></Tag>"
+
+renderTag :: OwnedResourceTag -> ByteString
+renderTag (key, value) =
+  "<Tag><Key>"
+    <> xmlEscape (encodeUtf8 key)
+    <> "</Key><Value>"
+    <> xmlEscape (encodeUtf8 value)
+    <> "</Value></Tag>"
 
 renderBucketLifecycleXml :: ByteString
 renderBucketLifecycleXml =
@@ -198,13 +291,41 @@ parsePublicAccessBlock body =
       ]
 
 parseBucketTagging :: ByteString -> Either String [(Text, Text)]
-parseBucketTagging body =
-  sort <$> traverse parseTag (extractAll "<Tag>" "</Tag>" body)
+parseBucketTagging body = do
+  document <-
+    either (const (Left "S3 GetBucketTagging returned malformed XML")) Right $
+      XML.parseLBS XML.def (LazyByteString.fromStrict body)
+  let root = XML.documentRoot document
+      namespace = XML.nameNamespace (XML.elementName root)
+  unless
+    ( matches namespace "Tagging" root
+        && namespace
+          `elem` [Just "http://s3.amazonaws.com/doc/2006-03-01/", Just "http://s3.amazonaws.com/doc/2006-03-01"]
+        && isNothing (XML.prologueDoctype (XML.documentPrologue document))
+    )
+    (Left "S3 GetBucketTagging returned the wrong document")
+  tags <- case elements root of
+    [tagSet] | matches namespace "TagSet" tagSet -> traverse (parseTag namespace) (elements tagSet)
+    _ -> Left "S3 GetBucketTagging omitted its exact tag set"
+  unless
+    (Set.size (Set.fromList (map fst tags)) == length tags)
+    (Left "S3 GetBucketTagging repeated a tag key")
+  pure (sort tags)
  where
-  parseTag raw = do
-    key <- requiredText "Key" raw
-    value <- requiredText "Value" raw
-    pure (key, value)
+  elements element = [child | XML.NodeElement child <- XML.elementNodes element]
+  matches namespace name element =
+    XML.nameLocalName (XML.elementName element) == name
+      && XML.nameNamespace (XML.elementName element) == namespace
+  parseTag namespace element = case elements element of
+    [key, value]
+      | matches namespace "Tag" element
+      , matches namespace "Key" key
+      , matches namespace "Value" value ->
+          (,) <$> fieldText key <*> fieldText value
+    _ -> Left "S3 GetBucketTagging returned a malformed tag"
+  fieldText element = Text.concat <$> traverse content (XML.elementNodes element)
+  content (XML.NodeContent value) = Right value
+  content _ = Left "S3 GetBucketTagging returned nested tag markup"
 
 parseBucketLifecycle :: ByteString -> Either String (Maybe Int)
 parseBucketLifecycle body = do
@@ -283,9 +404,10 @@ runPutBucketHardening handle sender bucket =
 runObserveBucketHardening
   :: CredentialHandle origin
   -> NativeAwsSender
+  -> [(ByteString, ByteString)]
   -> Text
   -> IO (Either AwsClientError S3BucketHardening)
-runObserveBucketHardening handle sender bucket = do
+runObserveBucketHardening handle sender headers bucket = do
   versioning <- getAndParse "s3:GetBucketVersioning" "versioning" parseBucketVersioning
   encryption <-
     getAndParseMissing
@@ -331,13 +453,13 @@ runObserveBucketHardening handle sender bucket = do
         }
  where
   getAndParse label subresource parser = do
-    result <- request handle sender label "GET" bucket [(subresource, "")] ""
+    result <- requestWithHeaders handle sender headers label "GET" bucket [(subresource, "")] ""
     pure $ case result of
       Left err -> Left err
       Right body -> firstParse parser body
 
   getAndParseMissing label subresource missingCode parser missingValue = do
-    result <- request handle sender label "GET" bucket [(subresource, "")] ""
+    result <- requestWithHeaders handle sender headers label "GET" bucket [(subresource, "")] ""
     pure $ case result of
       Left err
         | isFaultCode missingCode err -> Right missingValue
@@ -353,12 +475,37 @@ request
   -> [(ByteString, ByteString)]
   -> ByteString
   -> IO (Either AwsClientError ByteString)
-request handle sender label method bucket query body =
+request handle sender = requestWithHeaders handle sender []
+
+requestWithHeaders
+  :: CredentialHandle origin
+  -> NativeAwsSender
+  -> [(ByteString, ByteString)]
+  -> Text
+  -> ByteString
+  -> Text
+  -> [(ByteString, ByteString)]
+  -> ByteString
+  -> IO (Either AwsClientError ByteString)
+requestWithHeaders handle sender = requestWithIdempotency handle sender Idempotent
+
+requestWithIdempotency
+  :: CredentialHandle origin
+  -> NativeAwsSender
+  -> Idempotency
+  -> [(ByteString, ByteString)]
+  -> Text
+  -> ByteString
+  -> Text
+  -> [(ByteString, ByteString)]
+  -> ByteString
+  -> IO (Either AwsClientError ByteString)
+requestWithIdempotency handle sender idempotency headers label method bucket query body =
   performAwsRequest
     sender
-    (\timestamp -> signS3Request handle timestamp method bucket query body)
+    (\timestamp -> signS3Request handle timestamp method bucket query body headers)
     label
-    Idempotent
+    idempotency
     XmlErrorFormat
 
 signS3Request
@@ -368,8 +515,9 @@ signS3Request
   -> Text
   -> [(ByteString, ByteString)]
   -> ByteString
+  -> [(ByteString, ByteString)]
   -> SignedHttpRequest
-signS3Request handle timestamp method bucket query body =
+signS3Request handle timestamp method bucket query body extraHeaders =
   buildSignedRequest
     (toSigV4Credentials handle)
     (credentialHandleSecurityToken handle)
@@ -383,7 +531,7 @@ signS3Request handle timestamp method bucket query body =
     headers
  where
   region = credentialHandleRegion handle
-  headers = ("x-amz-content-sha256", hexSha256 body) : contentHeaders
+  headers = ("x-amz-content-sha256", hexSha256 body) : (contentHeaders ++ extraHeaders)
   contentHeaders
     | method == "PUT" && not (null query) =
         [ ("content-type", "application/xml")

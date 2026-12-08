@@ -21,7 +21,7 @@ Each family below expands into named variant records in the owning implementatio
 | M03 | 2 | Permit test MinIO self-unseal in production policy; call init over a recorded storage-generation mismatch; omit backup file contents from its integrity commitment | `bootstrap.production_rejects_test_unlock` / `bootstrap.preserves_vault_incarnation` / `backup.rejects_same_size_corruption` fail | A02-03, A02-04, A02-05, A02-06 |
 | M04 | 3 | Recode an unobservable resource/journal or missing existing history as absence / NeverAdmitted | `lifecycle.unknown_requires_recovery` / `lifecycle.missing_history_is_not_fresh` fail | A03-02, A03-03, A03-04 |
 | M05 | 3 | Return `NoChange` while a durable admitted operation remains unresolved | `lifecycle.pending_intent_blocks_noop` fails | A03-01, A03-04 |
-| M06 | 4 | Omit IAM intent registration before the first possible create; revoke an operational credential before its resource dependants are terminal | `credentials.intent_precedes_effect` / `credentials.dependants_precede_retirement` fail | A04-01, A04-02, A04-03 |
+| M06 | 4 | Omit IAM intent registration, retire an operational credential before its dependants settle, or accept retirement without independently observed IAM absence | `credentials.intent_precedes_effect`, `credentials.dependants_precede_retirement`, `credentials.retirement_requires_observed_absence`, or `credentials.backup_writer_precedes_retirement` fails | A04-01, A04-02, A04-03 |
 | M07 | 5 | Skip a required provider delete, skip its independent read-back, or retire checkpoint/recovery custody before absence | `delete.requires_resource_absence` / `delete.requires_readback` / `delete.preserves_recovery_custody` fail | A05-01, A05-02, A05-03, A05-04 |
 | M08 | 5 | Make an independent observer return `Clean` despite retained residue, denied inventory or unanswered query | `observer.rejects_residue` / `observer.unanswered_is_unobservable` fail under independent unmodified meta-tests | A05-03, A05-04 |
 | M09 | 6 | Bypass application persistence, desired-selection or dependency checks | `services.preserves_data_binding` / `services.deleted_selection_stays_absent` / `services.requires_dependencies` fail | A06-03, A06-04 |
@@ -93,11 +93,11 @@ The reviewed M01 overlapping-root variant is bound to
 and `context.rejects_root_alias`. It changes the root-overlap check in
 `src/Prodbox/Config/DeploymentScope.hs` so it cannot reject valid API ports.
 The required source SHA-256 is
-`5c03d6f72122af8438cf609c5a51d144774c67bb9fe6cbc79240b66fa3591e12`;
+`1dfea9dcb7b0d28a851a21f35009de42cb4bde8e384a9a1ba3bc7b3c2144fa06`;
 the domain-separated binding digest is
-`7f4768eb52164aace4c7d2362e90da868a3c72d159e64832eaa9c65de88aca6c`
+`ef55456e30d314fa71c596085c7829acc847e8f994fea0de829e7344ea5532fb`
 and the candidate source SHA-256 is
-`84107b0f446d7cbbf816ddb4cf809b613fa95c7eecc1d3605aab5630e2c9bc33`.
+`7e1304cd4d66496d8ea6a8c1a1e47111790107d7d34cc6b5e2ee3fb97d76daa5`.
 The baseline assertion and preparation passed; isolated compilation, actual
 assertion failure, cleanup and M01 acceptance remain open.
 
@@ -146,52 +146,145 @@ any callback. Compiled isolated results remain open.
 | `M01-foreign-scope` | `e36f928e3370ecad2433dc753d2f53ae1c8af85cc214db1842b9dcdc8f304d20` | `936f20080df3e8b398a9858514c13af4f85108d40c38db649a6c7d7d99369bce` | `bb87087f7aad1f777f630b28a73df0610dc89abc899b78c4d5994b8bd76563b2` |
 | `M01-foreign-network` | `e36f928e3370ecad2433dc753d2f53ae1c8af85cc214db1842b9dcdc8f304d20` | `7d7ed4b0105a003e5fcf045476481cfde6dcab91a86444f45f0257550119c327` | `a92de2d3289a69bf99164f7bb0343e2309a016ce0251096c4cd33d4091c3dacd` |
 | `M01-unowned-pull` | `e6d5e8de5018e6682c007baa317d030dfa12b2736ee93a0d4245f46a495054d3` | `c2a0fc8874fbba78a37ef6c844fdc0941361b0d4f30f7a9f7ced83fd5bd1e67d` | `a9501114ff2e629318ab75466d77f52fcd20dfe387e2dddbda687d7f32668442` |
-| `M01-authority-unobservable` | `9e2f68318192293a74189bc8de465a7d97df1e80bd30445b3c54657429b7c2c2` | `0b0fb96e0bbb9d4d985fd4aced44ce9a74bfcaa551097972583c4cee187f1bcc` | `4588f172f95a26da54b3d137df8c108da85403a974c579fd6adcd70132f8fb01` |
-| `M01-authority-fence` | `dc9db941adcb13581209d04773c281d4a1764eab3872465a80a1aee838eb9d67` | `825d2d635bd2ca7ded99deaaeb93663619fa8b19374cfa9f89fdce69ed0ccbb0` | `eb1c75551a5df9af8ba8a73765c1cc8d20c4bf695bc6c3c4b0fe768add2ba765` |
+| `M01-authority-unobservable` | `a03f71000d49e46e826add7be271a7a3a943f7a787d9112ee6909be54e76402c` | `d6315d051e050e301047253b84ec864b61872623ad65fc72b1904ead61590711` | `168f9618ea28ab70b874792ebe6476f99c11afec201f9a3551130a6f4f000b03` |
+| `M01-authority-fence` | `0720fbca0d6f075a9640cebc3159dc16f9bd476a89674cde38e0f3467fdd4f71` | `bcde21ed3c98d463ae0e1f4d98200f3535e9be8a9fa30ebb43f2a340f7e646a6` | `868ce8397ed8806b4756620c433005eccf901920d03b714de0f466a791fb44bb` |
 | `M01-receipt-only-removal` | `bc0b010a6ab203cf5d7bf4e74316f3583a2807acb42c512469f2cd9becc76381` | `bf867be7e1e25664db38ce949183ff2e0e2e4aeead6ebaaf1d8a21738fbeb71d` | `5648c4f2f2aa1cea82f097b72800595531710876a1082f14f7adc3f658879160` |
+
+The Phase 6 checker changes refresh these Phase 0 source bindings. The five
+previously qualified cases keep their original recorded sources. The refreshed
+preimages and unchanged sites need cumulative isolated execution.
+
+| Variant | Source SHA-256 | Binding SHA-256 | Candidate SHA-256 |
+|---|---|---|---|
+| `M00-future-dependency` | `e823862ec0a19b2e45734fff6d0fc5d554621eed8a40ef1018e3ce0eff5bf129` | `6edc9ebee3509803c85ef969361c6618ec6beed00da6b0d66257727b253d8214` | `06fceb8632d525cba230e08e795b6f8b5f281cfe289bfe1168766ec8261d514a` |
+| `M00-invalid-remover` | `e823862ec0a19b2e45734fff6d0fc5d554621eed8a40ef1018e3ce0eff5bf129` | `073bf369837794324c98dbae0dd7da32d3dcd6c69547f8000cfe57be1c27164b` | `d76bcbe7cd78beda025bd674bfb185f4fd9747f5a2917be8d25ed43291e2cda2` |
+| `M00-missing-evidence` | `e823862ec0a19b2e45734fff6d0fc5d554621eed8a40ef1018e3ce0eff5bf129` | `9d1d3feab77913ebdb72181b1a71d265c4dd10b6d51b97b64e2fb6c5033a59a2` | `0968035b40462bc08e864adb8dcd8b8bbba54271ec8632b95e06a80f0c75620b` |
+| `M00-foreign-evidence` | `e823862ec0a19b2e45734fff6d0fc5d554621eed8a40ef1018e3ce0eff5bf129` | `ddb04286341e6df8fcc0e9a0d46672456eb5a1b05cd407519a93968ca64ebbae` | `117abf37fa20224b17c47f03f9ab3a095f674df2c89a22a0b2f03be1a7de4d86` |
+| `M00-missing-current-source` | `e823862ec0a19b2e45734fff6d0fc5d554621eed8a40ef1018e3ce0eff5bf129` | `1de7724424d40fd695e66a1e8b354c99d73b4765a0b1fb35b25985fee70757cc` | `33b4a3b031b90db6c3f826be80c50dc892224f875190b1ff028400e33070f887` |
+
+### Phase 6 assertion bindings
+
+The public `test run mutations:phase-06` catalog contains three separately
+bound cases. Phase 6 records the qualified M09a and M09b results on the
+source each campaign exercised. Current changed preimages still require
+execution and exact cleanup.
+
+| Variant | Source change | Unchanged assertion |
+|---|---|---|
+| `M09a` | Redirect retained PostgreSQL host paths outside the deployment's bound root. | `services.preserves_data_binding` |
+| `M09b` | Reuse the authored source containing the component after an admitted removal. | `services.deleted_selection_stays_absent` |
+| `M09c` | Validate an empty component list before executing the actual selected components. | `services.requires_dependencies` |
+
+The current reviewed Phase 6 preimages are listed below. The assertion
+bindings above apply to these sites.
+
+| Variant | Source SHA-256 | Binding SHA-256 | Candidate SHA-256 |
+|---|---|---|---|
+| `M09a` | `a66f4b51819ea49178a499f22775d1f8e39e8eaaae173b712167ed56e3d58fd1` | `87d212014409361df91f7b3baa865aa11dfbe3259886bbb04379a5bc30e8361d` | `c288cb0daf34d2a7e258c84643bdde6ebaaad2cbeabcbaaa1ae47aad7305016c` |
+| `M09b` | `6bbc0867a0265ed2e1702439df63dcaf7ee2e7d894a4205c2d0c7895a42494a1` | `b86b630bc0644c87a5cf749230c26df27ae057feafde130f61cef899b0bec063` | `39b13621100238c67523001c7edcc3839f3b9d04cc81914c580c22419ebbe3e0` |
+| `M09c` | `da4a87e104d3513e9e6b686345f35cbe6624ec890019c025c364e586c49925a2` | `98f4362272b6e672dff89e42bdcfa549b843bba37f60f7a259190430ddcc5763` | `ea3d5161ad8fbd57f252b46810897a7839d496b1363c9b8e2623f61f220ac5f4` |
+
+### Phase 5 assertion bindings
+
+The Phase 5 Authority journal observation exports the existing directory name
+for its scoped checkpoint control. The cumulative `M01-authority-fence` source
+binding now uses source SHA-256 `296055972bbab26b243b783cef317f4550528ae22dd87a1b759bf41ec20314fa`, binding
+`8eea6a89c15976c288e3396834690b891da9ca30008afa15153c9198ce24f63b`, and candidate
+`30cbc380bf608f43bee352e2824ad6e7e76844851e31e560af35d72e990606e3`. The existing assertion and mutation site are unchanged.
+
+The five registered candidates and the affected overlapping-root and
+Authority-fence mutations run with `test run mutations:phase-05`.
+The unchanged tests drive the Provider execution or native S3 protocol boundaries,
+the retained Authority admission gate and the independent S3 audit.
+All seven selected mutations compiled and failed their designated assertions
+in the isolated campaign. The refreshed M07a and M07c bindings also passed
+their separate isolated campaigns and exact cleanup checks.
+[Phase 5 mutation results](evidence/phase_05_validation_2026_12_07.md#critical-source-mutations-and-gate).
+
+- `M07a` in `src/Prodbox/ControlPlane/StorageCanaryProvider.hs` uses `prodbox-unit.Sprint 1.62 native AWS clients.Phase 5 storage-canary native ownership.removes the exact owned bucket after complete empty inventories` and the unchanged `delete.requires_resource_absence` assertion.
+- `M07b` in `src/Prodbox/ControlPlane/ProviderWorkerExecution.hs` uses `prodbox-unit.Sprint 4.50 isolated Provider Worker execution boundary.demands independent S3 read-back despite a successful storage-canary delete response` and the unchanged `delete.requires_readback` assertion.
+- `M07c` in `src/Prodbox/Lifecycle/Authority/Admission.hs` uses `prodbox-unit.Sprint 7.36 Provider dispatch admission/execution lanes.retains the recovery store while the admitted canary still exists` and the unchanged `delete.preserves_recovery_custody` assertion.
+- `M08a` in `src/Prodbox/Aws/Native/S3Canary.hs` uses `prodbox-unit.Sprint 1.62 native AWS clients.Phase 5 storage-canary native ownership.independently retains a reported owned version in the audit` and the unchanged `observer.rejects_residue` assertion.
+- `M08b` in `src/Prodbox/Aws/Native/S3Canary.hs` uses `prodbox-unit.Sprint 1.62 native AWS clients.Phase 5 storage-canary native ownership.keeps denied and unanswered inventory unobservable even after an absent ownership read` and the unchanged `observer.unanswered_is_unobservable` assertion.
+
+| Variant | Source SHA-256 | Binding SHA-256 | Candidate SHA-256 |
+|---|---|---|---|
+| `M07a` | `cb926913a6a9ecf497f9925d0ce1a756958a8aa4fb1970befeb73f2fd81ed4dd` | `1b5b1d203c3550681de9f73ad2cbe5a24cb1bf7c44947c3482fcacf58b76627f` | `e661ec99f05e7446c43f1a0ca6cf5743c085c44bf2baffe3da37d85d9998fb68` |
+| `M07b` | `eece339b9e8ba8f752b5585e6a3732e0ba7189ac74f4cb36d14d18479d61c6c6` | `62411e6e72cc5acca10234ebfb4b6dd05970f9965dc8b5346f1c661d9ffc4143` | `13146c6096e39b5073d30045d321bca110ad3bccdd69917fe6f1cd565733165c` |
+| `M07c` | `3ad0d28dd9c5a9f7034f43edbc24387bf8aca13b52e538c2f86d1518ff4f9d9e` | `84988d6b0f34ec581af56ec1fa362b852ccd14e1eec0c26bc4bc80e5839fa9ed` | `60d9052edd0d07dc0b538c70e2e9bb94cb0014286aeb1b747481a9a8b000805a` |
+| `M08a` | `47aecbc14a13570817b00db7d48334cedf06b3f9be29212ab885c70467e1d107` | `93048b1817b5f81c79b770a61fd05b698c41da089ea2e628c319e8e9c746908f` | `969464d611fd7437cfbd5da79e35099b2cc16f0f270c58676f5872d712a2249c` |
+| `M08b` | `47aecbc14a13570817b00db7d48334cedf06b3f9be29212ab885c70467e1d107` | `93bfde64cc3d268e66ef782cb64a2ce0510546f2b5c643295509dbcec1b86b02` | `d0ab47ba05dd305b19fd2837e373ede3e364308e48e7c47552721a0af9ef6692` |
+
+The cumulative overlapping-root mutation keeps its existing patch and
+assertion. Phase 5 shares the deployment identifier validator with the
+canary scope codec. The refreshed source, binding and candidate SHA-256
+values are `186e6e9d975ea72b3c3de76e68e14b67f1dd3abbb83b510088038554e8774a0f`,
+`53d86c141b0cc24c3ea0b360a5f40747364fcf79dc14fdef759a294fe21cce7d` and
+`518fa45baca2320d024bbb14937220c0c72819a29b3bea93a29bbcd0c86113a9`. Earlier campaign evidence retains its earlier source.
+
+The pinned formatter refreshed the cumulative overlapping-root source to
+`cbe991048e8e458a9fb484b50fff0ca4943355a17db29562d350be71f36ddfaa`. Its current binding is
+`eaae475ed5ca859c2194a6f68a2133089f859e43ac529c39e4ae6c2616364922` and its candidate is
+`ecccaf5e6af1d322a61b7c910c53a5f417570bc5c8c069f80933281a7354841b`. The reviewed site and assertion are unchanged.
+
+The implementation currently binds M07c to the following exact preimage
+and candidate. The earlier Phase 5 result keeps its original source.
+
+| Variant | Source SHA-256 | Binding SHA-256 | Candidate SHA-256 |
+|---|---|---|---|
+| `M07c` | `3fcb5920d61431a63ac5d445525e121aee84675d6f14fbb0aa3c0136b4674cce` | `50ee1113d1c609ff6036a1ae7af1145350222270a0698d021ffdd475b901ea67` | `1622b45a56ebff192d88977bfe74eb9e7d543c99e53d6eb103ee82db0cdc0e9e` |
 
 ### Phase 4 assertion bindings
 
-The reviewed M06 candidates are three source-bound changes: two to the
-AWS-admin Credential Provisioner and one to the ordinary-delete verifier. All
-are exercised offline only; none receives AWS credentials, elevated fixture
-input or a production root. M06a and M06b cover the journal-ordering and
-IAM-before-Vault halves of M06. M06c covers the resource-before-IAM half in the
-ordinary-delete extension (P04-T04): the independent verdict that decides
-whether a retirement may be reported done.
+The reviewed M06 candidates cover intent registration, IAM-before-Vault
+ordering, independent IAM absence in ordinary delete, and the Authority's
+backup worker settlement before a permit can retire the backing store and
+credentials. All cases run offline without AWS credentials, elevated fixture
+input or access to a production root.
 
 M06a is bound to `prodbox-unit.AWS-admin Credential Provisioner Authority.Sprint 5.51 IAM-first credential revocation.commits the IAM intent before any create effect for the mutation catalog`
 and `credentials.intent_precedes_effect` in
 `src/Prodbox/Lifecycle/CredentialProvisioner/AwsAdminExecutionJournal.hs`
-(source SHA-256 `f2b6f5ca5c68d82ee7bd0b26e4cb848640b33b967e76f093947680403247f063`).
+(source SHA-256 `863040768a9cda577cd558cbc54a35360030db99a087b523c16da804fd403319`).
 It starts a fresh execution journal at the prepared-create phase instead of the
 committed-intent phase, so a create effect would be reachable without a recorded
 intent. The patch SHA-256 is
-`076ef35732902af690b449ae9cdf1c9230c2f6dbf2557e1da86dab0c9249c7a4` and the
+`42d69ac017671ac047576c61ad40a42d48895ff3472ad71e795931af757dd28f` and the
 candidate SHA-256 is
-`3219d124ee5f26f50a6476a47cb83c747f8f3d95c19ce550a033990a3278689b`.
+`267df8d7c2f6c1d8b1d08aed62ae25549a6fe228711bbbe95f206f240d611dc0`.
 
 M06b is bound to `prodbox-unit.AWS-admin Credential Provisioner Authority.Sprint 5.51 IAM-first credential revocation.revokes the Target generation only after IAM absence was observed for the mutation catalog`
 and `credentials.dependants_precede_retirement` in
 `src/Prodbox/Lifecycle/CredentialProvisioner/AwsAdminExecution.hs`
-(source SHA-256 `b6e4d88f06c02537fab8c83e95ec2f539863e7f956b7543e48a4c938bed18927`).
+(source SHA-256 `95bbbcab7a47fee5295677c1436c3dee51033a89a9d3f959f7e36e012aaea7b8`).
 It proceeds to revoke the Vault Target generation when the IAM identity is still
 present instead of refusing. The patch SHA-256 is
-`0784a7aed659d26d432dcfb36586874193cf6539ec27df4219b9a4a6fa0a1bf9` and the
+`85817f2b964ed71065a63c12cc2aa3478bf4e4eb5a0a0dca8c8ee0fcf848cd48` and the
 candidate SHA-256 is
-`2d42e0bc41926646e13bf5e277160b350d656a5bab519bd6a4903995ecee8e0b`.
+`7d7d6e33b2a13f75a24c2288fd73c03e957b755d43306debc0d2f79fdb49a1f3`.
 
 M06c is bound to `prodbox-unit.P04-T04 independent retirement verdict.calls the family clean only when nothing of it is observed for the mutation catalog`
 and `credentials.retirement_requires_observed_absence` in
 `src/Prodbox/Control/ProviderIamVerifier.hs`
-(source SHA-256 `858204f84ebe0de915dd74af33825534b8dbf2d19e4e425b8647c8ac379d64a5`).
+(source SHA-256 `300c0917691c82e57ccad17315dfac7363c9c85828bdb138871fe7c5e7af7f3d`).
 It makes the verdict ignore a Lifecycle-provider IAM role that still exists, so
 `delete` would report the credential retired while a role remains in AWS. The
-patch SHA-256 is `a110977d8b16ed6fb403554e03644debf2906b0c9afc85112ab8eb074e61f913`
+patch SHA-256 is `9fd6179a1129c9fa8138b25ea7c2a46617a757e65c9e6e2e39c54ac53869e621`
 and the candidate SHA-256 is
-`bd2c20691f9fd34ee7089fe833d3a580e8b517d539fe56a58e7b15f52302dc6c`.
+`0a80380ac8d4fc82fe4e4556521fa8baef3346adb8b87f11dceefde815e19b01`.
 
-Run them with `test run mutations:phase-04` or individually as `M06a`, `M06b` and `M06c`.
+M06d is bound to `prodbox-unit.AWS-admin Credential Provisioner Authority.Sprint 5.51 per-invocation credential slots.Phase 4 scopes a new shared backup and preserves its own retained genesis`
+and `credentials.backup_writer_precedes_retirement` in
+`src/Prodbox/ControlPlane/AuthorityBackupRetirementProduction.hs`
+(source SHA-256 `2b23685f764a92af31a68dc3b45226d0ba32423e412cd0679b224d79b00ae344`).
+It admits the matching retirement intent while the durable backup writer
+settlement is still missing. The patch SHA-256 is
+`7f4d1806ceb4576d82eb2bd1a8897445fb451aee081ff57a5a25ee66170c893a`
+and the candidate SHA-256 is
+`e9d554b7d9181414e5817b8fafc283d5deb7d1e69e5f59795a6bb6d0302b88ff`.
+
+Run all four with `test run mutations:phase-04`. Individual commands are
+`test run mutations:M06a` through `test run mutations:M06d`.
 
 ### Phase 3 assertion bindings
 
@@ -239,9 +332,27 @@ requires `lifecycle.modified_mirror_requires_recovery`. The binding SHA-256 is
 `1867284175735692` killed this candidate on its intended assertion. The
 independent cleanup and exact source binding are recorded in [Phase 3](phase_03_authority_and_local_lifecycle.md).
 
-M04c current binding uses source SHA-256 `070f6256be7dcb522e6cea2327831c076e1863332b37b42f6a7362f33c6c65c3`, patch SHA-256 `a56b4a4b0f583a5b5375e97a6d5e52d4523d69d66b130d25d41f8732d0f41505`, and candidate SHA-256 `2612c7291ad6e53b2c2335cda6a12060a1d0ed1f77c7090152ace688c2a8af8a`.
+M04c intermediate binding uses source SHA-256 `070f6256be7dcb522e6cea2327831c076e1863332b37b42f6a7362f33c6c65c3`, patch SHA-256 `a56b4a4b0f583a5b5375e97a6d5e52d4523d69d66b130d25d41f8732d0f41505`, and candidate SHA-256 `2612c7291ad6e53b2c2335cda6a12060a1d0ed1f77c7090152ace688c2a8af8a`.
 
-M04d current binding uses source SHA-256 `070f6256be7dcb522e6cea2327831c076e1863332b37b42f6a7362f33c6c65c3`, patch SHA-256 `265f1fa612718bf52cb762e11735b0e474e9a256bc9770aa6416d78d1043ed61`, and candidate SHA-256 `7c240842de50b39ea64cc91f01c6dddcd0678edf94377176cd3c8009f8aba5fa`.
+M04d intermediate binding uses source SHA-256 `070f6256be7dcb522e6cea2327831c076e1863332b37b42f6a7362f33c6c65c3`, patch SHA-256 `265f1fa612718bf52cb762e11735b0e474e9a256bc9770aa6416d78d1043ed61`, and candidate SHA-256 `7c240842de50b39ea64cc91f01c6dddcd0678edf94377176cd3c8009f8aba5fa`.
+
+Phase 4 refreshed these bindings after adding terminal AWS retirement to the admission history. The patch sites and selected assertions are unchanged. Campaigns recorded above apply to their historical source revisions.
+
+| Variant | Source SHA-256 | Binding SHA-256 | Candidate SHA-256 |
+|---|---|---|---|
+| `M04a` | `b92a5efff9d96d90bd010dba724a08b9a147d5c41b9c72df75590bfe5c9c63ef` | `3ae7b4de9c729eaa495e39257a0ffc3da769a4ea08595cb4a9cd7f7867f0146d` | `28cb9047e2ba1cb79561f299b08060468e3a383fbf275ba8cace50a9cc998b5d` |
+| `M04b` | `b92a5efff9d96d90bd010dba724a08b9a147d5c41b9c72df75590bfe5c9c63ef` | `63befa7492f7126a090d076d46915ca535dcc799f14a674e0b690cdb1c6f190d` | `7e918d9e6cb032c3bb42e106192f01ad87e5701e46b761b48653daf6998fb51b` |
+| `M05` | `b92a5efff9d96d90bd010dba724a08b9a147d5c41b9c72df75590bfe5c9c63ef` | `5400068e5f4b2c73265be6b8fc1a2e7837c2b998136e695a439abbe460a13383` | `057b15c99aecac483ab39e88021b072655d97e28c0ff5bc5bd130411cf394ee6` |
+| `M04c` | `1839060801cca9693defba989ac2d15c83b4fabbbf05fb7690e743e249744ef2` | `7bf077ce04141e0c3aa2496ca255756b96cd6a237ebae43d195270fe4ff50143` | `9a3af735d018240bd0d8cc763f451d80a3e37298e7d9a5fed51b2a12d27228a7` |
+| `M04d` | `1839060801cca9693defba989ac2d15c83b4fabbbf05fb7690e743e249744ef2` | `3c1d31dbf0035c40f90844755a711418a6bf3024f4562ad0773e39a48d713387` | `6d1ff1f7d0475295573ee890781f17f867d32927c9416e1941b3d74fde920270` |
+
+The retained mirror now uses these reviewed Phase 3 source bindings.
+The assertions and mutation sites are unchanged.
+
+| Variant | Source SHA-256 | Binding SHA-256 | Candidate SHA-256 |
+|---|---|---|---|
+| `M04c` | `be4b4637bfeb70c634d80fd4b63763adc147bfa8b3a7b13b7c2e6b08bac10aab` | `254e35cf02b4976da33c890779f333e7dab809b66312feb99a4eb01f6bca57b3` | `bffdf410eb2c1e16e3d38a91104db0f5274af232bbd87cb2a8c3dfaa7e5a2522` |
+| `M04d` | `be4b4637bfeb70c634d80fd4b63763adc147bfa8b3a7b13b7c2e6b08bac10aab` | `b91bcc889d8f360aac4cea40f22ac98b12fe4c506efda89e45429b58507a5d98` | `88b63d14cde9bd709b1fc6f02bf508538c850d5c8af3bf80b08cdb1d7473a877` |
 
 ### Phase 2 assertion bindings
 
@@ -282,6 +393,16 @@ disagreement is permitted. Its binding digest is
 `21b28e5ab6d01a75283fe9b15828c6e561115340f4f3c9ef87bab3d1f6053e4d` and the
 candidate source SHA-256 is
 `37dc65b9a1386118736e98827f8b88b67638a0f4dc95350dddf37f9046fb4b5f`.
+
+The current reviewed Phase 1 bindings below retain the original assertion and
+patch site for each case. Earlier campaign results retain their original digests.
+
+| Variant | Source SHA-256 | Binding SHA-256 | Candidate SHA-256 |
+|---|---|---|---|
+| `M01-unknown-recreate` | `81af68089f13fcc4c3893009ffcac8938d5020f352eb20e4c818d9ca50a49a4b` | `d6606fc0e6fb80fee81bd8009892ee03d217ff27d46651fc669a1a0b72fb93e1` | `6cb720684453a8c6fe3da154093fb187c6d6c464ff9d7f8e030790afffb196a1` |
+| `M01-authority-unobservable` | `003d10583f151dda114a8850ccb068df88b66a46cc964ee62a3b543fd5f9ec28` | `4b4801504720baa1f06b78493d64e752a668d3ef7b84b58cb46501f314716215` | `4e2cb037fcf10e1156e295485658589d767b1f8b9a9b5fd646473fe68c1d8f1a` |
+| `M01-foreign-namespace-cleanup` | `cf971205bf379865d7d9b4d2fcc6c0bfa1604861a85790b10251f46ea8cb0f0e` | `cba734e81187503a2e53c98f3e8c6f2c33ea152e5864bfb7ad7fa86b7868ca06` | `e925e965ae6391e983ef7b253302f0a884d1bff159c8cede64589ee0b83e4b05` |
+| `M01-replaced-namespace` | `cf971205bf379865d7d9b4d2fcc6c0bfa1604861a85790b10251f46ea8cb0f0e` | `119a057fcc96b07151760cb8e7de23209dc7a52922b7b291789cec4205c3e276` | `5cff905413c19ff6bdb5088bf6b71ecf86d12035033508ff52c16f70b6939da1` |
 
 ### Phase 0 assertion bindings
 
@@ -337,11 +458,11 @@ their original build. The registered replay is pending.
 
 | Variant | Source SHA-256 | Binding SHA-256 | Candidate SHA-256 |
 |---|---|---|---|
-| `M00-future-dependency` | `db296023a0fb91727b57c4b52d45d3adbd7da70b4e9b624a1497d130dd6e82f5` | `08f34c8aa4ee0dde6797500cb6cc602d68198f5394504c5e6c0794e34b3567bb` | `23916bfe58a2662aaad4635868bf64d03d8ab042bd42dfa152941a6c3fb940ad` |
-| `M00-invalid-remover` | `db296023a0fb91727b57c4b52d45d3adbd7da70b4e9b624a1497d130dd6e82f5` | `5655b1b9145512a6e4a42014310f7e53d342fc41412116d55bbdf8a5291204c4` | `630ec88932fcf1ef04ebc0363f7310c535078f40bd096a0f09ebd502197aa215` |
-| `M00-missing-evidence` | `db296023a0fb91727b57c4b52d45d3adbd7da70b4e9b624a1497d130dd6e82f5` | `8159ef86ef5e5d2f16244089ec5f8927d834b79092e1df8f34fb5bd88a97c9f5` | `f97b267020643b5b037570dc960fba46fcd7ec25b69af5c800de03269cab4984` |
-| `M00-foreign-evidence` | `db296023a0fb91727b57c4b52d45d3adbd7da70b4e9b624a1497d130dd6e82f5` | `eb6d2bbf63c26c8ee67c52d5ce8187f0ae731c31333ebdc8428d5aa2567ded23` | `61be07dde762bdebc3e6786a6aa9b15e1de71f5b40772c912dbf033510114ffc` |
-| `M00-missing-current-source` | `db296023a0fb91727b57c4b52d45d3adbd7da70b4e9b624a1497d130dd6e82f5` | `1c7150a66bc1a79355c53b90cf467b19bd833c4a5967e55b79e646054616173c` | `74744f5134337a1f0259c81121103baa478cb14dbf4bd507f9acd50f8291db8d` |
+| `M00-future-dependency` | `d6b4a5e65ddcb3c777a2f47cfffcba0b7fbeb030ee3c24305f925d9c42abf634` | `c3ca556654495b6ad3396d3377bb5f6e63723fc701211624bf4e22ca645d8226` | `dff53bb1e06d4bc23512642eb67f884d0e31bff19b599ab45d896b14e981c082` |
+| `M00-invalid-remover` | `d6b4a5e65ddcb3c777a2f47cfffcba0b7fbeb030ee3c24305f925d9c42abf634` | `e3c3bbd959a53a57d5dfa4d3cef156c6de173b6f2eda8c3c42f5c5fbd9315168` | `ff46a5b49c13fb5c454b4e47b65d9ea9b16aefe271c5feedc5099bab3e1929dc` |
+| `M00-missing-evidence` | `d6b4a5e65ddcb3c777a2f47cfffcba0b7fbeb030ee3c24305f925d9c42abf634` | `ed1f74f6ed9755e4c5b2f78911224b727f9f0d1c373789a4c4b4d101f89e7c9b` | `92eb4c910b9469a756755ffcd221569dccac2563e13b6536dd608aabc3db55eb` |
+| `M00-foreign-evidence` | `d6b4a5e65ddcb3c777a2f47cfffcba0b7fbeb030ee3c24305f925d9c42abf634` | `8cc0f1f7ca5cb8567b2108c0936254b8246b41db930c50a7cc391996e4743e76` | `185fc0dfcadaf1f7927aabfa2c8a00160448a87e7fcd123459055e75e875a920` |
+| `M00-missing-current-source` | `d6b4a5e65ddcb3c777a2f47cfffcba0b7fbeb030ee3c24305f925d9c42abf634` | `086d71f0b22fde86fb384e02dc3278bb61f0ea21ed82840c24a9eb40004c5914` | `642d5b5e03a48eda72a976e151bb7b68534a02895d27544dcceed6ffbcdcc581` |
 
 ## Result rules
 

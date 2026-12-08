@@ -30,6 +30,8 @@ module Prodbox.Aws.Native.Iam
   , simulatePrincipalPolicyPausing
   , encodeSimulatePrincipalPolicyForm
   , parseSimulatePrincipalPolicyResponse
+  , iamListUsersAction
+  , probeListUsersPermission
   , iamEndpoint
   , iamScope
   , encodeCreateUserForm
@@ -46,6 +48,7 @@ module Prodbox.Aws.Native.Iam
   , encodeListUserTagsForm
   , encodeCreateRoleForm
   , encodeGetRoleForm
+  , encodeUpdateRoleMaxSessionDurationForm
   , encodeUpdateAssumeRolePolicyForm
   , encodePutRolePolicyForm
   , encodeGetRolePolicyForm
@@ -57,24 +60,30 @@ module Prodbox.Aws.Native.Iam
   , parseListAccessKeysResponse
   , parseGetUserPolicyResponse
   , parseListUserTagsResponse
+  , parseListRoleTagsResponse
   , parseGetRoleResponse
   , parseGetRolePolicyResponse
   )
 where
 
+import Control.Applicative ((<|>))
 import Control.Concurrent (threadDelay)
-import Control.Monad (void)
+import Control.Monad (guard, unless, void)
 import Data.Bifunctor (first)
 import Data.ByteString (ByteString)
+import Data.ByteString qualified as ByteString
 import Data.ByteString.Char8 qualified as BS8
-import Data.List (sort)
+import Data.Char (isSpace)
+import Data.List (nub, sort)
 import Data.Text (Text)
 import Data.Text qualified as Text
-import Data.Text.Encoding (decodeUtf8, encodeUtf8)
+import Data.Text.Encoding (decodeUtf8, decodeUtf8', encodeUtf8)
 import Network.HTTP.Types.URI (urlDecode)
+import Numeric.Natural (Natural)
 import Prodbox.Aws.CredentialHandle
   ( CredentialHandle
   , SecretString (SecretString)
+  , SessionCredentialHandle
   , credentialHandleSecurityToken
   , toSigV4Credentials
   )
@@ -98,8 +107,9 @@ import Prodbox.Aws.Native.Wire
   , performAwsRequest
   , renderFormBody
   )
-import Prodbox.Aws.Native.Xml (extractAll, extractFirst)
+import Prodbox.Aws.Native.Xml (extractAll, extractFirst, xmlUnescape)
 import Prodbox.Aws.Region (awsGlobalServiceRegion)
+import Text.Read (readMaybe)
 
 data CreateUserResult = CreateUserResult
   { createUserName :: !Text
@@ -134,6 +144,7 @@ data IamRoleObservation
       { iamRoleName :: !Text
       , iamRoleArn :: !Text
       , iamRoleAssumePolicyDocument :: !Text
+      , iamRoleMaxSessionDuration :: !(Maybe Natural)
       }
   deriving (Eq, Show)
 
@@ -161,6 +172,7 @@ data IamTag = IamTag
 
 data IamClient = IamClient
   { createUser :: Text -> IO (Either AwsClientError CreateUserResult)
+  , createUserWithTags :: Text -> [IamTag] -> IO (Either AwsClientError CreateUserResult)
   , observeUser :: Text -> IO (Either AwsClientError IamUserObservation)
   , createAccessKey :: Text -> IO (Either AwsClientError CreateAccessKeyResult)
   , listAccessKeys :: Text -> IO (Either AwsClientError [AccessKeyMetadata])
@@ -179,9 +191,13 @@ data IamClient = IamClient
   -- attached, and IAM then refuses to delete the principal forever.
   , tagUser :: Text -> [IamTag] -> IO (Either AwsClientError ())
   , listUserTags :: Text -> IO (Either AwsClientError [IamTag])
+  , observeUserHasNoExternalAccess :: Text -> IO (Either AwsClientError Bool)
   , deleteUser :: Text -> IO (Either AwsClientError ())
-  , createRole :: Text -> Text -> IO (Either AwsClientError ())
+  , createRole :: Text -> Text -> Natural -> IO (Either AwsClientError ())
+  , createRoleWithTags :: Text -> Text -> Natural -> [IamTag] -> IO (Either AwsClientError ())
   , observeRole :: Text -> IO (Either AwsClientError IamRoleObservation)
+  , listRoleTags :: Text -> IO (Either AwsClientError [IamTag])
+  , updateRoleMaxSessionDuration :: Text -> Natural -> IO (Either AwsClientError ())
   , updateAssumeRolePolicy :: Text -> Text -> IO (Either AwsClientError ())
   , putRoleInlinePolicy :: Text -> Text -> Text -> IO (Either AwsClientError ())
   , observeRoleInlinePolicy
@@ -195,7 +211,8 @@ data IamClient = IamClient
 newIamClient :: CredentialHandle origin -> NativeAwsSender -> IamClient
 newIamClient handle sender =
   IamClient
-    { createUser = runCreateUser handle sender
+    { createUser = \name -> runCreateUser handle sender name []
+    , createUserWithTags = runCreateUser handle sender
     , observeUser = runObserveUser handle sender
     , createAccessKey = runCreateAccessKey handle sender
     , listAccessKeys = runListAccessKeys handle sender
@@ -206,9 +223,13 @@ newIamClient handle sender =
     , listUserInlinePolicies = runListUserPolicies handle sender
     , tagUser = runTagUser handle sender
     , listUserTags = runListUserTags handle sender
+    , observeUserHasNoExternalAccess = runObserveUserHasNoExternalAccess handle sender
     , deleteUser = runDeleteUser handle sender
-    , createRole = runCreateRole handle sender
+    , createRole = \name trust seconds -> runCreateRole handle sender name trust seconds []
+    , createRoleWithTags = runCreateRole handle sender
     , observeRole = runObserveRole handle sender
+    , listRoleTags = runListRoleTags handle sender
+    , updateRoleMaxSessionDuration = runUpdateRoleMaxSessionDuration handle sender
     , updateAssumeRolePolicy = runUpdateAssumeRolePolicy handle sender
     , putRoleInlinePolicy = runPutRolePolicy handle sender
     , observeRoleInlinePolicy = runObserveRolePolicy handle sender
@@ -222,6 +243,24 @@ iamEndpoint = AwsEndpoint "https://iam.amazonaws.com" "iam.amazonaws.com"
 -- | IAM is a global service and signs under AWS's fixed global-service region.
 iamScope :: AwsScope
 iamScope = AwsScope awsGlobalServiceRegion "iam"
+
+iamListUsersAction :: Text
+iamListUsersAction = "iam:ListUsers"
+
+-- | Request a bounded IAM read using the assumed-role session. Only the API
+-- result matters to the permissions probe, so no user records are decoded.
+probeListUsersPermission
+  :: SessionCredentialHandle -> NativeAwsSender -> IO (Either AwsClientError ())
+probeListUsersPermission handle sender =
+  fmap void $
+    performAwsRequest
+      sender
+      ( \timestamp ->
+          signIamForm handle timestamp [("Action", "ListUsers"), ("Version", "2010-05-08"), ("MaxItems", "1")]
+      )
+      iamListUsersAction
+      Idempotent
+      XmlErrorFormat
 
 encodeCreateUserForm :: Text -> [(ByteString, ByteString)]
 encodeCreateUserForm userName =
@@ -300,7 +339,10 @@ encodeTagUserForm userName tags =
   , ("Version", "2010-05-08")
   , ("UserName", encodeUtf8 userName)
   ]
-    <> concatMap encodeTag (zip [(1 :: Int) ..] tags)
+    <> encodeTags tags
+
+encodeTags :: [IamTag] -> [(ByteString, ByteString)]
+encodeTags = concatMap encodeTag . zip [(1 :: Int) ..]
  where
   encodeTag (index, IamTag key value) =
     [ (member index "Key", encodeUtf8 key)
@@ -317,17 +359,26 @@ encodeListUserTagsForm userName =
   , ("MaxItems", "100")
   ]
 
-encodeCreateRoleForm :: Text -> Text -> [(ByteString, ByteString)]
-encodeCreateRoleForm roleName trustPolicy =
+encodeCreateRoleForm :: Text -> Text -> Natural -> [(ByteString, ByteString)]
+encodeCreateRoleForm roleName trustPolicy maximumSeconds =
   [ ("Action", "CreateRole")
   , ("Version", "2010-05-08")
   , ("RoleName", encodeUtf8 roleName)
   , ("AssumeRolePolicyDocument", encodeUtf8 trustPolicy)
+  , ("MaxSessionDuration", BS8.pack (show maximumSeconds))
   ]
 
 encodeGetRoleForm :: Text -> [(ByteString, ByteString)]
 encodeGetRoleForm roleName =
   [("Action", "GetRole"), ("Version", "2010-05-08"), ("RoleName", encodeUtf8 roleName)]
+
+encodeUpdateRoleMaxSessionDurationForm :: Text -> Natural -> [(ByteString, ByteString)]
+encodeUpdateRoleMaxSessionDurationForm roleName maximumSeconds =
+  [ ("Action", "UpdateRole")
+  , ("Version", "2010-05-08")
+  , ("RoleName", encodeUtf8 roleName)
+  , ("MaxSessionDuration", BS8.pack (show maximumSeconds))
+  ]
 
 encodeUpdateAssumeRolePolicyForm :: Text -> Text -> [(ByteString, ByteString)]
 encodeUpdateAssumeRolePolicyForm roleName trustPolicy =
@@ -440,16 +491,21 @@ parseListUserPoliciesResponse body = do
       "ListUserPolicies: missing <ListUserPoliciesResult>"
       (extractFirst "<ListUserPoliciesResult>" "</ListUserPoliciesResult>" body)
   truncated <- elementText "IsTruncated" result
-  names <-
-    note
-      "ListUserPolicies: missing <PolicyNames>"
-      (extractFirst "<PolicyNames>" "</PolicyNames>" result)
-  if truncated == "false"
-    then Right (map decodeUtf8 (extractAll "<member>" "</member>" names))
-    else
-      if truncated == "true"
-        then Left "ListUserPolicies: bounded inline-policy listing was truncated"
-        else Left "ListUserPolicies: invalid <IsTruncated> value"
+  case truncated of
+    "false" -> do
+      names <- note "ListUserPolicies: missing <PolicyNames>" (takeIamCollection "PolicyNames" result)
+      policies <-
+        note "ListUserPolicies: invalid inline-policy inventory" (parseIamMembers 101 nonemptyLeaf names)
+      if length (nub policies) == length policies
+        then Right policies
+        else Left "ListUserPolicies: duplicate inline policy"
+    "true" -> Left "ListUserPolicies: bounded inline-policy listing was truncated"
+    _ -> Left "ListUserPolicies: invalid <IsTruncated> value"
+ where
+  nonemptyLeaf raw = do
+    name <- parseIamLeaf raw
+    guard (not (Text.null name))
+    pure name
 
 parseGetUserPolicyResponse :: ByteString -> Either String Text
 parseGetUserPolicyResponse body = do
@@ -461,23 +517,78 @@ parseGetUserPolicyResponse body = do
   pure (decodeUtf8 (urlDecode True encodedDocument))
 
 parseListUserTagsResponse :: ByteString -> Either String [IamTag]
-parseListUserTagsResponse body = do
+parseListUserTagsResponse = parseListIamTagsResponse "ListUserTags"
+
+parseListRoleTagsResponse :: ByteString -> Either String [IamTag]
+parseListRoleTagsResponse = parseListIamTagsResponse "ListRoleTags"
+
+parseListIamTagsResponse :: ByteString -> ByteString -> Either String [IamTag]
+parseListIamTagsResponse action body = do
   result <-
     note
-      "ListUserTags: missing <ListUserTagsResult>"
-      (extractFirst "<ListUserTagsResult>" "</ListUserTagsResult>" body)
+      (label ++ ": missing result")
+      (extractFirst ("<" <> resultTag <> ">") ("</" <> resultTag <> ">") body)
   truncated <- elementText "IsTruncated" result
-  if truncated == "false"
-    then traverse parseTag (extractAll "<member>" "</member>" result)
-    else
-      if truncated == "true"
-        then Left "ListUserTags: bounded tag inventory was truncated"
-        else Left "ListUserTags: invalid <IsTruncated> value"
+  case truncated of
+    "false" -> do
+      tagBody <-
+        note
+          (label ++ ": missing tag inventory")
+          (takeIamCollection "Tags" result)
+      tags <- note (label ++ ": invalid tag inventory") (parseIamMembers 50 parseTag tagBody)
+      if length (nub (map iamTagKey tags)) == length tags
+        then Right tags
+        else Left (label ++ ": invalid tag inventory")
+    "true" -> Left (label ++ ": bounded tag inventory was truncated")
+    _ -> Left (label ++ ": invalid <IsTruncated> value")
  where
+  label = BS8.unpack action
+  resultTag = action <> "Result"
   parseTag member =
-    IamTag
-      <$> elementText "Key" member
-      <*> elementText "Value" member
+    parseFields "Key" "Value" IamTag member <|> parseFields "Value" "Key" (flip IamTag) member
+  parseFields firstName secondName combine input = do
+    (firstField, secondField) <- takeIamElement firstName input
+    (secondValue, rest) <- takeIamElement secondName secondField
+    guard (BS8.all isSpace rest)
+    tag <- combine <$> parseIamLeaf firstField <*> parseIamLeaf secondValue
+    guard (not (Text.null (iamTagKey tag)))
+    pure tag
+
+parseIamMembers :: Int -> (ByteString -> Maybe value) -> ByteString -> Maybe [value]
+parseIamMembers remaining parseMember input
+  | ByteString.null content = Just []
+  | remaining <= 0 = Nothing
+  | otherwise = do
+      (member, rest) <- takeIamElement "member" content
+      (:) <$> parseMember member <*> parseIamMembers (remaining - 1) parseMember rest
+ where
+  content = BS8.dropWhile isSpace input
+
+parseIamLeaf :: ByteString -> Maybe Text
+parseIamLeaf raw = do
+  guard (not (BS8.elem '<' raw))
+  either (const Nothing) Just (decodeUtf8' (xmlUnescape raw))
+
+-- Require an explicit, unique list wrapper even when it has no members.
+takeIamCollection :: ByteString -> ByteString -> Maybe ByteString
+takeIamCollection name input = do
+  let prefix = "<" <> name
+      (_, matching) = ByteString.breakSubstring prefix input
+  (collection, rest) <- takeIamElement name matching
+  guard (not (prefix `ByteString.isInfixOf` rest))
+  pure collection
+
+takeIamElement :: ByteString -> ByteString -> Maybe (ByteString, ByteString)
+takeIamElement name input
+  | Just rest <- ByteString.stripPrefix ("<" <> name <> "/>") content = Just ("", rest)
+  | Just rest <- ByteString.stripPrefix ("<" <> name <> " />") content = Just ("", rest)
+  | otherwise = do
+      afterOpen <- ByteString.stripPrefix ("<" <> name <> ">") content
+      let closing = "</" <> name <> ">"
+          (bodyBytes, closeAndRest) = ByteString.breakSubstring closing afterOpen
+      (bodyBytes,) <$> ByteString.stripPrefix closing closeAndRest
+ where
+  content = BS8.dropWhile isSpace input
 
 parseGetRoleResponse :: ByteString -> Either String IamRoleObservation
 parseGetRoleResponse body = do
@@ -485,12 +596,20 @@ parseGetRoleResponse body = do
   roleName <- elementText "RoleName" role
   roleArn <- elementText "Arn" role
   encodedTrust <- elementBytes "AssumeRolePolicyDocument" role
+  maximumSeconds <-
+    traverse parseMaximumSeconds (extractFirst "<MaxSessionDuration>" "</MaxSessionDuration>" role)
   pure
     IamRolePresent
       { iamRoleName = roleName
       , iamRoleArn = roleArn
       , iamRoleAssumePolicyDocument = decodeUtf8 (urlDecode True encodedTrust)
+      , iamRoleMaxSessionDuration = maximumSeconds
       }
+ where
+  parseMaximumSeconds encoded =
+    case readMaybe (BS8.unpack encoded) of
+      Just seconds | seconds >= 3600 && seconds <= 43200 -> Right seconds
+      _ -> Left "GetRole: invalid MaxSessionDuration"
 
 parseGetRolePolicyResponse :: ByteString -> Either String Text
 parseGetRolePolicyResponse body = do
@@ -502,12 +621,16 @@ parseGetRolePolicyResponse body = do
   pure (decodeUtf8 (urlDecode True encodedDocument))
 
 runCreateUser
-  :: CredentialHandle origin -> NativeAwsSender -> Text -> IO (Either AwsClientError CreateUserResult)
-runCreateUser handle sender userName = do
+  :: CredentialHandle origin
+  -> NativeAwsSender
+  -> Text
+  -> [IamTag]
+  -> IO (Either AwsClientError CreateUserResult)
+runCreateUser handle sender userName tags = do
   raw <-
     performAwsRequest
       sender
-      (\ts -> signIamForm handle ts (encodeCreateUserForm userName))
+      (\ts -> signIamForm handle ts (encodeCreateUserForm userName <> encodeTags tags))
       "iam:CreateUser"
       Idempotent
       XmlErrorFormat
@@ -685,6 +808,45 @@ runListUserPolicies handle sender userName = do
       | otherwise -> Left err
     Right body -> first AwsResponseParseFailure (parseListUserPoliciesResponse body)
 
+-- | Prove that a user has neither attached managed policies nor group
+-- membership. An unavailable or truncated inventory cannot prove isolation.
+runObserveUserHasNoExternalAccess
+  :: CredentialHandle origin
+  -> NativeAwsSender
+  -> Text
+  -> IO (Either AwsClientError Bool)
+runObserveUserHasNoExternalAccess handle sender userName = do
+  attached <- readMembership "ListAttachedUserPolicies" "AttachedPolicies"
+  groups <- readMembership "ListGroupsForUser" "Groups"
+  pure ((&&) <$> attached <*> groups)
+ where
+  readMembership operation collection = do
+    response <-
+      performAwsRequest
+        sender
+        ( \timestamp ->
+            signIamForm
+              handle
+              timestamp
+              [("Action", operation), ("Version", "2010-05-08"), ("UserName", encodeUtf8 userName)]
+        )
+        ("iam:" <> decodeUtf8 operation)
+        Idempotent
+        XmlErrorFormat
+    pure (response >>= first AwsResponseParseFailure . parseMembership operation collection)
+
+  parseMembership operation collection body = do
+    let tag = operation <> "Result"
+    result <-
+      note
+        "IAM membership response is missing its result"
+        (extractFirst ("<" <> tag <> ">") ("</" <> tag <> ">") body)
+    truncated <- elementText "IsTruncated" result
+    unless (truncated == "false") (Left "IAM membership inventory is incomplete")
+    members <-
+      note "IAM membership response is missing its inventory" (takeIamCollection collection result)
+    pure (ByteString.null (BS8.dropWhile isSpace members))
+
 runDeleteAccessKey
   :: CredentialHandle origin
   -> NativeAwsSender
@@ -787,6 +949,24 @@ runListUserTags handle sender userName = do
       | otherwise -> Left err
     Right body -> first AwsResponseParseFailure (parseListUserTagsResponse body)
 
+runListRoleTags
+  :: CredentialHandle origin -> NativeAwsSender -> Text -> IO (Either AwsClientError [IamTag])
+runListRoleTags handle sender roleName = do
+  let form =
+        [ ("Action", "ListRoleTags")
+        , ("Version", "2010-05-08")
+        , ("RoleName", encodeUtf8 roleName)
+        , ("MaxItems", "100")
+        ]
+  raw <-
+    performAwsRequest
+      sender
+      (\ts -> signIamForm handle ts form)
+      "iam:ListRoleTags"
+      Idempotent
+      XmlErrorFormat
+  pure (raw >>= first AwsResponseParseFailure . parseListRoleTagsResponse)
+
 runDeleteUser
   :: CredentialHandle origin
   -> NativeAwsSender
@@ -804,12 +984,16 @@ runCreateRole
   -> NativeAwsSender
   -> Text
   -> Text
+  -> Natural
+  -> [IamTag]
   -> IO (Either AwsClientError ())
-runCreateRole handle sender roleName trustPolicy = do
+runCreateRole handle sender roleName trustPolicy maximumSeconds tags = do
   raw <-
     performAwsRequest
       sender
-      (\ts -> signIamForm handle ts (encodeCreateRoleForm roleName trustPolicy))
+      ( \ts ->
+          signIamForm handle ts (encodeCreateRoleForm roleName trustPolicy maximumSeconds <> encodeTags tags)
+      )
       "iam:CreateRole"
       Idempotent
       XmlErrorFormat
@@ -833,6 +1017,21 @@ runObserveRole handle sender roleName = do
       | isNoSuchEntity err -> Right IamRoleAbsent
       | otherwise -> Left err
     Right body -> first AwsResponseParseFailure (parseGetRoleResponse body)
+
+runUpdateRoleMaxSessionDuration
+  :: CredentialHandle origin
+  -> NativeAwsSender
+  -> Text
+  -> Natural
+  -> IO (Either AwsClientError ())
+runUpdateRoleMaxSessionDuration handle sender roleName maximumSeconds =
+  fmap void $
+    performAwsRequest
+      sender
+      (\ts -> signIamForm handle ts (encodeUpdateRoleMaxSessionDurationForm roleName maximumSeconds))
+      "iam:UpdateRole"
+      Idempotent
+      XmlErrorFormat
 
 runUpdateAssumeRolePolicy
   :: CredentialHandle origin

@@ -6,6 +6,7 @@ module Prodbox.Control.ServiceSupport
   , run
   , runWithEnvironment
   , importImageStep
+  , stageDaemonImageStep
   , maxServiceAttempts
   , serviceAttemptNamespace
   , serviceAttemptRecordName
@@ -21,7 +22,9 @@ import Prodbox.Subprocess
   , captureSubprocessWithInputBounded
   )
 import System.Exit (ExitCode (..))
+import System.FilePath ((</>))
 import System.IO (IOMode (ReadMode), withBinaryFile)
+import System.IO.Temp (withTempDirectory)
 
 data ServiceStep = ServiceStep
   { serviceStepName :: !String
@@ -131,3 +134,39 @@ importImageStep docker name path reference node = do
         (Right (code, _, err), _) | code /= 0 -> ServiceStep name False ("import exit " ++ show code ++ ": " ++ take 200 err)
         (Left failure, _) -> ServiceStep name False ("import not run: " ++ take 200 failure)
         _ -> ServiceStep name False (reference ++ " not listed in the node after import")
+
+-- The Authority's PullNever Pod must have its image in the selected node
+-- even when the same reference is already published by the host daemon.
+stageDaemonImageStep
+  :: (Int -> [String] -> ByteString.ByteString -> IO (Either String (Int, String, String)))
+  -> FilePath
+  -> String
+  -> String
+  -> String
+  -> IO ServiceStep
+stageDaemonImageStep docker root name reference node = do
+  present <-
+    docker 60 ["exec", node, "ctr", "--namespace", "k8s.io", "images", "ls", "-q"] ByteString.empty
+  case present of
+    Right (0, out, _)
+      | reference `elem` lines out ->
+          pure (ServiceStep name True (reference ++ " is already registered in the node's containerd"))
+      | otherwise -> do
+          staged <- try (withTempDirectory root "authority-image-" saveAndImport)
+          pure $ case staged of
+            Left (_ :: IOException) -> ServiceStep name False "could not stage the runtime archive in the selected root"
+            Right step -> step
+    _ -> pure (ServiceStep name False "the selected node's image inventory is unobservable")
+ where
+  saveAndImport directory = do
+    let archive = directory </> "runtime.tar"
+    saved <- docker 120 ["save", "--output", archive, reference] ByteString.empty
+    case saved of
+      Right (0, _, _) -> importImageStep docker name archive reference node
+      _ ->
+        pure
+          ( ServiceStep
+              name
+              False
+              ("could not save the exact runtime " ++ reference ++ " from the selected Docker daemon")
+          )

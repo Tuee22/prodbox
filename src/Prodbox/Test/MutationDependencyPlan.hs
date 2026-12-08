@@ -87,16 +87,25 @@ parseUnit = Aeson.withObject "Cabal plan unit" $ \fields -> do
   identifier <- fields Aeson..: "id"
   package <- fields Aeson..: "pkg-name"
   component <- fromMaybe "" <$> fields Aeson..:? "component-name"
-  requires <- fromMaybe [] <$> fields Aeson..:? "depends"
-  tools <- fromMaybe [] <$> fields Aeson..:? "exe-depends"
+  direct <- dependencyEdges fields
+  components <- fields Aeson..:? "components" Aeson..!= (Map.empty :: Map.Map String Aeson.Value)
+  grouped <-
+    concat <$> traverse (Aeson.withObject "Cabal plan component" dependencyEdges) (Map.elems components)
+  let requires = direct ++ grouped
   kind <- fields Aeson..: "type"
   style <- fields Aeson..:? "style"
   source <- fields Aeson..:? "pkg-src"
   digest <- fields Aeson..:? "pkg-src-sha256"
   guard
-    (validUnitId identifier && length (requires ++ tools) <= 4096 && all validUnitId (requires ++ tools))
-  pure (PlanUnit identifier package component (requires ++ tools) (custody kind style source digest))
+    (validUnitId identifier && length requires <= 4096 && all validUnitId requires)
+  pure (PlanUnit identifier package component requires (custody kind style source digest))
  where
+  -- Custom setup packages can place both build-tool and library edges under
+  -- their individual components rather than on the package entry.
+  dependencyEdges componentFields =
+    (++)
+      <$> (componentFields Aeson..:? "depends" Aeson..!= [])
+      <*> (componentFields Aeson..:? "exe-depends" Aeson..!= [])
   custody :: String -> Maybe String -> Maybe Aeson.Value -> Maybe String -> UnitCustody
   custody kind style source digest = case (kind, style, source, digest) of
     ("pre-existing", Nothing, Nothing, Nothing) -> CompilerUnit

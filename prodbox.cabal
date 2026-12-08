@@ -134,6 +134,8 @@ library
         Prodbox.Aws.Native.Iam
         Prodbox.Aws.Native.Route53
         Prodbox.Aws.Native.S3
+        Prodbox.Aws.Native.S3Canary
+        Prodbox.Aws.Native.S3Versions
         Prodbox.Aws.Native.ServiceQuotas
         Prodbox.Aws.Region
         Prodbox.Aws.SigV4
@@ -228,16 +230,25 @@ library
         Prodbox.PublicImagePins
         Prodbox.Control.PlatformImages
         Prodbox.Control.PlatformCatalog
+        Prodbox.Control.PlatformCapacity
         Prodbox.Control.PlatformHelm
         Prodbox.Control.PlatformObserve
         Prodbox.Control.PlatformReconcile
+        Prodbox.Control.PlatformRemoval
         Prodbox.Control.PlatformRegistry
+        Prodbox.Control.PlatformRegistryMirror
+        Prodbox.Control.PlatformRetainedStorage
+        Prodbox.Control.PlatformRegistryRestart
         Prodbox.Control.PlatformSelection
         Prodbox.Control.ProviderIamVerifier
         Prodbox.Control.ProviderPrivilegeCheck
         Prodbox.Control.RuntimeImagePublication
         Prodbox.Control.ScopeAuthorityGenesis
+        Prodbox.Control.ScopeAuthorityBackupRetirement
         Prodbox.Control.ScopeCredentialProvisioning
+        Prodbox.Control.ScopePlatformAuthority
+        Prodbox.Control.ScopePlatformReconcile
+        Prodbox.Control.ScopeStorageQuota
         Prodbox.Control.ScopeVaultAlias
         Prodbox.Control.ScopeVaultTransport
         Prodbox.Control.TargetAgentDeploy
@@ -275,6 +286,8 @@ library
         Prodbox.Config.BootstrapProjection
         Prodbox.Config.BootstrapSetup
         Prodbox.Config.KindPlan
+        Prodbox.Config.KindRegistry
+        Prodbox.Config.LocalPlatformSpec
         Prodbox.Config.KindVolume
         Prodbox.Control.ArtifactImport
         Prodbox.Control.NodeArchive
@@ -329,6 +342,7 @@ library
         Prodbox.Control.ProtectedUnlock
         Prodbox.Control.BrokerClientCommand
         Prodbox.Control.AuthorityBackupDeploy
+        Prodbox.Control.AuthorityBackupWriterRetirement
         Prodbox.Control.AwsCredentialFlow
         Prodbox.Control.AuthorityDeploy
         Prodbox.Control.AuthorityJournalClient
@@ -483,6 +497,9 @@ library
         Prodbox.ControlPlane.Roughtime
         Prodbox.ControlPlane.Roughtime.Udp
         Prodbox.ControlPlane.AuthorityAdmissionEndpoint
+        Prodbox.ControlPlane.LocalPlatformOperationClient
+        Prodbox.ControlPlane.LocalPlatformOperationEndpoint
+        Prodbox.ControlPlane.LocalPlatformOperationProtocol
         Prodbox.ControlPlane.AuthorityProviderEndpoint
         Prodbox.ControlPlane.AuthorityControlClient
         Prodbox.ControlPlane.AuthorityAuthenticatedResponse
@@ -530,6 +547,8 @@ library
         Prodbox.ControlPlane.AuthorityBackupExportClient
         Prodbox.ControlPlane.AuthorityBackupExportEndpoint
         Prodbox.ControlPlane.AuthorityBackupReconcileProduction
+        Prodbox.ControlPlane.AuthorityBackupRetirementProduction
+        Prodbox.ControlPlane.AuthorityBackupWriterInventory
         Prodbox.ControlPlane.AuthorityBackupEndpoint
         Prodbox.ControlPlane.Capacity
         Prodbox.ControlPlane.Codec
@@ -575,6 +594,7 @@ library
         Prodbox.ControlPlane.ProviderWorkerAdapter
         Prodbox.ControlPlane.ProviderWorkerDiagnostic
         Prodbox.ControlPlane.ProviderWorkerExecution
+        Prodbox.ControlPlane.StorageCanaryProvider
         Prodbox.ControlPlane.ProviderWorkerClient
         Prodbox.ControlPlane.ProjectionImportEndpoint
         Prodbox.ControlPlane.ProjectionImportRegistration
@@ -677,6 +697,7 @@ library
         Prodbox.Gateway.Probe
         Prodbox.Gateway.Readiness
         Prodbox.Gateway.Routes
+        Prodbox.Gateway.RoleConfig
         Prodbox.Gateway.Settings
         Prodbox.Gateway.State
         Prodbox.Gateway.Types
@@ -723,10 +744,12 @@ library
         Prodbox.Lifecycle.Authority.Admission
         Prodbox.Lifecycle.Authority.AdmissionGate
         Prodbox.Lifecycle.Authority.BackupRepair
+        Prodbox.Lifecycle.Authority.BackupRetirement
         Prodbox.Lifecycle.Authority.BootstrapReconcile
         Prodbox.Lifecycle.Authority.ClientRegistry
         Prodbox.Lifecycle.Authority.ChartStatics
         Prodbox.Lifecycle.Authority.Config
+        Prodbox.Lifecycle.Authority.LocalPlatformOperation
         Prodbox.Lifecycle.Authority.Cutover
         Prodbox.Lifecycle.Authority.EpochTopology
         Prodbox.Lifecycle.Authority.EpochPromotion
@@ -865,6 +888,7 @@ library
         Prodbox.Lifecycle.ResourceClass
         Prodbox.Lifecycle.RuntimeProfile
         Prodbox.Lifecycle.ResourceRegistry
+        Prodbox.Lifecycle.StorageCanary
         Prodbox.Lifecycle.SmtpKeyRepair
         Prodbox.Lifecycle.SmtpKeyRepairInterpreter
         Prodbox.Lifecycle.OwnedResourceTagEvidence
@@ -1060,6 +1084,16 @@ library
         Prodbox.Test.Phase02BrokerRunner
         Prodbox.Test.Phase03Runner
         Prodbox.Test.Phase04Runner
+        Prodbox.Test.Phase05Runner
+        Prodbox.Test.Phase06Edge
+        Prodbox.Test.Phase06MinioEndpoint
+        Prodbox.Test.Phase06ObjectStore
+        Prodbox.Test.Phase06Persistence
+        Prodbox.Test.Phase06PortForward
+        Prodbox.Test.Phase06Postgres
+        Prodbox.Test.Phase06Pulsar
+        Prodbox.Test.Phase06Runner
+        Prodbox.Test.Phase06Volumes
         Prodbox.Test.Phase02Runner
         Prodbox.Test.ScenarioEvidence
         Prodbox.Test.ScenarioEvidenceStore
@@ -1255,6 +1289,7 @@ library
         vector ^>=0.13,
         websockets ^>=0.13,
         wuss ^>=2.0,
+        xml-conduit ^>=1.10.1.0,
         yaml ^>=0.11.11.2
 
 executable prodbox
@@ -1703,7 +1738,8 @@ test-suite prodbox-unit
         time ^>=1.12,
         transformers ^>=0.6,
         unix ^>=2.8.8.0,
-        vector ^>=0.13
+        vector ^>=0.13,
+        yaml ^>=0.11.11.2
 
 test-suite prodbox-integration
     type:             exitcode-stdio-1.0

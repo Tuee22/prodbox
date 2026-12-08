@@ -20,6 +20,7 @@ module Prodbox.Lifecycle.Authority.ProviderAdmissionEpoch.Internal
   , providerCredentialServingOperationInternal
   , validateProviderCredentialRecoveryView
   , ProviderCredentialMutationReservation
+  , providerCredentialMutationReservationIsRevoke
   , ProviderCredentialMutationOrigin
   , ProviderCredentialMutationRefusal (..)
   , mkProviderCredentialInstallReservation
@@ -2536,6 +2537,9 @@ mutationAction kind = case kind of
 
 reservationKind :: ProviderCredentialMutationReservation -> ProviderCredentialMutationKind
 reservationKind (ProviderCredentialMutationReservation _ _ _ kind) = kind
+
+providerCredentialMutationReservationIsRevoke :: ProviderCredentialMutationReservation -> Bool
+providerCredentialMutationReservationIsRevoke reservation = reservationKind reservation == ProviderCredentialRevoke
 
 providerCredentialLineageArchiveAction :: ProviderCredentialLineageArchive -> OperatorMaterialAction
 providerCredentialLineageArchiveAction (ProviderCredentialLineageArchive reservation _) = mutationAction (reservationKind reservation)

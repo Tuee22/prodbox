@@ -15,7 +15,7 @@ import Control.Exception (SomeException, displayException, throwIO, try)
 import Data.Bits (xor)
 import Data.ByteString qualified as ByteString
 import Data.ByteString.Base64 qualified as Base64
-import Data.Either (isLeft)
+import Data.Either (isLeft, isRight)
 import Data.IORef
   ( IORef
   , modifyIORef'
@@ -63,6 +63,7 @@ import Prodbox.Lifecycle.Lease
   )
 import Prodbox.Lifecycle.ProviderWorker.Evidence (providerEvidenceFromWireText)
 import Prodbox.Lifecycle.ProviderWorker.ProviderWork
+import Prodbox.Lifecycle.StorageCanary qualified as Canary
 import Prodbox.Lifecycle.TargetCommitIntent
   ( TargetValueDigest
   , sha256TargetValueDigest
@@ -260,6 +261,29 @@ controlPlaneProviderWorkerExecutionSuite =
         (providerCommittedIntentMaximumEncodedBytes * 2)
         (ByteString.replicate (providerCommittedIntentMaximumEncodedBytes + 1) 0)
         `shouldSatisfy` isIntentTooLarge
+
+    it "round-trips the A04-01 denied-read probe through the signed wire, beside the frozen legacy set" $ do
+      let intent = ObserveProviderReadiness ProviderReadinessDeniedIamRead
+          signed = signedIntentFor signingKey (defaultSpec intent)
+          encoded = encodeSignedProviderCommittedIntent signed
+          productionAuthority =
+            mustRight
+              ( mkAcceptedProviderAuthority
+                  issuerGenerationOne
+                  issuerIdentity
+                  signingPublicKey
+                  (AuthorityEpoch 4)
+                  fenceFive
+                  providerRevision
+                  (mkRegisteredProviderResources productionRegisteredProviderResources)
+              )
+      decodeSignedProviderCommittedIntent providerCommittedIntentMaximumEncodedBytes encoded
+        `shouldBe` Right signed
+      verifySignedProviderCommittedIntent productionAuthority admissionTime signed `shouldSatisfy` isRight
+      -- it shares the readiness wire tag with the STS probe and must stay distinct from it
+      encoded
+        `shouldNotBe` encodeSignedProviderCommittedIntent
+          (signedIntentFor signingKey (defaultSpec (ObserveProviderReadiness ProviderReadinessStsIdentity)))
 
     it "preserves the frozen pre-v3 envelope and every historical action ordinal" $ do
       let signed = signedIntentFor signingKey (defaultSpec defaultIntent)
@@ -917,6 +941,18 @@ controlPlaneProviderWorkerExecutionSuite =
               "provider apply failed: injected apply failure; still missing"
           )
 
+    it "demands independent S3 read-back despite a successful storage-canary delete response" $ do
+      fixture <- freshFixture
+      let intent = StorageCanaryIntent Canary.CanaryDelete fixtureStorageCanaryScope
+          coordinate = providerIntentCoordinate intent
+      writeIORef (fixturePostApplyUnobservable fixture) [coordinate]
+      verified <- mustAdmitDefault fixture intent
+      outcome <- executeVerifiedProviderIntent (fixtureBoundary fixture) verified
+      assertMutationInvariant
+        "delete.requires_readback"
+        (outcome == Left (ProviderIntentExecutionReadBackUnavailable "injected read-back outage"))
+      applyCount fixture intent `shouldReturn` 1
+
     it "fails closed on session acquisition, read-only failure, or invalid evidence" $ do
       sessionFixture <- freshFixture
       writeIORef (fixtureSessionFailure sessionFixture) (Just "session unavailable")
@@ -1228,6 +1264,7 @@ fixtureCapabilities fixture =
     , issueEksClientAuthCapability = \_ -> readOnly fixture "eks-client-auth"
     , observeEksClusterIdentityCapability = \_ -> readOnly fixture "eks-cluster-identity"
     , plantTestVpcCanaryCapability = \_ _ -> mutation fixture "test-vpc-canary"
+    , storageCanaryCapability = \_ _ -> ProviderIntentMutation (mutation fixture "storage-canary")
     , observeNativeStackFamilyCapability = \_ _ ->
         readOnly fixture "native-stack-family-observe"
     , reapNativeStackFamilyCapability = \_ _ _ ->
@@ -1547,6 +1584,7 @@ allIntents =
   , EnsureValidationHostedZone "1759900000" "example.test"
   , ObserveGlobalOwnedResourceTags (ProviderOwnedTagKeyQuery "prodbox.io/managed-by")
   , ObserveGlobalOwnedResourceTags (ProviderOwnedTagPairQuery "prodbox.io/managed-by" "prodbox")
+  , StorageCanaryIntent Canary.CanaryDelete fixtureStorageCanaryScope
   , ObserveHomeDns01Records fixtureHomeDns01Scope
   , ObserveSesInviteMailResidue fixtureInviteMailScope
   , ReapSesInviteMailResidue fixtureInviteMailScope
@@ -1691,6 +1729,7 @@ labelFor intent = case intent of
     "eks-lbc-family-reap:" <> name <> ":" <> tags
   ObserveEksClusterIdentity _ -> "eks-cluster-identity"
   PlantTestVpcCanary {} -> "test-vpc-canary"
+  StorageCanaryIntent {} -> "storage-canary"
   ObserveGlobalOwnedResourceTags query -> "global-owned-resource-tags:" <> providerOwnedTagQueryKey query
   ObserveOwnedResourceTags query ->
     "owned-resource-tags:" <> providerOwnedTagQueryKey query
@@ -1718,10 +1757,12 @@ readinessLabel :: ProviderReadinessProbe -> Text
 readinessLabel probe = case probe of
   ProviderReadinessStsIdentity -> "readiness:sts"
   ProviderReadinessRoute53Zone zoneId -> "readiness:route53:" <> zoneId
+  ProviderReadinessDeniedIamRead -> "readiness:iam-denied-read"
 
 evidenceFor :: ProviderIntent -> Text
 evidenceFor intent = case intent of
   PlantTestVpcCanary {} -> fixtureCanaryEvidence
+  StorageCanaryIntent Canary.CanaryDelete _ -> Canary.storageCanaryAbsentEvidence
   RetiredSesInviteMailObservation {} -> retiredInviteMailEvidence
   RetiredSesInviteMailCleanup {} -> retiredInviteMailEvidence
   ObserveSealedSesInviteMail {} -> pendingInviteMailEvidence
@@ -1870,5 +1911,6 @@ mustRight result = case result of
 mutationEvidence :: Text -> Text
 mutationEvidence label
   | label == "test-vpc-canary" = fixtureCanaryEvidence
+  | label == "storage-canary" = Canary.storageCanaryAbsentEvidence
   | "invite-residue-reap:" `Text.isPrefixOf` label = inviteMailCleanupAbsentEvidence
   | otherwise = "evidence:" <> label

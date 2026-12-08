@@ -57,7 +57,7 @@ import Data.Text (Text)
 import Data.Text qualified as Text
 import Data.Text.Encoding qualified as TextEncoding
 import Data.Text.IO qualified as TextIO
-import Dhall (FromDhall, auto, input, inputFile)
+import Dhall (FromDhall, ToDhall, auto, input, inputFile)
 import GHC.Generics (Generic)
 import Numeric.Natural (Natural)
 import Prodbox.ControlPlane.AuthorityObservationEndpoint
@@ -118,7 +118,7 @@ data DaemonConfigDhall = DaemonConfigDhall
   , boot :: DaemonBootDhall
   , live :: DaemonLiveDhall
   }
-  deriving (Eq, Show, Generic, FromDhall)
+  deriving (Eq, Show, Generic, FromDhall, ToDhall)
 
 data VaultKubernetesAuthDhall = VaultKubernetesAuthDhall
   { address :: Text
@@ -126,7 +126,7 @@ data VaultKubernetesAuthDhall = VaultKubernetesAuthDhall
   , role :: Text
   , service_account_token_file :: Maybe Text
   }
-  deriving (Eq, Show, Generic, FromDhall)
+  deriving (Eq, Show, Generic, FromDhall, ToDhall)
 
 data DaemonBootDhall = DaemonBootDhall
   { node_id :: Text
@@ -145,7 +145,7 @@ data DaemonBootDhall = DaemonBootDhall
   -- @minio_creds@ so the endpoint can be rendered by the chart-side
   -- ConfigMap while credentials stay Vault-backed SecretRef values.
   }
-  deriving (Eq, Show, Generic, FromDhall)
+  deriving (Eq, Show, Generic, FromDhall, ToDhall)
 
 -- | Exact retained Lifecycle Authority identity and endpoint expected by the
 -- Gateway Runtime. Both values are non-secret boot coordinates; production
@@ -155,7 +155,7 @@ data LifecycleAuthorityDhall = LifecycleAuthorityDhall
   { authority_scope :: Text
   , endpoint :: Text
   }
-  deriving (Eq, Show, Generic, FromDhall)
+  deriving (Eq, Show, Generic, FromDhall, ToDhall)
 
 -- | Sprint 3.18: AWS credentials are Vault-backed SecretRefs, resolved by the
 -- daemon through Vault Kubernetes auth during config load.
@@ -165,7 +165,7 @@ data AwsCredsDhall = AwsCredsDhall
   , session_token :: Maybe SecretRef
   , region :: Text
   }
-  deriving (Eq, Show, Generic, FromDhall)
+  deriving (Eq, Show, Generic, FromDhall, ToDhall)
 
 -- | Sprint 3.18: MinIO credentials are Vault-backed SecretRefs, resolved by
 -- the daemon through Vault Kubernetes auth during config load.
@@ -173,7 +173,7 @@ data MinioCredsDhall = MinioCredsDhall
   { minio_access_key :: SecretRef
   , minio_secret_key :: SecretRef
   }
-  deriving (Eq, Show, Generic, FromDhall)
+  deriving (Eq, Show, Generic, FromDhall, ToDhall)
 
 data DaemonLiveDhall = DaemonLiveDhall
   { heartbeat_interval_seconds :: Double
@@ -183,7 +183,7 @@ data DaemonLiveDhall = DaemonLiveDhall
   , drain_deadline_seconds :: Maybe Natural
   , log_level :: Maybe Text
   }
-  deriving (Eq, Show, Generic, FromDhall)
+  deriving (Eq, Show, Generic, FromDhall, ToDhall)
 
 data DnsWriteGateDhall = DnsWriteGateDhall
   { zone_id :: Text
@@ -191,13 +191,13 @@ data DnsWriteGateDhall = DnsWriteGateDhall
   , ttl :: Natural
   , aws_region :: Text
   }
-  deriving (Eq, Show, Generic, FromDhall)
+  deriving (Eq, Show, Generic, FromDhall, ToDhall)
 
 data EventKeyDhall = EventKeyDhall
   { name :: Text
   , value :: SecretRef
   }
-  deriving (Eq, Show, Generic, FromDhall)
+  deriving (Eq, Show, Generic, FromDhall, ToDhall)
 
 -- | Supported schemaVersion stamp on the Dhall surface. Kept in sync with
 -- 'Prodbox.Gateway.Types.supportedDaemonConfigSchemaVersion'.

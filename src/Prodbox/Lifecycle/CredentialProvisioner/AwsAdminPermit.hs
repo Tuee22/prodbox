@@ -13,7 +13,9 @@ module Prodbox.Lifecycle.CredentialProvisioner.AwsAdminPermit
   ( CredentialIamParameters
   , mkLifecycleProviderIamParameters
   , mkScopedLifecycleProviderIamParameters
+  , mkDeploymentLifecycleProviderIamParameters
   , mkAuthorityBackupIamParameters
+  , mkDeploymentSharedBackupIamParameters
   , mkTlsRetentionIamParameters
   , mkGatewayDnsIamParameters
   , mkHomeDns01IamParameters
@@ -21,6 +23,11 @@ module Prodbox.Lifecycle.CredentialProvisioner.AwsAdminPermit
   , mkSesSmtpIamParameters
   , credentialIamParametersClass
   , credentialIamParametersRegion
+  , credentialIamParametersProviderIdentity
+  , credentialIamParametersProviderAccount
+  , credentialIamParametersUsesScopedBackup
+  , credentialIamParametersScopedBackupAccount
+  , credentialIamParametersLegacyBackupBucket
   , credentialIamParametersSesIdentity
   , credentialIamParametersProgram
   , BackupRepairFrozenBinding
@@ -37,7 +44,9 @@ module Prodbox.Lifecycle.CredentialProvisioner.AwsAdminPermit
   , mkNormalAwsAdminPermitIntent
   , mkGenesisAwsAdminPermitIntent
   , mkBackupRepairAwsAdminPermitIntent
+  , mkBackupRetirementAwsAdminPermitIntent
   , awsAdminPermitIntentKind
+  , isAwsAdminGenesisBackupKind
   , awsAdminPermitIntentPermitId
   , awsAdminPermitIntentRequestDigest
   , awsAdminPermitIntentPlanBinding
@@ -47,6 +56,7 @@ module Prodbox.Lifecycle.CredentialProvisioner.AwsAdminPermit
   , awsAdminPermitIntentOperationId
   , awsAdminPermitIntentGeneration
   , awsAdminPermitIntentIamParameters
+  , awsAdminPermitIntentIamProgram
   , awsAdminPermitIntentImageDigest
   , awsAdminPermitIntentAuthorityScope
   , awsAdminPermitIntentAuthorityEndpoint
@@ -112,6 +122,11 @@ import Data.Text.Encoding qualified as TextEncoding
 import Data.Word (Word16, Word8)
 import GHC.Generics (Generic)
 import Numeric.Natural (Natural)
+import Prodbox.ControlPlane.Coordinate (AuthorityScope, authorityScopeText, mkAuthorityScope)
+import Prodbox.ControlPlane.ProviderAssumedRoleSession
+  ( ProviderIamIdentity (..)
+  , lifecycleProviderRoleName
+  )
 import Prodbox.ControlPlane.TargetMaterialRegistry
   ( AwsCredentialIdentity (..)
   , TargetSecretId (..)
@@ -120,6 +135,14 @@ import Prodbox.ControlPlane.TargetSecretAgentExecution
   ( TargetAgentIdentity
   , mkTargetAgentIdentity
   , targetAgentIdentityText
+  )
+import Prodbox.Lifecycle.Authority.BackupRetirement
+  ( BackupRetirementBinding
+  , backupRetirementGeneration
+  , backupRetirementLegacyClaim
+  , backupRetirementOperationId
+  , legacyBackupRetirementScope
+  , validateBackupRetirementBinding
   )
 import Prodbox.Lifecycle.Authority.Genesis
   ( GenesisPlan (..)
@@ -175,11 +198,14 @@ import Prodbox.Lifecycle.CredentialProvisioner.PreparedTarget
   )
 import Prodbox.Lifecycle.CredentialProvisioner.ProductionIam
   ( CredentialIamProgram
-  , ProductionIamError
+  , ProductionIamError (ProductionIamFieldInvalid)
   , mkAuthorityBackupIamProgram
   , mkAwsRunDns01IamProgram
+  , mkDeploymentLifecycleProviderIamProgram
+  , mkDeploymentSharedBackupIamProgram
   , mkGatewayDnsIamProgram
   , mkHomeDns01IamProgram
+  , mkLegacyBackupRetirementIamProgram
   , mkLifecycleProviderIamProgram
   , mkScopedLifecycleProviderIamProgram
   , mkSesSmtpIamProgram
@@ -212,6 +238,8 @@ data CredentialIamParameters
   | AwsRunDns01IamParameters !Text !Text
   | SesSmtpIamParameters !Text !Text !Text
   | ScopedLifecycleProviderIamParameters !Text !Text !Text !(Maybe Text)
+  | DeploymentLifecycleProviderIamParameters !Text !Text !Text !(Maybe Text)
+  | DeploymentSharedBackupIamParameters !Text !Text !Text !Text
   deriving stock (Eq, Show, Generic)
   deriving anyclass (Serialise)
 
@@ -241,6 +269,36 @@ mkScopedLifecycleProviderIamParameters region accountId roleName captureBucket =
         (Text.strip <$> captureBucket)
     )
 
+-- | Appended wire constructor for newly admitted deployment-owned IAM names.
+mkDeploymentLifecycleProviderIamParameters
+  :: AuthorityScope -> Text -> Text -> Maybe Text -> Either ProductionIamError CredentialIamParameters
+mkDeploymentLifecycleProviderIamParameters scope region accountId captureBucket = do
+  _ <- mkDeploymentLifecycleProviderIamProgram scope region accountId captureBucket
+  pure
+    ( DeploymentLifecycleProviderIamParameters
+        (authorityScopeText scope)
+        (Text.strip region)
+        (Text.strip accountId)
+        (Text.strip <$> captureBucket)
+    )
+
+credentialIamParametersProviderIdentity :: CredentialIamParameters -> Maybe ProviderIamIdentity
+credentialIamParametersProviderIdentity parameters = case parameters of
+  LifecycleProviderIamParameters _ _ roleName
+    | roleName == lifecycleProviderRoleName -> Just LegacyProviderIamIdentity
+  ScopedLifecycleProviderIamParameters _ _ roleName _
+    | roleName == lifecycleProviderRoleName -> Just LegacyProviderIamIdentity
+  DeploymentLifecycleProviderIamParameters scope _ _ _ ->
+    either (const Nothing) (Just . DeploymentProviderIamIdentity) (mkAuthorityScope scope)
+  _ -> Nothing
+
+credentialIamParametersProviderAccount :: CredentialIamParameters -> Maybe Text
+credentialIamParametersProviderAccount parameters = case parameters of
+  LifecycleProviderIamParameters _ account _ -> Just account
+  ScopedLifecycleProviderIamParameters _ account _ _ -> Just account
+  DeploymentLifecycleProviderIamParameters _ _ account _ -> Just account
+  _ -> Nothing
+
 mkAuthorityBackupIamParameters
   :: Text -> Text -> [Text] -> Either ProductionIamError CredentialIamParameters
 mkAuthorityBackupIamParameters region bucket prefixes = do
@@ -250,6 +308,20 @@ mkAuthorityBackupIamParameters region bucket prefixes = do
         (Text.strip region)
         (Text.strip bucket)
         (sort (Text.strip <$> prefixes))
+    )
+
+-- | An appended wire constructor. The Authority scope selects the exact
+-- prefix and principal, and the configured bucket is shared custody.
+mkDeploymentSharedBackupIamParameters
+  :: AuthorityScope -> Text -> Text -> Text -> Either ProductionIamError CredentialIamParameters
+mkDeploymentSharedBackupIamParameters scope region account bucket = do
+  _ <- mkDeploymentSharedBackupIamProgram scope region account bucket
+  pure
+    ( DeploymentSharedBackupIamParameters
+        (authorityScopeText scope)
+        (Text.strip region)
+        account
+        (Text.strip bucket)
     )
 
 mkTlsRetentionIamParameters
@@ -296,7 +368,9 @@ credentialIamParametersClass :: CredentialIamParameters -> AwsCredentialClass
 credentialIamParametersClass parameters = case parameters of
   LifecycleProviderIamParameters {} -> LifecycleProviderCredential
   ScopedLifecycleProviderIamParameters {} -> LifecycleProviderCredential
+  DeploymentLifecycleProviderIamParameters {} -> LifecycleProviderCredential
   AuthorityBackupIamParameters {} -> AuthorityBackupStoreCredential
+  DeploymentSharedBackupIamParameters {} -> AuthorityBackupStoreCredential
   TlsRetentionIamParameters {} -> TlsRetentionStoreCredential
   GatewayDnsIamParameters {} -> GatewayDnsCredential
   HomeDns01IamParameters {} -> HomeCertManagerDns01Credential
@@ -307,7 +381,9 @@ credentialIamParametersRegion :: CredentialIamParameters -> Text
 credentialIamParametersRegion parameters = case parameters of
   LifecycleProviderIamParameters region _ _ -> region
   ScopedLifecycleProviderIamParameters region _ _ _ -> region
+  DeploymentLifecycleProviderIamParameters _ region _ _ -> region
   AuthorityBackupIamParameters region _ _ -> region
+  DeploymentSharedBackupIamParameters _ region _ _ -> region
   TlsRetentionIamParameters region _ _ -> region
   GatewayDnsIamParameters region _ -> region
   HomeDns01IamParameters region _ -> region
@@ -326,8 +402,14 @@ credentialIamParametersProgram parameters = case parameters of
     mkLifecycleProviderIamProgram region accountId roleName
   ScopedLifecycleProviderIamParameters region accountId roleName captureBucket ->
     mkScopedLifecycleProviderIamProgram region accountId roleName captureBucket
+  DeploymentLifecycleProviderIamParameters rawScope region accountId captureBucket -> do
+    scope <- first (const (ProductionIamFieldInvalid "provider deployment")) (mkAuthorityScope rawScope)
+    mkDeploymentLifecycleProviderIamProgram scope region accountId captureBucket
   AuthorityBackupIamParameters region bucket prefixes ->
     mkAuthorityBackupIamProgram region bucket prefixes
+  DeploymentSharedBackupIamParameters rawScope region account bucket -> do
+    scope <- first (const (ProductionIamFieldInvalid "backup deployment")) (mkAuthorityScope rawScope)
+    mkDeploymentSharedBackupIamProgram scope region account bucket
   TlsRetentionIamParameters region bucket prefixes ->
     mkTlsRetentionIamProgram region bucket prefixes
   GatewayDnsIamParameters region zoneId -> mkGatewayDnsIamProgram region zoneId
@@ -408,12 +490,38 @@ data AwsAdminPermitKind
   | CleanupRecoveryKind
       !AwsAdminCleanupRecoveryProgram
       !TargetValueDigest
+  | BackupRetirementKind !BackupRetirementBinding
   deriving stock (Eq, Show)
+
+credentialIamParametersUsesScopedBackup :: CredentialIamParameters -> Bool
+credentialIamParametersUsesScopedBackup = maybe False (const True) . credentialIamParametersScopedBackupAccount
+
+credentialIamParametersScopedBackupAccount :: CredentialIamParameters -> Maybe Text
+credentialIamParametersScopedBackupAccount parameters = case parameters of
+  DeploymentSharedBackupIamParameters _ _ account _ -> Just account
+  _ -> Nothing
+
+credentialIamParametersLegacyBackupBucket :: Text -> CredentialIamParameters -> Maybe Text
+credentialIamParametersLegacyBackupBucket scope parameters = case parameters of
+  AuthorityBackupIamParameters _ bucket prefixes
+    | legacyBackupRetirementScope scope
+    , prefixes == ["authority-backup-store/" <> scope] ->
+        Just bucket
+  _ -> Nothing
 
 data AwsAdminCleanupRecoveryProgram
   = NormalOperatorMaterialCleanupProgram
   | GenesisBackupCleanupProgram !TargetValueDigest
   deriving stock (Eq, Show)
+
+isAwsAdminGenesisBackupKind :: AwsAdminPermitKind -> Bool
+isAwsAdminGenesisBackupKind kind = case kind of
+  GenesisBackupKind _ -> True
+  CleanupRecoveryKind (GenesisBackupCleanupProgram _) _ -> True
+  NormalOperatorMaterialKind -> False
+  BackupRepairFrozenKind _ -> False
+  CleanupRecoveryKind NormalOperatorMaterialCleanupProgram _ -> False
+  BackupRetirementKind _ -> False
 
 data AwsAdminPermitIntent = AwsAdminPermitIntent
   { internalAwsAdminIntentKind :: !AwsAdminPermitKind
@@ -488,6 +596,61 @@ mkBackupRepairAwsAdminPermitIntent repair parameters imageDigest authorityScope 
     authorityEndpoint
     prepared
 
+-- | Draft the exceptional operation from its retained deletion binding.
+-- The Authority rechecks writer settlement and the original signed IAM
+-- parameters before it prepares or signs this intent.
+mkBackupRetirementAwsAdminPermitIntent
+  :: BackupRetirementBinding
+  -> CredentialIamParameters
+  -> Text
+  -> Text
+  -> Text
+  -> TargetAgentIdentity
+  -> AuthorityTime
+  -> Either AwsAdminPermitError AwsAdminPermitIntent
+mkBackupRetirementAwsAdminPermitIntent binding parameters image scope endpoint agent deadline = do
+  let operation = backupRetirementOperationId binding
+  operationId <- mapInvalid (mkOperatorMaterialOperationId operation)
+  permitId <- mapInvalid (mkOperatorMaterialPermitId operation)
+  generation <- mapInvalid (mkCredentialGeneration (backupRetirementGeneration binding))
+  let requestDigest =
+        awsOperatorMaterialRequestDigest
+          AuthorityBackupStoreCredential
+          RevokeOperatorMaterial
+          operationId
+          generation
+  prepared <-
+    first (const AwsAdminPermitPreparedTargetMismatch) $
+      mkPreparedCredentialTargetObservation
+        ("aws-admin-" <> operation)
+        1
+        agent
+        (targetForClass AuthorityBackupStoreCredential)
+        generation
+        requestDigest
+        requestDigest
+        Nothing
+        deadline
+  let intent =
+        AwsAdminPermitIntent
+          { internalAwsAdminIntentKind = BackupRetirementKind binding
+          , internalAwsAdminIntentPermitId = permitId
+          , internalAwsAdminIntentCredentialClass = AuthorityBackupStoreCredential
+          , internalAwsAdminIntentAction = RevokeOperatorMaterial
+          , internalAwsAdminIntentOperationId = operationId
+          , internalAwsAdminIntentGeneration = generation
+          , internalAwsAdminIntentRequestDigest = requestDigest
+          , internalAwsAdminIntentPlanBinding = Nothing
+          , internalAwsAdminIntentDeadline = deadline
+          , internalAwsAdminIntentIamParameters = parameters
+          , internalAwsAdminIntentImageDigest = image
+          , internalAwsAdminIntentAuthorityScope = scope
+          , internalAwsAdminIntentAuthorityEndpoint = endpoint
+          , internalAwsAdminIntentPreparedTarget = prepared
+          }
+  validateIntent intent
+  pure intent
+
 intentFromOperatorPermit
   :: AwsAdminPermitKind
   -> OperatorMaterialPermit 'AwsAdminProvisioningIngress
@@ -545,7 +708,7 @@ validateKindRequest
   -> Either AwsAdminPermitError ()
 validateKindRequest kind credentialClass action = do
   when
-    (action == RevokeOperatorMaterial && not (awsCredentialCanRevoke credentialClass))
+    (action == RevokeOperatorMaterial && not (awsCredentialCanRevoke credentialClass || backupRetirement))
     (Left AwsAdminPermitKindMismatch)
   case kind of
     NormalOperatorMaterialKind ->
@@ -562,6 +725,15 @@ validateKindRequest kind credentialClass action = do
         (Left AwsAdminPermitKindMismatch)
     CleanupRecoveryKind program _ ->
       validateCleanupRecoveryProgramRequest program credentialClass action
+    BackupRetirementKind binding -> do
+      first (const AwsAdminPermitKindMismatch) (validateBackupRetirementBinding binding)
+      unless
+        (credentialClass == AuthorityBackupStoreCredential && action == RevokeOperatorMaterial)
+        (Left AwsAdminPermitKindMismatch)
+ where
+  backupRetirement = case kind of
+    BackupRetirementKind _ -> True
+    _ -> False
 
 validateCleanupRecoveryProgramRequest
   :: AwsAdminCleanupRecoveryProgram
@@ -608,6 +780,24 @@ awsAdminPermitIntentGeneration = internalAwsAdminIntentGeneration
 
 awsAdminPermitIntentIamParameters :: AwsAdminPermitIntent -> CredentialIamParameters
 awsAdminPermitIntentIamParameters = internalAwsAdminIntentIamParameters
+
+awsAdminPermitIntentIamProgram
+  :: AwsAdminPermitIntent -> Either ProductionIamError CredentialIamProgram
+awsAdminPermitIntentIamProgram intent = case awsAdminPermitIntentKind intent of
+  BackupRetirementKind binding
+    | Just legacy <- backupRetirementLegacyClaim binding -> do
+        authority <- first (const invalid) (mkAuthorityScope scope)
+        bucket <- maybe (Left invalid) Right (credentialIamParametersLegacyBackupBucket scope parameters)
+        mkLegacyBackupRetirementIamProgram
+          authority
+          legacy
+          (credentialIamParametersRegion parameters)
+          bucket
+  _ -> credentialIamParametersProgram parameters
+ where
+  parameters = awsAdminPermitIntentIamParameters intent
+  scope = awsAdminPermitIntentAuthorityScope intent
+  invalid = ProductionIamFieldInvalid "legacy backup retirement IAM program"
 
 awsAdminPermitIntentImageDigest :: AwsAdminPermitIntent -> Text
 awsAdminPermitIntentImageDigest = internalAwsAdminIntentImageDigest
@@ -665,6 +855,7 @@ cleanupProgramForKind kind = case kind of
   NormalOperatorMaterialKind -> Right NormalOperatorMaterialCleanupProgram
   GenesisBackupKind digest -> Right (GenesisBackupCleanupProgram digest)
   BackupRepairFrozenKind _ -> Left AwsAdminPermitKindMismatch
+  BackupRetirementKind _ -> Left AwsAdminPermitKindMismatch
   CleanupRecoveryKind program _ -> Right program
 
 cleanupProgramsRenewablyMatch
@@ -717,6 +908,9 @@ bindAwsAdminPermitIntentPreparedTarget genesisContext planBinding deadline owner
     BackupRepairFrozenKind repair -> do
       unless (genesisContext == Nothing) (Left AwsAdminPermitKindMismatch)
       pure (BackupRepairFrozenKind repair)
+    BackupRetirementKind binding -> do
+      unless (genesisContext == Nothing) (Left AwsAdminPermitKindMismatch)
+      pure (BackupRetirementKind binding)
     CleanupRecoveryKind program predecessor -> case program of
       NormalOperatorMaterialCleanupProgram -> do
         unless (genesisContext == Nothing) (Left AwsAdminPermitKindMismatch)
@@ -1030,6 +1224,7 @@ data WirePermitKind
   | WireCleanupRecoveryPermit
       !WireCleanupRecoveryProgram
       !Text
+  | WireBackupRetirementPermit !BackupRetirementBinding
   deriving stock (Eq, Show, Generic)
   deriving anyclass (Serialise)
 
@@ -1113,6 +1308,7 @@ data SomeSignedAwsAdminPermit
   = SomeSignedNormalOperatorMaterialPermit !SignedNormalOperatorMaterialPermit
   | SomeSignedGenesisBackupPermit !SignedGenesisBackupPermit
   | SomeSignedBackupRepairFrozenPermit !SignedBackupRepairFrozenPermit
+  | SomeSignedBackupRetirementPermit !SignedAwsAdminPermit
   deriving stock (Eq, Show)
 
 withSomeSignedAwsAdminPermit
@@ -1125,6 +1321,7 @@ withSomeSignedAwsAdminPermit somePermit consume = case somePermit of
   SomeSignedGenesisBackupPermit (SignedGenesisBackupPermit permit) -> consume permit
   SomeSignedBackupRepairFrozenPermit (SignedBackupRepairFrozenPermit permit) ->
     consume permit
+  SomeSignedBackupRetirementPermit permit -> consume permit
 
 awsAdminPermitVersion :: Word16
 awsAdminPermitVersion = 4
@@ -1206,10 +1403,9 @@ mkSignedGenesisBackupPermit
   -> ByteString
   -> Either AwsAdminPermitError SignedGenesisBackupPermit
 mkSignedGenesisBackupPermit generation intent binding signature = do
-  case awsAdminPermitIntentKind intent of
-    GenesisBackupKind _ -> pure ()
-    CleanupRecoveryKind (GenesisBackupCleanupProgram _) _ -> pure ()
-    _ -> Left AwsAdminPermitKindMismatch
+  unless
+    (isAwsAdminGenesisBackupKind (awsAdminPermitIntentKind intent))
+    (Left AwsAdminPermitKindMismatch)
   SignedGenesisBackupPermit
     <$> mkSignedAwsAdminPermit generation intent binding signature
 
@@ -1250,6 +1446,7 @@ mkSomeSignedAwsAdminPermit generation intent binding signature = do
       SomeSignedGenesisBackupPermit (SignedGenesisBackupPermit permit)
     BackupRepairFrozenKind _ ->
       SomeSignedBackupRepairFrozenPermit (SignedBackupRepairFrozenPermit permit)
+    BackupRetirementKind _ -> SomeSignedBackupRetirementPermit permit
 
 mkSignedAwsAdminPermit
   :: Natural
@@ -1375,6 +1572,12 @@ validateIntent intent = do
   unless
     (canonicalScope == awsAdminPermitIntentAuthorityScope intent)
     (Left (AwsAdminPermitFieldInvalid "authority-scope"))
+  case awsAdminPermitIntentIamParameters intent of
+    DeploymentLifecycleProviderIamParameters scope _ _ _ ->
+      unless (scope == canonicalScope) (Left AwsAdminPermitIamParametersInvalid)
+    DeploymentSharedBackupIamParameters scope _ _ _ ->
+      unless (scope == canonicalScope) (Left AwsAdminPermitIamParametersInvalid)
+    _ -> Right ()
   canonicalEndpoint <- validateAuthorityEndpoint (awsAdminPermitIntentAuthorityEndpoint intent)
   unless
     (canonicalEndpoint == awsAdminPermitIntentAuthorityEndpoint intent)
@@ -1446,6 +1649,22 @@ validateKindPlanBinding intent = case awsAdminPermitIntentKind intent of
     when
       (backupRepairFrozenAuthorityEpoch repair == 0)
       (Left AwsAdminPermitRepairBindingInvalid)
+  BackupRetirementKind binding -> do
+    case backupRetirementLegacyClaim binding of
+      Nothing ->
+        unless (credentialIamParametersUsesScopedBackup (awsAdminPermitIntentIamParameters intent)) $
+          Left AwsAdminPermitIamParametersInvalid
+      Just _ -> do
+        _ <- first (const AwsAdminPermitIamParametersInvalid) (awsAdminPermitIntentIamProgram intent)
+        pure ()
+    unless
+      ( awsAdminPermitIntentPlanBinding intent == Nothing
+          && operatorMaterialOperationIdText (awsAdminPermitIntentOperationId intent)
+            == backupRetirementOperationId binding
+          && credentialGenerationValue (awsAdminPermitIntentGeneration intent)
+            == backupRetirementGeneration binding
+      )
+      (Left AwsAdminPermitPlanBindingMismatch)
 
 validateJobBinding
   :: AwsAdminPermitIntent -> AwsAdminJobBinding -> Either AwsAdminPermitError ()
@@ -1534,6 +1753,7 @@ kindToWire kind = case kind of
     WireCleanupRecoveryPermit
       (cleanupProgramToWire program)
       (targetValueDigestText predecessor)
+  BackupRetirementKind binding -> WireBackupRetirementPermit binding
 
 kindFromWire :: WirePermitKind -> Either AwsAdminPermitError AwsAdminPermitKind
 kindFromWire wire = case wire of
@@ -1545,6 +1765,9 @@ kindFromWire wire = case wire of
     CleanupRecoveryKind
       <$> cleanupProgramFromWire program
       <*> mapInvalid (mkTargetValueDigest predecessor)
+  WireBackupRetirementPermit binding ->
+    BackupRetirementKind binding
+      <$ first (const AwsAdminPermitKindMismatch) (validateBackupRetirementBinding binding)
 
 cleanupProgramToWire
   :: AwsAdminCleanupRecoveryProgram -> WireCleanupRecoveryProgram

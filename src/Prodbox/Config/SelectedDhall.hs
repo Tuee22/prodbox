@@ -11,6 +11,7 @@ module Prodbox.Config.SelectedDhall
   , readSelectedDhall
   , publishNewSelectedDhall
   , recoverSelectedDhall
+  , replaceSelectedDhall
   , validateSelectedDhallSource
   )
 where
@@ -27,6 +28,7 @@ import Dhall.Parser qualified as DhallParser
 import Foreign.C.Error (eAGAIN, eWOULDBLOCK, getErrno, throwErrnoIfMinus1_)
 import Foreign.C.String (CString, withCString)
 import Foreign.C.Types (CInt (..), CUInt (..))
+import Prodbox.Aws.SigV4 (hexSha256)
 import Prodbox.Config.Tier0File qualified as Tier0File
 import System.Directory (makeAbsolute)
 import System.FilePath (normalise, splitDirectories, takeDirectory, takeFileName)
@@ -62,6 +64,9 @@ data SelectedDhallError
 foreign import capi "stdio.h renameat2"
   publishSelectedAt :: CInt -> CString -> CInt -> CString -> CUInt -> IO CInt
 foreign import capi "stdio.h value RENAME_NOREPLACE" selectedNoReplace :: CUInt
+foreign import capi "stdio.h value RENAME_EXCHANGE" selectedExchange :: CUInt
+foreign import capi "unistd.h unlinkat"
+  unlinkSelectedAt :: CInt -> CString -> CInt -> IO CInt
 foreign import capi "sys/file.h flock" selectedFlock :: CInt -> CInt -> IO CInt
 foreign import capi "sys/file.h value LOCK_EX" selectedExclusive :: CInt
 foreign import capi "sys/file.h value LOCK_NB" selectedNonBlocking :: CInt
@@ -238,6 +243,123 @@ recoverSelectedDhall supplied source
         Right outcome -> outcome
  where
   bytes = TextEncoding.encodeUtf8 source
+
+-- | Replace an authored specification against its exact previous bytes.
+-- The supplying operation must already own the desired replacement. The
+-- exchanged predecessor remains at the private pending name until read-back.
+replaceSelectedDhall :: FilePath -> ByteString.ByteString -> Text -> IO SelectedDhallPublication
+replaceSelectedDhall supplied priorDigest source
+  | ByteString.length replacement > Tier0File.tier0FileMaximumBytes =
+      pure SelectedDhallPublicationInvalid
+  | Left _ <- validateSelectedDhallSource source = pure SelectedDhallPublicationInvalid
+  | otherwise = do
+      started <- newIORef False
+      attempted <- try $ do
+        absolute <- makeAbsolute supplied
+        let name = takeFileName absolute
+        if normalise absolute /= absolute
+          || any (`elem` [".", ".."]) (splitDirectories absolute)
+          || null name
+          || length name > 200
+          then pure SelectedDhallPublicationInvalid
+          else do
+            owner <- getEffectiveUserID
+            walkParent absolute $ \parent parents -> do
+              let stable = selectedParentStable absolute owner parent parents
+              bound <- stable
+              if bound
+                then withPublicationLease parent (replaceUnderLease started owner parent name stable)
+                else pure SelectedDhallPublicationUnobservable
+      uncertain <- readIORef started
+      pure $ case attempted of
+        Left (_ :: IOException)
+          | uncertain -> SelectedDhallPublicationIncomplete
+          | otherwise -> SelectedDhallPublicationUnobservable
+        Right result -> result
+ where
+  replacement = TextEncoding.encodeUtf8 source
+  replaceUnderLease started owner parent name stable = do
+    let pending = "." ++ name ++ ".prodbox-replacement-pending"
+        observe = observeSelectedMember owner parent
+        oldPublications = ["." ++ name ++ ".prodbox-pending", "." ++ name ++ ".prodbox-v2-pending"]
+        confirm swapped = do
+          final <- observe name
+          prior <- observe pending
+          bound <- stable
+          case (final, prior, bound) of
+            (Just bytes, Just previous, True)
+              | bytes == replacement
+              , hexSha256 previous == priorDigest -> do
+                  let Fd descriptor = parent
+                  withCString pending $ \member ->
+                    throwErrnoIfMinus1_
+                      "retire the exchanged selected configuration"
+                      (unlinkSelectedAt descriptor member 0)
+                  fileSynchronise parent
+                  confirmed <- observe name
+                  finalBound <- stable
+                  pure $
+                    if confirmed == Just replacement && finalBound
+                      then swapped
+                      else SelectedDhallPublicationIncomplete
+            (Just bytes, Nothing, True)
+              | bytes == replacement -> pure SelectedDhallAlreadyMatches
+            _ -> pure SelectedDhallPublicationIncomplete
+        exchange = do
+          writeIORef started True
+          let Fd descriptor = parent
+          withCString pending $ \old -> withCString name $ \new ->
+            throwErrnoIfMinus1_
+              "exchange selected configuration"
+              (publishSelectedAt descriptor old descriptor new selectedExchange)
+          fileSynchronise parent
+          confirm SelectedDhallPublished
+    conflicting <- or <$> traverse (selectedNameExists parent) oldPublications
+    if conflicting
+      then pure SelectedDhallPendingExists
+      else do
+        prior <- observe name
+        staged <- observe pending
+        bound <- stable
+        case (prior, staged, bound) of
+          (Just bytes, _, True) | bytes == replacement -> confirm SelectedDhallAlreadyMatches
+          (Just previous, Just bytes, True)
+            | hexSha256 previous == priorDigest && bytes == replacement -> exchange
+          (Just previous, Nothing, True)
+            | hexSha256 previous == priorDigest -> do
+                writeIORef started True
+                bracket (Posix.openFdAt (Just parent) pending Posix.WriteOnly selectedCreateFlags) Posix.closeFd $ \file -> do
+                  writeSelectedBytes file replacement
+                  fileSynchronise file
+                fileSynchronise parent
+                current <- observe name
+                stored <- observe pending
+                held <- stable
+                if current == Just previous && stored == Just replacement && held
+                  then exchange
+                  else pure SelectedDhallPublicationIncomplete
+          (_, _, False) -> pure SelectedDhallPublicationUnobservable
+          _ -> pure SelectedDhallRecoveryMismatch
+
+observeSelectedMember :: UserID -> Fd -> FilePath -> IO (Maybe ByteString.ByteString)
+observeSelectedMember owner parent name = do
+  opened <- try (Posix.openFdAt (Just parent) name Posix.ReadOnly readFlags)
+  case opened of
+    Left (failure :: IOException)
+      | isDoesNotExistError failure -> pure Nothing
+      | otherwise -> ioError failure
+    Right descriptor -> bracket (pure descriptor) Posix.closeFd $ \file -> do
+      before <- getFdStatus file
+      if safeFile owner before && fileSize before <= fromIntegral Tier0File.tier0FileMaximumBytes
+        then do
+          content <- readBounded file [] 0
+          final <- getFdStatus file
+          current <-
+            bracket (Posix.openFdAt (Just parent) name Posix.ReadOnly readFlags) Posix.closeFd getFdStatus
+          case content of
+            Right bytes | sameFile before final && sameFile final current -> pure (Just bytes)
+            _ -> ioError (userError "selected publication member changed")
+        else ioError (userError "selected publication member is unsafe")
 
 -- Serialize cooperating publishers on the already verified parent inode.
 -- This does not prove that older, non-cooperating writers have stopped and

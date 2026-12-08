@@ -1,8 +1,6 @@
 module Prodbox.CLI.Interactive
   ( InteractiveGuard (..)
   , allowNonTtyInteractiveEnvVar
-  , awsCheckQuotasGuard
-  , awsRequestQuotasGuard
   , awsSesMigrateBackendGuard
   , chartsDeleteGuard
   , configSetupGuard
@@ -52,30 +50,6 @@ renderNonTtyError guard =
     , "See documents/engineering/cli_command_surface.md "
         ++ "\"Interactive vs Non-Interactive Surfaces\"."
     ]
-
-awsCheckQuotasGuard :: InteractiveGuard
-awsCheckQuotasGuard =
-  InteractiveGuard
-    { guardCommand = "prodbox aws check-quotas"
-    , guardAutomationHint =
-        unlines
-          [ "prodbox aws check-quotas is operator-only. Populate operational aws.*"
-          , "first (via the test harness or by editing prodbox.dhall) and"
-          , "re-run from a terminal."
-          ]
-    }
-
-awsRequestQuotasGuard :: InteractiveGuard
-awsRequestQuotasGuard =
-  InteractiveGuard
-    { guardCommand = "prodbox aws request-quotas"
-    , guardAutomationHint =
-        unlines
-          [ "prodbox aws request-quotas is operator-only. Populate operational"
-          , "aws.* first (via the test harness or by editing prodbox.dhall)"
-          , "and re-run from a terminal."
-          ]
-    }
 
 configSetupGuard :: InteractiveGuard
 configSetupGuard =

@@ -53,6 +53,7 @@ module Prodbox.Subprocess.KernelScope
   , verifyOperationProcessBeforeEffect
   , verifyCgroupDescriptorsBefore
   , hostManagerControlGroupPath
+  , observeCurrentMemorySwapDisabled
   )
 where
 
@@ -536,6 +537,33 @@ scopeProperty connection alias name decode =
 
 safeFlags :: OpenFileFlags
 safeFlags = defaultFileFlags {nofollow = True, cloexec = True}
+
+-- | Confirm the actual kernel limit in the process that will acquire the
+-- credential. Read the membership again before accepting the observation.
+observeCurrentMemorySwapDisabled :: IO (Either KernelScopeError Bool)
+observeCurrentMemorySwapDisabled = scopeIO $ runExceptT $ do
+  membership <- ExceptT (currentMembership <$> readBoundedFile "/proc/self/cgroup" 4096)
+  let components = ["sys", "fs", "cgroup"] ++ membership
+  protected <-
+    ExceptT $
+      bracket (openAnchored components) closeFd $ \root -> runExceptT $ do
+        verifyDescriptorMounts [root]
+        (== "0") <$> lift (readRelative root "memory.swap.max" `catch` noSwapController)
+  closing <- ExceptT (currentMembership <$> readBoundedFile "/proc/self/cgroup" 4096)
+  unless (membership == closing) (throwE KernelScopeIdentityChanged)
+  pure protected
+ where
+  currentMembership bytes = case Bytes.lines bytes of
+    [entry]
+      | Just path <- Bytes.stripPrefix "0::/" entry
+      , let components = if Bytes.null path then [] else splitPath (Bytes.unpack path)
+      , all (\component -> component /= "" && component /= "." && component /= "..") components ->
+          Right components
+    _ -> Left KernelScopeObservationRefused
+  noSwapController :: IOException -> IO ByteString
+  noSwapController failure
+    | isDoesNotExistError failure = pure Bytes.empty
+    | otherwise = ioError failure
 
 openGroup :: String -> IO GroupHandles
 openGroup path = do

@@ -298,21 +298,8 @@ createRecordCoverage =
           "src/Prodbox/Lifecycle/Teardown/AwsNativeStackFamilyAdapter.hs"
           "authorizeExactAwsNetworkFamilyReap"
       ]
-      "The test stack declares the canary's three exact security-group shapes before creation; \
-      \its dedicated run markers and closed predicate authorize cleanup independently of the EKS group rule."
-  , CreateRecordRow
-      { rowSubject =
-          NativeClientCreator "src/Prodbox/ControlPlane/ProviderProduction.hs" "testVpcCanaryMutation"
-      , rowRelation = DeclaredInStackManifest AwsTestKey
-      , rowRunScopeTag = Nothing
-      , rowDestroy =
-          [ DestroyCite
-              "src/Prodbox/Lifecycle/Teardown/AwsNativeStackFamilyAdapter.hs"
-              "authorizeExactAwsNetworkFamilyReap"
-          ]
-      , rowReason =
-          "The fenced Provider's test-only interpreter plants one CNI-shaped interface and three exact groups. The test stack manifest declares both native families before creation; the harness requires the same targets in its registered body scope."
-      }
+      "The legacy test stack declares the former canary's exact security-group shapes. \
+      \Its dedicated run markers and closed predicate still authorize cleanup of recorded original resources."
   , CreateRecordRow
       { rowSubject =
           NativeClientCreator

@@ -28,6 +28,7 @@ import Data.ByteString.Char8 qualified as ByteString8
 import Data.ByteString.Lazy qualified as LazyByteString
 import Data.IORef (IORef, modifyIORef', newIORef, readIORef, writeIORef)
 import Data.List qualified as List
+import Data.Map.Strict qualified as Map
 import Data.Text (Text)
 import Data.Text qualified as Text
 import Data.Word (Word16)
@@ -92,9 +93,19 @@ import Prodbox.Http.ReplyStatus (replyStatusCode)
 import Prodbox.Lifecycle.Authority.Admission
   ( AuthorityAdmissionAggregate
   , AuthorityAdmissionCommand (ApplyAuthorityGenesis)
+  , AuthorityProviderOperation (AuthorityProviderCompleted, AuthorityProviderPending)
   , ProviderOperationCleanupOwner (ProviderOperationUnownedByCleanupRun)
+  , StorageCanaryJournal (StorageCanaryPending)
+  , authorityAggregateProviderOperations
+  , authorityAggregateStorageCanary
   , initialCleanInstallAuthorityWithRegisteredClients
+  , reserveAuthorityBackupRetirement
+  , settleInterruptedStorageCanaryObservations
   , stepAuthorityAdmission
+  )
+import Prodbox.Lifecycle.Authority.BackupRetirement
+  ( BackupRetirementRefusal (BackupRetirementPrerequisiteMissing)
+  , mkBackupRetirementBinding
   )
 import Prodbox.Lifecycle.Authority.ClientRegistry
   ( RegisteredClientGeneration
@@ -112,7 +123,8 @@ import Prodbox.Lifecycle.Authority.Genesis
   , TargetAgentGenerationReceipt (..)
   , authorityEpochGenesis
   )
-import Prodbox.Lifecycle.Authority.Submission (OperationId)
+import Prodbox.Lifecycle.Authority.Submission (OperationId (operationIdClient, operationIdSequence))
+import Prodbox.Lifecycle.Decommission.Frame (FrameDigest (FrameDigest))
 import Prodbox.Lifecycle.Lease
   ( AuthorityDuration
   , AuthorityTime
@@ -124,17 +136,38 @@ import Prodbox.Lifecycle.ProviderWorker.ProviderWork
       ( ObserveProviderAwsScope
       , ObserveSealedSesInviteMail
       , RetiredSesInviteMailObservation
+      , StorageCanaryIntent
       )
   , ProviderRevision
   , mkProviderRevision
   , providerIntentCoordinate
   )
+import Prodbox.Lifecycle.StorageCanary qualified as Canary
 import Prodbox.Runtime.Role (RuntimeRole (LifecycleAuthorityRuntime))
 import TestSupport
 
 controlPlaneAuthorityProviderDispatchLaneSuite :: SuiteBuilder ()
 controlPlaneAuthorityProviderDispatchLaneSuite =
   describe "Sprint 7.36 Provider dispatch admission/execution lanes" $ do
+    it "binds the first storage canary to the running Authority's scope before any Worker dispatch" $ do
+      let local = storageCanaryScopeFor "prodbox-t-run-owned"
+          sibling = storageCanaryScopeFor "prodbox-t-run-sibling"
+          fixtureFor scope = newDispatchFixtureFor (StorageCanaryIntent Canary.CanaryReconcile scope) ""
+      foreignFixture <- fixtureFor sibling
+      dispatch foreignFixture ProviderAdmitOnly
+        `shouldReturn` ProviderDispatchRefused "StorageCanaryForeignAuthority"
+      fmap (authorityAggregateStorageCanary . snd) (readIORef (fixtureAggregate foreignFixture))
+        `shouldReturn` Nothing
+      localFixture <- fixtureFor local
+      operation <- expectAdmitted =<< dispatch localFixture ProviderAdmitOnly
+      aggregate <- snd <$> readIORef (fixtureAggregate localFixture)
+      case authorityAggregateStorageCanary aggregate of
+        Just (StorageCanaryPending retained Canary.CanaryReconcile _ sameOperation) -> do
+          retained `shouldBe` local
+          sameOperation `shouldBe` operation
+        other -> expectationFailure ("storage-canary admission was not retained: " ++ show other)
+      readIORef (fixtureWorkerCalls localFixture) `shouldReturn` 0
+
     -- The whole point. A caller that must bind durable state to the operation
     -- before its effect happens can now obtain the operation with nothing
     -- executed.
@@ -149,6 +182,78 @@ controlPlaneAuthorityProviderDispatchLaneSuite =
       -- answers with the same operation.
       repeated <- expectAdmitted =<< dispatch fixture ProviderAdmitOnly
       repeated `shouldBe` admitted
+
+    it "retains the recovery store while the admitted canary still exists" $ do
+      let scope = storageCanaryScopeFor "prodbox-t-run-owned"
+          intent = StorageCanaryIntent Canary.CanaryReconcile scope
+          digest = FrameDigest (ByteString8.replicate 32 'a')
+          binding =
+            mustRight (mkBackupRetirementBinding ("genesis-" <> Text.replicate 48 "a") digest digest 1 Nothing)
+      fixture <- newDispatchFixtureFor intent Canary.storageCanaryPresentEvidence
+      _ <- expectCompleted =<< dispatch fixture ProviderAdmitAndExecute
+      aggregate <- snd <$> readIORef (fixtureAggregate fixture)
+      let retained = reserveAuthorityBackupRetirement aggregate binding
+      assertMutationInvariant
+        "delete.preserves_recovery_custody"
+        (retained == Left BackupRetirementPrerequisiteMissing)
+
+    it "retains a refused canary observation as unavailable and never replays it as success" $ do
+      let scope = storageCanaryScopeFor "prodbox-t-run-owned"
+      fixture <- newDispatchFixtureFor (StorageCanaryIntent Canary.CanaryStatus scope) ""
+      let refused = fixture {fixtureEvidence = Left "provider observation unavailable"}
+      operation <- expectAdmitted =<< dispatch refused ProviderAdmitOnly
+      dispatch refused ProviderAdmitAndExecute
+        `shouldReturn` ProviderDispatchUnavailable "provider observation unavailable"
+      dispatch refused ProviderAdmitAndExecute
+        `shouldReturn` ProviderDispatchUnavailable Canary.storageCanaryObservationUnavailable
+      readIORef (fixtureWorkerCalls fixture) `shouldReturn` 1
+      aggregate <- snd <$> readIORef (fixtureAggregate fixture)
+      case Map.lookup
+        (operationIdClient operation, operationIdSequence operation)
+        (authorityAggregateProviderOperations aggregate) of
+        Just (AuthorityProviderCompleted _ _ evidence _) ->
+          evidence `shouldBe` Canary.storageCanaryObservationUnavailable
+        other -> expectationFailure ("expected an unavailable terminal observation, got " ++ show other)
+      authorityAggregateStorageCanary aggregate `shouldBe` Nothing
+
+    it "settles only the owned interrupted observation on an Authority restart" $ do
+      let scopeName = "prodbox-t-run-owned"
+          scope = storageCanaryScopeFor scopeName
+      created <-
+        newDispatchFixtureFor
+          (StorageCanaryIntent Canary.CanaryReconcile scope)
+          Canary.storageCanaryPresentEvidence
+      _ <- expectCompleted =<< dispatch created ProviderAdmitAndExecute
+      let deleting =
+            created
+              { fixtureIntent = StorageCanaryIntent Canary.CanaryDelete scope
+              , fixtureKey = "canary-deletion"
+              }
+          observing =
+            created
+              { fixtureIntent = StorageCanaryIntent Canary.CanaryStatus scope
+              , fixtureKey = "canary-observation"
+              }
+      deleteOperation <- expectAdmitted =<< dispatch deleting ProviderAdmitOnly
+      readOperation <- expectAdmitted =<< dispatch observing ProviderAdmitOnly
+      (revision, original) <- readIORef (fixtureAggregate created)
+      let foreignScope = mustRight (mkAuthorityScope "prodbox-t-run-sibling")
+          localScope = mustRight (mkAuthorityScope scopeName)
+          restarted = mustRight (settleInterruptedStorageCanaryObservations localScope original)
+          operationKey operation = (operationIdClient operation, operationIdSequence operation)
+      settleInterruptedStorageCanaryObservations foreignScope original `shouldBe` Right original
+      settleInterruptedStorageCanaryObservations localScope restarted `shouldBe` Right restarted
+      authorityAggregateStorageCanary restarted `shouldBe` authorityAggregateStorageCanary original
+      case Map.lookup (operationKey deleteOperation) (authorityAggregateProviderOperations restarted) of
+        Just AuthorityProviderPending {} -> pure ()
+        other -> expectationFailure ("expected the deletion to remain pending, got " ++ show other)
+      case Map.lookup (operationKey readOperation) (authorityAggregateProviderOperations restarted) of
+        Just (AuthorityProviderCompleted _ _ evidence _) ->
+          evidence `shouldBe` Canary.storageCanaryObservationUnavailable
+        other -> expectationFailure ("expected the interrupted read to be settled, got " ++ show other)
+      writeIORef (fixtureAggregate created) (revision + 1, restarted)
+      dispatch observing ProviderAdmitAndExecute
+        `shouldReturn` ProviderDispatchUnavailable Canary.storageCanaryObservationUnavailable
 
     it "executes the same operation on a second call at the same key" $ do
       fixture <- newDispatchFixture
@@ -336,7 +441,8 @@ data DispatchFixture = DispatchFixture
   { fixtureAggregate :: !(IORef (Word, AuthorityAdmissionAggregate))
   , fixtureWorkerCalls :: !(IORef Word)
   , fixtureIntent :: !ProviderIntent
-  , fixtureEvidence :: !Text
+  , fixtureEvidence :: !(Either Text Text)
+  , fixtureKey :: !Text
   }
 
 newDispatchFixture :: IO DispatchFixture
@@ -351,7 +457,8 @@ newDispatchFixtureFor intent evidence = do
       { fixtureAggregate = aggregate
       , fixtureWorkerCalls = calls
       , fixtureIntent = intent
-      , fixtureEvidence = evidence
+      , fixtureEvidence = Right evidence
+      , fixtureKey = "dispatch-lane-key"
       }
 
 dispatch :: DispatchFixture -> ProviderDispatchLane -> IO ProviderDispatchResponse
@@ -391,6 +498,7 @@ dispatchBoundary :: DispatchFixture -> AuthorityProviderDispatchBoundary IO Word
 dispatchBoundary fixture =
   AuthorityProviderDispatchBoundary
     { authorityProviderAdmissionRepository = admissionRepository fixture
+    , authorityProviderDispatchScope = mustRight (mkAuthorityScope "prodbox-t-run-owned")
     , authorityProviderSigningCapability =
         localRequestSigningCapability authoritySigningSigner
     , authorityProviderNow = pure (Right dispatchNow)
@@ -399,13 +507,17 @@ dispatchBoundary fixture =
     , authorityProviderWorkerDispatch = \_bytes -> do
         modifyIORef' (fixtureWorkerCalls fixture) (+ 1)
         pure
-          ( Right
-              ( ProviderIntentExecutionObserved
-                  (providerIntentCoordinate (fixtureIntent fixture))
-                  (fixtureEvidence fixture)
-              )
+          ( ProviderIntentExecutionObserved (providerIntentCoordinate (fixtureIntent fixture))
+              <$> fixtureEvidence fixture
           )
     }
+
+storageCanaryScopeFor :: Text -> Canary.StorageCanaryScope
+storageCanaryScopeFor scope =
+  mustRight
+    ( Canary.parseStorageCanaryScopeWire
+        (scope <> ":01234567890123456789012345678901:123456789012:" <> fixtureAwsRegion FixtureUsEast1)
+    )
 
 admissionRepository :: DispatchFixture -> AuthorityAdmissionRepository IO Word
 admissionRepository fixture =
@@ -441,7 +553,7 @@ payloadBytes fixture version lane =
     ( encodeControlPlaneRequest
         ProviderDispatchPayload
           { providerDispatchVersion = version
-          , providerDispatchSubmissionKey = "dispatch-lane-key"
+          , providerDispatchSubmissionKey = fixtureKey fixture
           , providerDispatchIntent = fixtureIntent fixture
           , providerDispatchCleanupOwner = ProviderOperationUnownedByCleanupRun
           , providerDispatchLane = lane

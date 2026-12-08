@@ -19,9 +19,14 @@ ports:
 podAntiAffinity:
   enabled: true
 
+local:
+  enabled: false
+  vaultNamespace: ""
+
 gateway:
   className: prodbox-public-edge
   name: public-edge
+  namespace: ""
   listenerName: https
   tlsSecretName: public-edge-tls
   # Deploy-time default; set by Prodbox.Lib.ChartPlatform.valuesForVscode to
@@ -38,6 +43,7 @@ oidc:
   providerBackend:
     serviceName: keycloak
     servicePort: 8080
+    namespace: ""
   redirectURL: https://test.resolvefintech.com/vscode/oauth2/callback
   logoutPath: /logout
   securityPolicyName: vscode-oidc
@@ -71,3 +77,4 @@ storage:
   # StatefulSet adopts lives at `.data/vscode/vscode/0`.
   className: manual
   size: 50Gi
+  volumeName: ""

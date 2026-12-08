@@ -26,6 +26,9 @@ data AuthoritySubmissionGateRefusal
   | AuthorityProviderAdmissionCascadeFrozen
   | AuthorityProviderAdmissionCredentialRevoked
   | AuthorityProviderAdmissionCredentialMutationPending
+  | AuthorityBackupRetirementFenced
+  | AuthorityLocalPlatformMaintenancePending
+  | AuthorityLocalPlatformProviderWorkPending
   deriving stock (Eq, Show, Generic)
   deriving anyclass (Serialise)
 
@@ -41,3 +44,6 @@ authoritySubmissionGateRefusalToken refusal = case refusal of
   AuthorityProviderAdmissionCascadeFrozen -> "provider-cascade-frozen"
   AuthorityProviderAdmissionCredentialRevoked -> "provider-credential-revoked"
   AuthorityProviderAdmissionCredentialMutationPending -> "provider-credential-mutation-pending"
+  AuthorityBackupRetirementFenced -> "backup-retirement-fenced"
+  AuthorityLocalPlatformMaintenancePending -> "local-platform-maintenance-pending"
+  AuthorityLocalPlatformProviderWorkPending -> "local-platform-provider-work-pending"

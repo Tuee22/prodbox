@@ -35,6 +35,10 @@ data:
   prodbox.dhall: |-
 {{ $.Values.tier0.prodboxDhall | indent 4 }}
 {{- end }}
+{{- if $.Values.localRoleConfig }}
+  config.dhall: |
+{{ $.Values.localRoleConfig | trimSuffix "\n" | indent 4 }}
+{{- else }}
   config.dhall: |-
     { schemaVersion = 1
     , vault =
@@ -114,4 +118,5 @@ data:
       , log_level = Some "info"
       }
     }
+{{- end }}
 {{- end }}

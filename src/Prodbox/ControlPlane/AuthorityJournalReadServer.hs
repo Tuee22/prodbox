@@ -95,6 +95,7 @@ verdictCode :: AdmissionVerdict -> Text
 verdictCode verdict = case verdict of
   NeverAdmitted -> "never-admitted"
   AdmittedSettled -> "admitted-settled"
+  AwsRetirementConfirmed -> "aws-retirement-confirmed"
   AdmittedPending _ -> "admitted-pending"
   RecoveryRequired _ -> "recovery-required"
 
@@ -111,12 +112,16 @@ renderJournalAnswer clusterId observedAt verdict initialization =
             , "verdict" .= verdictCode verdict
             , "observed_at" .= observedAt
             , "detail" .= Text.pack (renderVerdict verdict)
+            , "pending_operations" .= pendingOperations
             , "initialization" .= record
             ]
         )
     )
     <> "\n"
  where
+  pendingOperations = case verdict of
+    AdmittedPending operations -> operations
+    _ -> []
   record = case (verdict, initialization) of
     (AdmittedPending pending, JournalInitializationArmed identifier)
       | pending == [identifier] -> Just (operation "pending" identifier)

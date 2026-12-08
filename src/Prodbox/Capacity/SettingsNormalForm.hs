@@ -155,7 +155,7 @@ instance (NormalForm value) => NormalForm (Maybe value)
 -- error. There is no permissive catch-all Generic or textual Show fallback.
 instance NormalForm Settings.ConfigFile
 instance NormalForm Settings.DeploymentContextInput
-instance NormalForm Settings.AwsCredentialsRef
+instance NormalForm Settings.AwsRegionSection
 instance NormalForm Settings.Route53Section
 instance NormalForm Settings.AwsSubstrateSection
 instance NormalForm Settings.SesSection

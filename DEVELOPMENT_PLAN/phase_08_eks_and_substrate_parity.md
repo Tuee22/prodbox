@@ -13,7 +13,7 @@
 **Acceptance**: A08-01, A08-02, A08-03, A08-04, A08-05, A08-06 in [acceptance_cases.md](acceptance_cases.md).
 **Critical mutations**: M11 in [mutation_cases.md](mutation_cases.md).
 **Owned removals**: L14, L15, L16 in [legacy_tracking_for_deletion.md](legacy_tracking_for_deletion.md).
-**Inherited removals**: B030, B036, B038, B043, B045, B046, B050, B052, B056, B075, B077, B079, B080 in [legacy_tracking_for_deletion.md](legacy_tracking_for_deletion.md).
+**Inherited removals**: B015, B023, B030, B036, B038, B043, B045, B046, B047, B049, B050, B052, B056, B075, B077, B079, B080 in [legacy_tracking_for_deletion.md](legacy_tracking_for_deletion.md).
 **Evidence**: No current implementation/completion evidence recorded. Historical results are regression inputs only.
 
 [Resume from the numerical queue](README.md#resume-here). Follow [development_plan_standards.md](development_plan_standards.md); this file owns its tasks and closure, not another queue.
@@ -30,7 +30,7 @@ Only capabilities delivered through this phase may be active in its public comma
 - [ ] **P08-T02** — Observe exact EKS identity before creating a scoped drain session. Register controller-created network/dependent families and DNS/certificate consumers before activation; unrelated stack state cannot choose a target.
 - [ ] **P08-T03** — Implement dependency-ordered deletion/backstops for cluster/nodes/load balancers/CNI interfaces/security groups/NAT/endpoints/subnets/VPC/EBS and prior owned DNS/SES/storage/IAM families.
 - [ ] **P08-T04** — Expose scoped stack status/diff and digest-bound recovery for the delivered adapters. Checkpoint loss and known legacy shape use exact approved ownership evidence, not a tag sweep as destroy permission.
-- [ ] **P08-T05** — Run actual service parity, external DNS/TLS/auth, static rebind, interrupted create before checkpoint commit, late dependents, unavailable drain/stalled delete, wrong scope and repeat cleanup. Complete the required consecutive audit-clean cycles with kind still live.
+- [ ] **P08-T05** — Run actual service parity, external DNS/TLS/auth, static rebind, interrupted create before checkpoint commit, late dependents, unavailable drain/stalled delete, wrong scope and repeat cleanup. Complete the required consecutive audit-clean cycles with kind still live and expose their scoped receipt through C106.
 - [ ] **P08-T06** — Retire ordinary/new-deployment bespoke cascade/no-install/nuke/reaper routes and generated flags after replacement acceptance. Enumerate any exact original-install-only code under L18 for Phase 10 rather than deleting its necessary cleanup early. Kill M11 offline.
 
 ## Real acceptance and independent observation

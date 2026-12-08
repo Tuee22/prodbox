@@ -77,6 +77,7 @@ import Prodbox.ControlPlane.AuthenticatedRoleInterpreter
   )
 import Prodbox.ControlPlane.AuthorityAdmissionEndpoint
   ( AuthorityAdmissionRepository
+  , AuthorityOperationSubmitPayload (AuthorityOperationSubmitLocalPlatform)
   , authorityOperationObserveHttpStatus
   , authorityOperationObserveResponseBody
   , authorityOperationSubmitHttpStatus
@@ -138,6 +139,7 @@ import Prodbox.ControlPlane.CleanupRunEndpoint
   , cleanupRunEndpointStatus
   , serveCleanupRunRequest
   )
+import Prodbox.ControlPlane.Codec (decodeControlPlaneRequest, encodeControlPlaneResponse)
 import Prodbox.ControlPlane.ConfigEndpoint
   ( ConfigAuthorityRepository
   , configEndpointHttpStatus
@@ -169,6 +171,10 @@ import Prodbox.ControlPlane.EksDrainReadBackReceiptEndpoint
   ( eksDrainReadBackReceiptEndpointBody
   , eksDrainReadBackReceiptEndpointStatus
   , serveEksDrainReadBackReceiptEndpointRequest
+  )
+import Prodbox.ControlPlane.LocalPlatformOperationEndpoint
+  ( localPlatformOperationResponseStatus
+  , serveLocalPlatformOperation
   )
 import Prodbox.ControlPlane.LocalRke2HostObservationEndpoint
   ( LocalRke2HostObservationEndpointHandler
@@ -536,19 +542,20 @@ lifecycleAuthorityAdmissionAuthenticatedHandler
         retainedSesLeaseHandler
         pulumiCheckpointHandler
     handle callerSlot route body = case route of
-      LifecycleOperationSubmit -> do
-        result <-
-          serveAuthorityOperationSubmitRequest
-            maximumBytes
-            repository
-            callerSlot
-            (LazyByteString.fromStrict body)
-        pure
-          ( Just
-              ( authorityOperationSubmitHttpStatus result
-              , authorityOperationSubmitResponseBody result
-              )
-          )
+      LifecycleOperationSubmit ->
+        let encoded = LazyByteString.fromStrict body
+         in case decodeControlPlaneRequest maximumBytes encoded of
+              Right (AuthorityOperationSubmitLocalPlatform request) -> do
+                result <- serveLocalPlatformOperation authorityScope repository callerSlot request
+                pure
+                  ( Just
+                      ( localPlatformOperationResponseStatus result
+                      , LazyByteString.toStrict (encodeControlPlaneResponse result)
+                      )
+                  )
+              _ -> do
+                result <- serveAuthorityOperationSubmitRequest maximumBytes repository callerSlot encoded
+                pure (Just (authorityOperationSubmitHttpStatus result, authorityOperationSubmitResponseBody result))
       LifecycleOperationObserve -> do
         result <-
           serveAuthorityOperationObserveRequest

@@ -2,6 +2,19 @@ global:
   # The root chart name, stamped onto every object via prodbox.io/chart-root.
   rootChart: minio
 
+localApplication:
+  enabled: false
+  vaultNamespace: ""
+  vaultImage: ""
+  volumeName: ""
+
+gatewayAccess:
+  enabled: false
+  gatewayNamespace: ""
+  clientImage: ""
+  bucket: ""
+  policy: {}
+
 # prodbox:lifecycle-authority-recovery-observer.values:start
 recoveryObserver:
   serviceAccountName: prodbox-lifecycle-authority
@@ -15,6 +28,7 @@ image:
   # (127.0.0.1:30080/prodbox/minio-mirror) for the steady-state pass — so these
   # defaults are only a fallback.
   repository: quay.io/minio/minio
+  reference: ""
   tag: "RELEASE.2024-12-18T13-15-44Z"
   pullPolicy: IfNotPresent
 
@@ -39,6 +53,15 @@ resources:
     cpu: 500m
     memory: 1024Mi
     ephemeral-storage: 2048Mi
+  vaultCredentials:
+    requests: {cpu: 25m, memory: 32Mi}
+    limits: {cpu: 100m, memory: 96Mi}
+  gatewayVaultSecrets:
+    requests: {cpu: 25m, memory: 32Mi}
+    limits: {cpu: 100m, memory: 96Mi}
+  gatewayApplyAccess:
+    requests: {cpu: 25m, memory: 32Mi}
+    limits: {cpu: 100m, memory: 128Mi}
 
 # Sprint 7.25: the STATIC MinIO root credential, injected by `renderMinioChartArgs`
 # (--set rootUser / rootPassword) from `Prodbox.Minio.RootCredential` (the single

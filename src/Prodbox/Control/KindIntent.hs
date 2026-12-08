@@ -1,3 +1,4 @@
+{-# LANGUAGE CApiFFI #-}
 {-# LANGUAGE OverloadedStrings #-}
 {-# LANGUAGE ScopedTypeVariables #-}
 
@@ -16,6 +17,7 @@ module Prodbox.Control.KindIntent
   , observeKindExternalFamilyIntent
   , observeKindTeardownAdmission
   , recordKindTeardownAdmission
+  , recoverEmptyKindTeardownAdmission
   , recordKindVolumeIntent
   , observeKindVolumeIntent
   )
@@ -29,6 +31,9 @@ import Data.Bits ((.&.))
 import Data.ByteString qualified as ByteString
 import Data.ByteString.Lazy qualified as LazyByteString
 import Data.Text qualified as Text
+import Foreign.C.Error (throwErrnoIfMinus1_)
+import Foreign.C.String (CString, withCString)
+import Foreign.C.Types (CInt (..), CUInt (..))
 import Numeric (showHex)
 import Prodbox.Config.BootstrapProjection
   ( ArtifactDeclaration (..)
@@ -77,7 +82,7 @@ import System.Posix.Files
   )
 import System.Posix.IO qualified as Posix
 import System.Posix.IO.ByteString qualified as PosixBytes
-import System.Posix.Types (Fd)
+import System.Posix.Types (Fd (..), UserID)
 import System.Posix.Unistd (fileSynchronise)
 import System.Posix.User (getEffectiveUserID)
 
@@ -314,11 +319,149 @@ recordKindIntentFor = recordIntent ReconcileIntent
 -- The caller must hold the operation lease and obtain fresh early teardown
 -- admission before recording this decision.
 recordKindTeardownAdmission :: BootstrapProjection -> String -> IO KindIntentResult
-recordKindTeardownAdmission bootstrap operation = do
-  owner <- observeKindOwnerFamilyIntent bootstrap
-  if owner == KindIntentMatches operation
-    then recordIntent TeardownAdmission bootstrap operation Nothing OwnerFamilyIntent
+recordKindTeardownAdmission = publishKindTeardownAdmission PublishFreshTeardown
+
+-- | Repair the exact empty legacy publication after fresh admission under
+-- the original kind operation lease. Preserve the interrupted file.
+recoverEmptyKindTeardownAdmission :: BootstrapProjection -> String -> IO KindIntentResult
+recoverEmptyKindTeardownAdmission = publishKindTeardownAdmission RecoverEmptyTeardown
+
+data TeardownPublication
+  = PublishFreshTeardown
+  | RecoverEmptyTeardown
+
+foreign import capi "stdio.h renameat2"
+  renameTeardownAt :: CInt -> CString -> CInt -> CString -> CUInt -> IO CInt
+foreign import capi "stdio.h value RENAME_NOREPLACE" teardownNoReplace :: CUInt
+foreign import capi "stdio.h value RENAME_EXCHANGE" teardownExchange :: CUInt
+
+publishKindTeardownAdmission
+  :: TeardownPublication -> BootstrapProjection -> String -> IO KindIntentResult
+publishKindTeardownAdmission publication bootstrap operation = do
+  ownerIntent <- observeKindOwnerFamilyIntent bootstrap
+  if ownerIntent == KindIntentMatches operation
+    then do
+      scoped <- withScopeRootDescriptor scope $ \root sameRoot -> do
+        attempted <- try (publish root sameRoot)
+        pure (either (const KindIntentIncomplete) id (attempted :: Either IOException KindIntentResult))
+      pure (either (const KindIntentUnobservable) id scoped)
     else pure KindIntentUnobservable
+ where
+  scope = bootstrapScope bootstrap
+  generation = Text.unpack (bootstrapRootGeneration bootstrap)
+  name = intentName TeardownAdmission
+  staging = "." ++ name ++ ".pending"
+  interrupted = name ++ ".interrupted"
+  publish root sameRoot = do
+    owner <- getEffectiveUserID
+    rootStatus <- getFdStatus root
+    let stable = do
+          same <- sameRoot
+          current <- observeScopeGeneration scope generation
+          pure (same && current == Right ScopeGenerationMatches)
+        contents = kindIntentBytes TeardownAdmission bootstrap operation rootStatus Nothing OwnerFamilyIntent
+        observe = readTeardownMember owner root
+    held <- stable
+    if not
+      ( held
+          && isDirectory rootStatus
+          && fileOwner rootStatus == owner
+          && fileMode rootStatus .&. 0o022 == 0
+      )
+      then pure KindIntentUnobservable
+      else do
+        current <- observe name
+        previous <- observe interrupted
+        case (publication, current, previous) of
+          (PublishFreshTeardown, Nothing, Nothing) ->
+            prepareAndPublish owner root stable contents Nothing
+          (RecoverEmptyTeardown, Just original, Nothing)
+            | ByteString.null (snd original) ->
+                prepareAndPublish owner root stable contents (Just original)
+          _ -> pure KindIntentAlreadyExists
+  prepareAndPublish owner root stable contents prior = do
+    let observe = readTeardownMember owner root
+    staged <- observe staging
+    stagedNow <- case staged of
+      Nothing -> writeTeardownStage root staging Nothing contents >> observe staging
+      Just (status, bytes)
+        | ByteString.null bytes ->
+            writeTeardownStage root staging (Just status) contents >> observe staging
+      Just _ -> pure staged
+    named <- observe name
+    currentStage <- observe staging
+    held <- stable
+    if not held
+      || fmap snd currentStage /= Just contents
+      || not (memberMatches stagedNow currentStage)
+      || not (memberMatches prior named)
+      then pure KindIntentIncomplete
+      else do
+        case prior of
+          Nothing -> renameMember root staging name teardownNoReplace
+          Just (before, bytes) -> do
+            renameMember root staging name teardownExchange
+            old <- observe staging
+            case old of
+              Just (after, found)
+                | deviceID before == deviceID after
+                , fileID before == fileID after
+                , bytes == found ->
+                    renameMember root staging interrupted teardownNoReplace
+              _ -> ioError (userError "the interrupted teardown publication changed")
+        fileSynchronise root
+        retained <- observe name
+        closed <- stable
+        pure
+          (if fmap snd retained == Just contents && closed then KindIntentRecorded else KindIntentIncomplete)
+  memberMatches Nothing Nothing = True
+  memberMatches (Just (before, bytes)) (Just (after, found)) =
+    sameVersion before after && bytes == found
+  memberMatches _ _ = False
+  renameMember (Fd root) prior next flags =
+    withCString prior $ \source -> withCString next $ \destination ->
+      throwErrnoIfMinus1_
+        "publish kind teardown admission"
+        (renameTeardownAt root source root destination flags)
+
+readTeardownMember :: UserID -> Fd -> FilePath -> IO (Maybe (FileStatus, ByteString.ByteString))
+readTeardownMember owner root name = do
+  let flags = Posix.defaultFileFlags {Posix.nofollow = True, Posix.cloexec = True, Posix.nonBlock = True}
+  opened <- try (Posix.openFdAt (Just root) name Posix.ReadOnly flags)
+  case opened of
+    Left (failure :: IOException)
+      | isDoesNotExistError failure -> pure Nothing
+      | otherwise -> ioError failure
+    Right file -> bracket (pure file) Posix.closeFd $ \held -> do
+      before <- getFdStatus held
+      if not
+        ( isRegularFile before
+            && fileOwner before == owner
+            && fileMode before .&. 0o7777 == 0o600
+            && linkCount before == 1
+            && fileSize before <= 32768
+        )
+        then ioError (userError "unsafe kind teardown publication member")
+        else do
+          bytes <- readBounded held
+          after <- getFdStatus held
+          current <- bracket (Posix.openFdAt (Just root) name Posix.ReadOnly flags) Posix.closeFd getFdStatus
+          if sameVersion before after && sameVersion after current
+            then pure (Just (current, bytes))
+            else ioError (userError "kind teardown publication member changed")
+
+writeTeardownStage :: Fd -> FilePath -> Maybe FileStatus -> ByteString.ByteString -> IO ()
+writeTeardownStage root name before bytes = do
+  let safe = Posix.defaultFileFlags {Posix.nofollow = True, Posix.cloexec = True, Posix.nonBlock = True}
+      flags = case before of
+        Nothing -> safe {Posix.exclusive = True, Posix.creat = Just 0o600}
+        Just _ -> safe
+  bracket (Posix.openFdAt (Just root) name Posix.WriteOnly flags) Posix.closeFd $ \file -> do
+    current <- getFdStatus file
+    if maybe True (`sameVersion` current) before
+      then writeAll file bytes >> fileSynchronise file
+      else ioError (userError "kind teardown publication stage changed")
+  fileSynchronise root
 
 recordIntent
   :: IntentPurpose

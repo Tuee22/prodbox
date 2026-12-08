@@ -604,6 +604,7 @@ requestForOutbox outbox =
 recoveryCases :: [(String, AuthorityAdmissionAggregate, PreparedCredentialTargetOutbox)]
 recoveryCases =
   [ ("genesis", genesisEstablishing, genesisOutbox)
+  , ("genesis cleanup", genesisEstablishing, genesisCleanupOutbox)
   , ("repair", repairFrozenWith repairPermit, repairOutbox)
   ]
 
@@ -650,11 +651,13 @@ intentParameters =
 
 genesisOutbox
   , foreignGenesisOutbox
+  , genesisCleanupOutbox
   , repairOutbox
   , normalBackupOutbox
     :: PreparedCredentialTargetOutbox
-genesisOutbox = genesisOutboxFor genesisPlan
-foreignGenesisOutbox = genesisOutboxFor (GenesisPlan "foreign-genesis-plan" "authority-backup-store/home")
+genesisOutbox = genesisOutboxFor genesisPlan Nothing
+foreignGenesisOutbox = genesisOutboxFor (GenesisPlan "foreign-genesis-plan" "authority-backup-store/home") Nothing
+genesisCleanupOutbox = genesisOutboxFor genesisPlan (Just (sha256TargetValueDigest "retained genesis permit"))
 repairOutbox = mustRight (mkPreparedCredentialTargetOutbox canonical)
  where
   draft = mustRight (compileRepairAwsAdminIntent intentParameters repairPermit)
@@ -675,8 +678,8 @@ normalBackupOutbox = mustRight (mkPreparedCredentialTargetOutbox canonical)
   owner = "aws-admin-" <> operatorMaterialOperationIdText (awsAdminPermitIntentOperationId draft)
   canonical = mustRight (bindAwsAdminPermitIntentPreparedTarget Nothing Nothing deadline owner 1 agent draft)
 
-genesisOutboxFor :: GenesisPlan -> PreparedCredentialTargetOutbox
-genesisOutboxFor plan = mustRight (mkPreparedCredentialTargetOutbox canonical)
+genesisOutboxFor :: GenesisPlan -> Maybe TargetValueDigest -> PreparedCredentialTargetOutbox
+genesisOutboxFor plan cleanupPredecessor = mustRight (mkPreparedCredentialTargetOutbox canonical)
  where
   firstPlan = firstReconcileJournalPlan genesisJournal
   member =
@@ -688,7 +691,12 @@ genesisOutboxFor plan = mustRight (mkPreparedCredentialTargetOutbox canonical)
       0
       (firstReconcilePlanMemberDigest member)
       Nothing
-  draft = mustRight (compileGenesisAwsAdminIntent intentParameters plan)
+  original = mustRight (compileGenesisAwsAdminIntent intentParameters plan)
+  draft = case cleanupPredecessor of
+    Nothing -> original
+    Just predecessor ->
+      mustRight
+        (bindAwsAdminPermitIntentCleanupRecovery (awsAdminPermitIntentKind original) predecessor original)
   owner = "aws-admin-" <> operatorMaterialOperationIdText (awsAdminPermitIntentOperationId draft)
   canonical =
     mustRight

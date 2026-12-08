@@ -253,6 +253,7 @@ data AwsAdminRecoveryCleanupPhase
 data AwsAdminAttemptJournalObservation
   = AwsAdminAttemptJournalAbsent
   | AwsAdminAttemptJournalInitialIntentCommitted
+  | AwsAdminAttemptJournalBackupBackingAbsent
   | AwsAdminAttemptJournalCleanupContinuation !AwsAdminRecoveryCleanupPhase
   | AwsAdminAttemptJournalPresent
   | AwsAdminAttemptJournalUnobservable
@@ -376,6 +377,9 @@ proveAwsAdminAuthorizedRecovery now state jobObservation podObservation journalO
   requiresCleanup <- case journalObservation of
     AwsAdminAttemptJournalAbsent -> Right False
     AwsAdminAttemptJournalInitialIntentCommitted -> Right False
+    AwsAdminAttemptJournalBackupBackingAbsent -> case awsAdminPermitIntentKind (signedAwsAdminPermitIntent permit) of
+      BackupRetirementKind _ -> Right False
+      _ -> Left AwsAdminAuthorizedRecoveryJournalPresent
     AwsAdminAttemptJournalCleanupContinuation _ -> Right True
     AwsAdminAttemptJournalPresent -> Left AwsAdminAuthorizedRecoveryJournalPresent
     AwsAdminAttemptJournalUnobservable -> Left AwsAdminAuthorizedRecoveryJournalUnobservable
@@ -570,6 +574,7 @@ renewableKindMatches retained replacement = case (retained, replacement) of
   (GenesisBackupKind _, GenesisBackupKind _) -> True
   (NormalOperatorMaterialKind, NormalOperatorMaterialKind) -> True
   (BackupRepairFrozenKind left, BackupRepairFrozenKind right) -> left == right
+  (BackupRetirementKind left, BackupRetirementKind right) -> left == right
   ( CleanupRecoveryKind retainedProgram retainedPredecessor
     , CleanupRecoveryKind replacementProgram replacementPredecessor
     ) ->

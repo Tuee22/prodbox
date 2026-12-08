@@ -18,6 +18,7 @@ import Data.IORef
   )
 import Data.List (isInfixOf, nub)
 import Data.Map.Strict qualified as Map
+import Data.Maybe (isJust)
 import Data.Text (Text)
 import Data.Text qualified as Text
 import Data.Text.Encoding (decodeUtf8, encodeUtf8)
@@ -32,7 +33,7 @@ import Prodbox.Aws.Native.Sts (AssumeRoleRequest (..))
 import Prodbox.Aws.Native.Wire
   ( DispatchPhase (PossiblySent)
   , HttpOutcome (HttpOutcome)
-  , SignedHttpRequest (shrBody, shrMethod)
+  , SignedHttpRequest (shrBody, shrHeaders, shrMethod)
   , TransportFailure (TransportFailure)
   )
 import Prodbox.CLI.Command
@@ -53,12 +54,17 @@ import Prodbox.CheckCode
 import Prodbox.ControlPlane.AuthorityBackupReconcileProduction
   ( normalAwsAdminOperationIdForScope
   )
+import Prodbox.ControlPlane.Coordinate (mkAuthorityScope)
 import Prodbox.ControlPlane.ProviderAssumedRoleSession
 import Prodbox.ControlPlane.TargetMaterialRegistry
   ( AwsCredentialIdentity (..)
   , TargetSecretId (..)
   , targetSecretIdVaultLogicalPath
   , targetSecretPayloadToVaultFields
+  )
+import Prodbox.Lifecycle.Authority.BackupRetirement
+  ( digestLegacyBackupKeyId
+  , mkLegacyBackupRetirementClaim
   )
 import Prodbox.Lifecycle.Authority.Genesis
   ( GenesisPlan (..)
@@ -90,6 +96,10 @@ import Prodbox.Lifecycle.CredentialProvisioner.ExternalMaterialWorker
   , finishExternalMaterialWorkerSession
   )
 import Prodbox.Lifecycle.CredentialProvisioner.FirstReconcileJournal
+import Prodbox.Lifecycle.CredentialProvisioner.JointIamDisposition
+  ( jointIamDispositionPrincipal
+  , jointIamDispositionRole
+  )
 import Prodbox.Lifecycle.CredentialProvisioner.Kubernetes
 import Prodbox.Lifecycle.CredentialProvisioner.OperatorMaterial
 import Prodbox.Lifecycle.CredentialProvisioner.ProductionIam
@@ -250,6 +260,324 @@ credentialProvisionerSuite =
               ]
           )
 
+    it
+      "binds the deployment's IAM program, Worker session and joint retirement to one physical identity"
+      $ do
+        let scope = must (mkAuthorityScope "prodbox-t-first")
+            sibling = DeploymentProviderIamIdentity (must (mkAuthorityScope "prodbox-t-second"))
+            identity = DeploymentProviderIamIdentity scope
+            principal = providerIamPrincipal identity
+            account = must (mkAwsAccountId "123456789012")
+            region = fixtureAwsRegion FixtureUsWest2
+            program = must (mkDeploymentLifecycleProviderIamProgram scope region "123456789012" Nothing)
+            credentials = adminCredentials region
+            accountRead observed _ =
+              pure
+                ( Right
+                    ( HttpOutcome
+                        200
+                        []
+                        ( "<GetCallerIdentityResponse><GetCallerIdentityResult><Arn>arn:aws:iam::"
+                            <> observed
+                            <> ":user/test-operator</Arn><UserId>test-operator</UserId><Account>"
+                            <> observed
+                            <> "</Account></GetCallerIdentityResult></GetCallerIdentityResponse>"
+                        )
+                    )
+                )
+            sessionFor observed =
+              must (openProductionIamSessionWithSender program credentials (accountRead observed))
+            authorization = must (productionIamJointAuthorization (sessionFor "123456789012"))
+        principal `shouldNotBe` providerIamPrincipal sibling
+        principal `shouldNotBe` providerIamPrincipal LegacyProviderIamIdentity
+        Text.length principal `shouldSatisfy` (<= 64)
+        credentialIamProgramPrincipal program `shouldBe` principal
+        credentialIamProgramRoleName program `shouldBe` Just principal
+        credentialIamProgramPolicyDocument program
+          `shouldSatisfy` Text.isInfixOf (providerIamRoleArn identity account)
+        credentialIamProgramRoleTrustPolicy program
+          `shouldSatisfy` maybe False (Text.isInfixOf (providerIamBaseUserArn identity account))
+        assumeRoleArn (lifecycleProviderAssumeRoleRequest identity account)
+          `shouldBe` providerIamRoleArn identity account
+        jointIamDispositionPrincipal authorization `shouldBe` principal
+        jointIamDispositionRole authorization `shouldBe` Just principal
+        verifyProductionIamSessionAccount (sessionFor "123456789012") `shouldReturn` True
+        verifyProductionIamSessionAccount (sessionFor "987654321098") `shouldReturn` False
+
+    it
+      "Phase 4 binds shared backup access to its account and refuses a foreign bucket before IAM writes"
+      $ do
+        let build scope =
+              must
+                ( mkDeploymentSharedBackupIamProgram
+                    (must (mkAuthorityScope scope))
+                    (fixtureAwsRegion FixtureUsWest2)
+                    "123456789012"
+                    "prodbox-shared-backup"
+                )
+            program = build "run-owned"
+            rendered = credentialIamProgramPolicyDocument program
+        credentialIamProgramPrincipal program
+          `shouldNotBe` credentialIamProgramPrincipal (build "run-sibling")
+        credentialIamProgramRoleName program `shouldBe` Nothing
+        rendered `shouldSatisfy` Text.isInfixOf "\"s3:ResourceAccount\":\"123456789012\""
+        rendered `shouldSatisfy` Text.isInfixOf "prodbox-shared-backup/authority-backup-store/run-owned/*"
+        requests <- newIORef []
+        let sender request = do
+              modifyIORef' requests (<> [request])
+              pure $ Right $ case (shrMethod request, formValue "Action" request) of
+                ("POST", Just "GetUser") -> scopedIamMissing
+                _ -> HttpOutcome 403 [] "<Error><Code>AccessDenied</Code></Error>"
+            session =
+              must
+                ( openProductionIamSessionWithSender
+                    program
+                    (adminCredentials (fixtureAwsRegion FixtureUsWest2))
+                    sender
+                )
+        refused <- ensureProductionIamPrerequisites session
+        case refused of
+          Left (ProductionIamAwsFailed "observe required long-lived bucket" _) -> pure ()
+          _ -> expectationFailure "expected the shared bucket's owner check to refuse"
+        sent <- readIORef requests
+        map shrMethod sent `shouldBe` ["POST", "GET"]
+        map (lookup "x-amz-expected-bucket-owner" . shrHeaders) sent
+          `shouldBe` [Nothing, Just "123456789012"]
+
+    describe "Phase 4 scoped IAM ownership" $ do
+      it
+        "refuses an exact-name user with a foreign owner before reconciliation, key creation or retirement"
+        $ do
+          let readsForUser =
+                [ ("GetUser", scopedIamUser)
+                , ("ListUserTags", scopedIamTagInventory "ListUserTags" "foreign-scope")
+                ]
+          (session, _, checkFinished) <- scopedIamSession (concat (replicate 3 readsForUser))
+          ensureProductionIamPrerequisites session
+            `shouldReturn` Left (ProductionIamScopeOwnershipUnproven ScopedIamUser)
+          created <- createProductionAccessKey session
+          case created of
+            AwsAccessKeyCreateFailed cause -> cause `shouldBe` "scope-owner-unproven/user"
+            _ -> expectationFailure "expected ownership refusal before access-key creation"
+          let authorization = must (productionIamJointAuthorization session)
+          retired <- destroyProductionIamIdentity authorization session
+          either Just (const Nothing) retired
+            `shouldBe` Just (ProductionIamScopeOwnershipUnproven ScopedIamUser)
+          checkFinished
+
+      it "refuses a foreign role before creating the missing user" $ do
+        (session, _, checkFinished) <-
+          scopedIamSession
+            [ ("GetUser", scopedIamMissing)
+            , ("GetRole", scopedIamRole)
+            , ("ListRoleTags", scopedIamTagInventory "ListRoleTags" "foreign-scope")
+            ]
+        ensureProductionIamPrerequisites session
+          `shouldReturn` Left (ProductionIamScopeOwnershipUnproven ScopedIamRole)
+        checkFinished
+
+      it "creates both members with their owner and refuses to adopt a role that raced creation" $ do
+        let userPolicy = urlEncode True (encodeUtf8 (credentialIamProgramPolicyDocument scopedIamProgram))
+            alreadyExists =
+              HttpOutcome 409 [] "<ErrorResponse><Error><Code>EntityAlreadyExists</Code></Error></ErrorResponse>"
+        (session, requests, checkFinished) <-
+          scopedIamSession
+            [ ("GetUser", scopedIamMissing)
+            , ("GetRole", scopedIamMissing)
+            , ("GetUser", scopedIamMissing)
+            , ("CreateUser", scopedIamUser)
+            , ("ListUserTags", scopedIamTagInventory "ListUserTags" scopedIamOwner)
+            , ("PutUserPolicy", HttpOutcome 200 [] "<PutUserPolicyResponse/>")
+            ,
+              ( "GetUserPolicy"
+              , HttpOutcome
+                  200
+                  []
+                  ("<GetUserPolicyResult><PolicyDocument>" <> userPolicy <> "</PolicyDocument></GetUserPolicyResult>")
+              )
+            , ("GetRole", scopedIamMissing)
+            , ("CreateRole", alreadyExists)
+            , ("GetRole", scopedIamRole)
+            , ("ListRoleTags", scopedIamTagInventory "ListRoleTags" "foreign-scope")
+            ]
+        ensureProductionIamPrerequisites session
+          `shouldReturn` Left (ProductionIamScopeOwnershipUnproven ScopedIamRole)
+        sent <- requests
+        let assertCreationField action field = do
+              let creates = filter ((== Just action) . formValue "Action") sent
+              map (formValue field) creates `shouldBe` [Just (credentialIamProgramPrincipal scopedIamProgram)]
+              map (formValue "Tags.member.3.Key") creates `shouldBe` [Just "prodbox.io/authority-scope"]
+              map (formValue "Tags.member.3.Value") creates `shouldBe` [Just (decodeUtf8 scopedIamOwner)]
+        assertCreationField "CreateUser" "UserName"
+        assertCreationField "CreateRole" "RoleName"
+        checkFinished
+
+      it "waits for an acknowledged scoped role to become visible before writing its policy" $ do
+        let userPolicy = urlEncode True (encodeUtf8 (credentialIamProgramPolicyDocument scopedIamProgram))
+            rolePolicy =
+              urlEncode True (encodeUtf8 (maybe "" id (credentialIamProgramRolePolicyDocument scopedIamProgram)))
+        pauses <- newIORef (0 :: Int)
+        (session, _, checkFinished) <-
+          scopedIamSession
+            [ ("GetUser", scopedIamMissing)
+            , ("GetRole", scopedIamMissing)
+            , ("GetUser", scopedIamMissing)
+            , ("CreateUser", scopedIamUser)
+            , ("ListUserTags", scopedIamTagInventory "ListUserTags" scopedIamOwner)
+            , ("PutUserPolicy", HttpOutcome 200 [] "<PutUserPolicyResponse/>")
+            ,
+              ( "GetUserPolicy"
+              , HttpOutcome
+                  200
+                  []
+                  ("<GetUserPolicyResult><PolicyDocument>" <> userPolicy <> "</PolicyDocument></GetUserPolicyResult>")
+              )
+            , ("GetRole", scopedIamMissing)
+            , ("CreateRole", HttpOutcome 200 [] "<CreateRoleResponse/>")
+            , ("GetRole", scopedIamMissing)
+            , ("GetRole", scopedIamRole)
+            , ("ListRoleTags", scopedIamTagInventory "ListRoleTags" scopedIamOwner)
+            , ("GetRole", scopedIamMissing)
+            , ("GetRole", scopedIamRole)
+            , ("ListRoleTags", scopedIamTagInventory "ListRoleTags" scopedIamOwner)
+            , ("GetRole", scopedIamRole)
+            , ("PutRolePolicy", HttpOutcome 200 [] "<PutRolePolicyResponse/>")
+            ,
+              ( "GetRolePolicy"
+              , HttpOutcome
+                  200
+                  []
+                  ("<GetRolePolicyResult><PolicyDocument>" <> rolePolicy <> "</PolicyDocument></GetRolePolicyResult>")
+              )
+            ]
+        ensureProductionIamPrerequisitesWith (modifyIORef' pauses (+ 1)) session
+          `shouldReturn` Right ()
+        readIORef pauses `shouldReturn` 2
+        checkFinished
+
+      it "settles retirement of an already absent family through independent reads only" $ do
+        (session, _, checkFinished) <-
+          scopedIamSession
+            [ (action, scopedIamMissing)
+            | action <-
+                ["GetUser", "GetRole", "ListAccessKeys", "ListUserPolicies", "GetUser", "GetRolePolicy", "GetRole"]
+            ]
+        retired <- destroyProductionIamIdentity (must (productionIamJointAuthorization session)) session
+        retired `shouldSatisfy` isRight
+        checkFinished
+
+    describe "Phase 4 legacy backup IAM retirement" $ do
+      let key = "fixture-retained-key"
+          userId = "AIDAFIXTUREUSERIDENTITY"
+          claim = must (mkLegacyBackupRetirementClaim "123456789012" (Just userId) (digestLegacyBackupKeyId key))
+          program =
+            must
+              ( mkLegacyBackupRetirementIamProgram
+                  (must (mkAuthorityScope "prodbox-t-run-0123456789abcdef0123456789abcdef"))
+                  claim
+                  (fixtureAwsRegion FixtureUsWest2)
+                  "prodbox-shared-backup"
+              )
+          principal = encodeUtf8 (credentialIamProgramPrincipal program)
+          policyName = encodeUtf8 (credentialIamProgramPolicyName program)
+          ok = HttpOutcome 200 []
+          user =
+            ok $
+              "<User><UserId>"
+                <> encodeUtf8 userId
+                <> "</UserId><UserName>"
+                <> principal
+                <> "</UserName><Arn>arn:aws:iam::123456789012:user/"
+                <> principal
+                <> "</Arn></User>"
+          membership =
+            [
+              ( "ListAttachedUserPolicies"
+              , ok
+                  "<ListAttachedUserPoliciesResult><AttachedPolicies/><IsTruncated>false</IsTruncated></ListAttachedUserPoliciesResult>"
+              )
+            ,
+              ( "ListGroupsForUser"
+              , ok "<ListGroupsForUserResult><Groups/><IsTruncated>false</IsTruncated></ListGroupsForUserResult>"
+              )
+            ]
+          listedKey identifier =
+            ok $
+              "<ListAccessKeysResult><AccessKeyMetadata><member><AccessKeyId>"
+                <> encodeUtf8 identifier
+                <> "</AccessKeyId><Status>Active</Status></member></AccessKeyMetadata><IsTruncated>false</IsTruncated></ListAccessKeysResult>"
+          retire session = destroyProductionIamIdentity (must (productionIamJointAuthorization session)) session
+      it "limits the original-name retirement program to a fresh test scope" $ do
+        let production = must (mkAuthorityScope "prodbox-p-home")
+        mkLegacyBackupRetirementIamProgram
+          production
+          claim
+          (fixtureAwsRegion FixtureUsWest2)
+          "prodbox-shared-backup"
+          `shouldBe` Left (ProductionIamFieldInvalid "legacy backup retirement test scope")
+
+      it "preserves the legacy user when the exact name and user ID have a sibling key" $ do
+        (session, _, complete) <-
+          scriptedIamSession program $
+            ("GetUser", user) : membership ++ [("ListAccessKeys", listedKey "fixture-sibling-key")]
+        refused <- retire session
+        either Just (const Nothing) refused
+          `shouldBe` Just (ProductionIamScopeOwnershipUnproven ScopedIamUser)
+        complete
+
+      it "refuses before deletion when an attachment inventory is incomplete" $ do
+        let truncated =
+              ok
+                "<ListAttachedUserPoliciesResult><AttachedPolicies/><IsTruncated>true</IsTruncated></ListAttachedUserPoliciesResult>"
+        (session, _, complete) <-
+          scriptedIamSession program $
+            ("GetUser", user) : ("ListAttachedUserPolicies", truncated) : drop 1 membership
+        refused <- retire session
+        refused `shouldSatisfy` (not . isRight)
+        complete
+
+      it "retires only the proven key, policy and user and independently checks absence" $ do
+        let policy = urlEncode True (encodeUtf8 (credentialIamProgramPolicyDocument program))
+        (session, sent, complete) <-
+          scriptedIamSession program $
+            ("GetUser", user)
+              : membership
+              ++ [ ("ListAccessKeys", listedKey key)
+                 ,
+                   ( "ListUserPolicies"
+                   , ok
+                       ( "<ListUserPoliciesResult><PolicyNames><member>"
+                           <> policyName
+                           <> "</member></PolicyNames><IsTruncated>false</IsTruncated></ListUserPoliciesResult>"
+                       )
+                   )
+                 ,
+                   ( "GetUserPolicy"
+                   , ok ("<GetUserPolicyResult><PolicyDocument>" <> policy <> "</PolicyDocument></GetUserPolicyResult>")
+                   )
+                 , ("GetUser", user)
+                 , ("DeleteAccessKey", ok "<DeleteAccessKeyResponse/>")
+                 , ("DeleteUserPolicy", ok "<DeleteUserPolicyResponse/>")
+                 , ("DeleteUser", ok "<DeleteUserResponse/>")
+                 , ("ListAccessKeys", scopedIamMissing)
+                 , ("ListUserPolicies", scopedIamMissing)
+                 , ("GetUser", scopedIamMissing)
+                 ]
+        retired <- retire session
+        retired `shouldSatisfy` isRight
+        requests <- sent
+        [ formValue "AccessKeyId" request
+          | request <- requests
+          , formValue "Action" request == Just "DeleteAccessKey"
+          ]
+          `shouldBe` [Just key]
+        [ formValue "PolicyName" request
+          | request <- requests
+          , formValue "Action" request == Just "DeleteUserPolicy"
+          ]
+          `shouldBe` [Just (decodeUtf8 policyName)]
+        complete
+
     it "rejects cross-class S3 prefixes and credential-region drift" $ do
       case mkAuthorityBackupIamProgram
         (fixtureAwsRegion FixtureUsWest2)
@@ -344,6 +672,59 @@ credentialProvisionerSuite =
       trustPolicy `shouldSatisfy` maybe False (Text.isInfixOf "TrustLifecycleProviderIdentity")
       userPolicy `shouldSatisfy` maybe False (Text.isInfixOf "sts:AssumeRole")
       rolePolicy `shouldSatisfy` maybe False (Text.isInfixOf "RegisteredIamRoleEffects")
+
+    it
+      "reconciles a divergent role session maximum and requires AWS read-back before installing the role policy"
+      $ do
+        let reconcileMaximum observeInitial reflectsUpdate = do
+              trustRef <- newIORef Nothing
+              userPolicyRef <- newIORef Nothing
+              rolePolicyRef <- newIORef Nothing
+              duration <- newIORef observeInitial
+              updates <- newIORef []
+              let iamProgram =
+                    must
+                      ( mkLifecycleProviderIamProgram
+                          (fixtureAwsRegion FixtureUsWest2)
+                          "123456789012"
+                          "prodbox-lifecycle-provider"
+                      )
+                  sender request = case formValue "Action" request of
+                    Just "UpdateRole" -> do
+                      let requested = formValue "MaxSessionDuration" request
+                      modifyIORef' updates (<> [requested])
+                      if reflectsUpdate then writeIORef duration requested else pure ()
+                      pure (Right (HttpOutcome 200 [] "<UpdateRoleResponse/>"))
+                    _ ->
+                      Right
+                        <$> roleFixtureOutcomeWithReadBack
+                          id
+                          (readIORef duration)
+                          trustRef
+                          userPolicyRef
+                          rolePolicyRef
+                          request
+                  session =
+                    must
+                      ( openProductionIamSessionWithSender
+                          iamProgram
+                          (adminCredentials (fixtureAwsRegion FixtureUsWest2))
+                          sender
+                      )
+              result <- ensureProductionIamPrerequisites session
+              (,,) result <$> readIORef updates <*> (maybe False (const True) <$> readIORef rolePolicyRef)
+        reconcileMaximum (Just "7200") True
+          `shouldReturn` (Right (), [Just "3600"], True)
+        reconcileMaximum (Just "7200") False
+          `shouldReturn` ( Left (ProductionIamRoleReadBackMismatch ProductionIamRoleReadBackSessionDurationMismatch)
+                         , [Just "3600"]
+                         , False
+                         )
+        reconcileMaximum Nothing False
+          `shouldReturn` ( Left (ProductionIamRoleReadBackMismatch ProductionIamRoleReadBackSessionDurationMissing)
+                         , []
+                         , False
+                         )
 
     it "freezes and closes the registered subzone Route 53 policy counterexample" $ do
       let counterexample = frozenProviderRoute53PolicyCounterexample
@@ -524,6 +905,19 @@ credentialProvisionerSuite =
       any ("list-identities" `isInfixOf`) findings `shouldBe` True
       any ("does not name" `isInfixOf`) findings `shouldBe` True
 
+    it "accepts the native probe while the Provider policy refuses it" $ do
+      ("iam:ListUsers" `elem` lifecycleProviderRolePolicyActions) `shouldBe` False
+      providerCliIamCoverageViolations lifecycleProviderRolePolicyActions (withDynamicSite [])
+        `shouldBe` []
+
+    it "fails the coverage rule when the policy grants the denied native permission" $
+      forM_ ["iam:ListUsers", "IAM:listusers", "iam:*", "*"] $ \grant -> do
+        let findings =
+              providerCliIamCoverageViolations
+                (lifecycleProviderRolePolicyActions ++ [grant])
+                (withDynamicSite [])
+        any ("iam:ListUsers, which is denied by design" `isInfixOf`) findings `shouldBe` True
+
     it
       "fails the coverage rule on a verb whose action the policy does not allow, and passes once it does"
       $ do
@@ -685,26 +1079,32 @@ credentialProvisionerSuite =
       productionSource
         `shouldNotContain` "route53ClientForSession session =\n  case baseCredentialHandleFromSettings"
 
-    it "Sprint 2.121 accepts only singleton-equivalent trust-policy read-back" $ do
-      let runWithTrustReadBack transform = do
-            trustRef <- newIORef Nothing
+    it "keeps equivalent IAM role trust and verifies a repair before installing the role policy" $ do
+      let iamProgram =
+            must
+              ( mkLifecycleProviderIamProgram
+                  (fixtureAwsRegion FixtureUsWest2)
+                  "123456789012"
+                  "prodbox-lifecycle-provider"
+              )
+          runWithTrustReadBack initialTrust transform updateRefusal = do
+            trustRef <- newIORef initialTrust
             userPolicyRef <- newIORef Nothing
             rolePolicyRef <- newIORef Nothing
-            let iamProgram =
-                  must
-                    ( mkLifecycleProviderIamProgram
-                        (fixtureAwsRegion FixtureUsWest2)
-                        "123456789012"
-                        "prodbox-lifecycle-provider"
-                    )
-                sender request =
-                  Right
-                    <$> roleFixtureOutcomeWithTrustReadBack
-                      transform
-                      trustRef
-                      userPolicyRef
-                      rolePolicyRef
-                      request
+            updates <- newIORef (0 :: Int)
+            let sender request = do
+                  let fixture =
+                        roleFixtureOutcomeWithTrustReadBack
+                          transform
+                          trustRef
+                          userPolicyRef
+                          rolePolicyRef
+                          request
+                  fmap Right $ case formValue "Action" request of
+                    Just "UpdateAssumeRolePolicy" -> do
+                      modifyIORef' updates (+ 1)
+                      maybe fixture pure updateRefusal
+                    _ -> fixture
                 session =
                   must
                     ( openProductionIamSessionWithSender
@@ -712,18 +1112,40 @@ credentialProvisionerSuite =
                         (adminCredentials (fixtureAwsRegion FixtureUsWest2))
                         sender
                     )
-            ensureProductionIamPrerequisites session
+            outcome <- ensureProductionIamPrerequisites session
+            updateCount <- readIORef updates
+            installed <- readIORef rolePolicyRef
+            pure (outcome, updateCount, isJust installed)
           singletonAction =
             Text.replace
               "\"Action\":[\"sts:AssumeRole\"]"
               "\"Action\":\"sts:AssumeRole\""
           changedAction = Text.replace "sts:AssumeRole" "sts:TagSession"
-      runWithTrustReadBack singletonAction `shouldReturn` Right ()
-      runWithTrustReadBack changedAction
-        `shouldReturn` Left
-          ( ProductionIamRoleReadBackMismatch
-              (ProductionIamRoleReadBackTrustPolicyMismatch ProductionIamTrustPolicyOther)
-          )
+          malformedPolicy =
+            HttpOutcome
+              400
+              []
+              "<ErrorResponse><Error><Code>MalformedPolicyDocument</Code></Error></ErrorResponse>"
+      runWithTrustReadBack Nothing singletonAction (Just malformedPolicy)
+        `shouldReturn` (Right (), 0, True)
+      runWithTrustReadBack (changedAction <$> credentialIamProgramRoleTrustPolicy iamProgram) id Nothing
+        `shouldReturn` (Right (), 1, True)
+      runWithTrustReadBack Nothing changedAction Nothing
+        `shouldReturn` ( Left
+                           ( ProductionIamRoleReadBackMismatch
+                               (ProductionIamRoleReadBackTrustPolicyMismatch ProductionIamTrustPolicyOther)
+                           )
+                       , 1
+                       , False
+                       )
+      runWithTrustReadBack Nothing (const "invalid") Nothing
+        `shouldReturn` ( Left
+                           ( ProductionIamRoleReadBackMismatch
+                               (ProductionIamRoleReadBackTrustPolicyMismatch ProductionIamTrustPolicyInvalid)
+                           )
+                       , 0
+                       , False
+                       )
 
     it "classifies a possibly-sent one-time IAM key response as ambiguous" $ do
       let iamProgram =
@@ -1568,7 +1990,18 @@ roleFixtureOutcomeWithTrustReadBack
   -> IORef (Maybe Text)
   -> SignedHttpRequest
   -> IO HttpOutcome
-roleFixtureOutcomeWithTrustReadBack transformTrust trustRef userPolicyRef rolePolicyRef request =
+roleFixtureOutcomeWithTrustReadBack transformTrust =
+  roleFixtureOutcomeWithReadBack transformTrust (pure (Just "3600"))
+
+roleFixtureOutcomeWithReadBack
+  :: (Text -> Text)
+  -> IO (Maybe Text)
+  -> IORef (Maybe Text)
+  -> IORef (Maybe Text)
+  -> IORef (Maybe Text)
+  -> SignedHttpRequest
+  -> IO HttpOutcome
+roleFixtureOutcomeWithReadBack transformTrust observeMaximum trustRef userPolicyRef rolePolicyRef request =
   case formValue "Action" request of
     Just "GetUser" -> ok getUser
     Just "TagUser" -> ok "<TagUserResponse/>"
@@ -1579,9 +2012,12 @@ roleFixtureOutcomeWithTrustReadBack transformTrust trustRef userPolicyRef rolePo
       trust <- readIORef trustRef
       case trust of
         Nothing -> pure noSuchEntity
-        Just document -> ok (getRole (transformTrust document))
-    Just "CreateRole" ->
-      storeNamedPolicy trustRef "AssumeRolePolicyDocument" "<CreateRoleResponse/>"
+        Just document -> do
+          maximumSeconds <- observeMaximum
+          ok (getRole (transformTrust document) maximumSeconds)
+    Just "CreateRole"
+      | formValue "MaxSessionDuration" request == Just "3600" ->
+          storeNamedPolicy trustRef "AssumeRolePolicyDocument" "<CreateRoleResponse/>"
     Just "UpdateAssumeRolePolicy" ->
       storeNamedPolicy trustRef "PolicyDocument" "<UpdateAssumeRolePolicyResponse/>"
     Just "PutRolePolicy" -> storePolicy rolePolicyRef "<PutRolePolicyResponse/>"
@@ -1636,13 +2072,18 @@ roleFixtureOutcomeWithTrustReadBack transformTrust trustRef userPolicyRef rolePo
               <> action
               <> "Response>"
           )
-  getRole trust =
+  getRole trust maximumSeconds =
     "<GetRoleResponse><GetRoleResult><Role>"
       <> "<RoleName>prodbox-lifecycle-provider</RoleName>"
       <> "<Arn>arn:aws:iam::123456789012:role/prodbox-lifecycle-provider</Arn>"
       <> "<AssumeRolePolicyDocument>"
       <> urlEncode True (encodeUtf8 trust)
-      <> "</AssumeRolePolicyDocument></Role></GetRoleResult></GetRoleResponse>"
+      <> "</AssumeRolePolicyDocument>"
+      <> maybe
+        ""
+        (\seconds -> "<MaxSessionDuration>" <> encodeUtf8 seconds <> "</MaxSessionDuration>")
+        maximumSeconds
+      <> "</Role></GetRoleResult></GetRoleResponse>"
 
 -- | A Lifecycle-provider session whose first @refusals@ CreateRole calls IAM
 -- refuses as malformed, the way it refused a trust policy naming a user created
@@ -1685,6 +2126,101 @@ malformedRoleSession refusals = do
               sender
           )
   pure (session, refusalsLeft, pauses)
+
+scopedIamProgram :: CredentialIamProgram
+scopedIamProgram =
+  must
+    ( mkDeploymentLifecycleProviderIamProgram
+        (must (mkAuthorityScope "prodbox-t-owned"))
+        (fixtureAwsRegion FixtureUsWest2)
+        "123456789012"
+        Nothing
+    )
+
+scopedIamOwner :: ByteString.ByteString
+scopedIamOwner = "6afaae6262984f974cc2b8de5459cdbcb6376bdd745bc2b5905fc58d7fbd9c82"
+
+scopedIamMissing :: HttpOutcome
+scopedIamMissing = HttpOutcome 404 [] "<ErrorResponse><Error><Code>NoSuchEntity</Code></Error></ErrorResponse>"
+
+scopedIamUser :: HttpOutcome
+scopedIamUser =
+  HttpOutcome 200 [] $
+    "<User><UserName>"
+      <> principal
+      <> "</UserName><UserId>AIDAFIXTURE</UserId>"
+      <> "<Arn>arn:aws:iam::123456789012:user/"
+      <> principal
+      <> "</Arn></User>"
+ where
+  principal = encodeUtf8 (credentialIamProgramPrincipal scopedIamProgram)
+
+scopedIamRole :: HttpOutcome
+scopedIamRole =
+  HttpOutcome 200 [] $
+    "<Role><RoleName>"
+      <> principal
+      <> "</RoleName>"
+      <> "<Arn>arn:aws:iam::123456789012:role/"
+      <> principal
+      <> "</Arn>"
+      <> "<AssumeRolePolicyDocument>"
+      <> trust
+      <> "</AssumeRolePolicyDocument>"
+      <> "<MaxSessionDuration>3600</MaxSessionDuration></Role>"
+ where
+  principal = encodeUtf8 (credentialIamProgramPrincipal scopedIamProgram)
+  trust = urlEncode True (encodeUtf8 (maybe "" id (credentialIamProgramRoleTrustPolicy scopedIamProgram)))
+
+scopedIamTagInventory :: ByteString.ByteString -> ByteString.ByteString -> HttpOutcome
+scopedIamTagInventory action owner =
+  HttpOutcome 200 [] $
+    "<"
+      <> result
+      <> "><Tags>"
+      <> "<member><Key>prodbox.io/managed-by</Key><Value>prodbox</Value></member>"
+      <> "<member><Key>prodbox.io/credential-class</Key><Value>lifecycle-provider</Value></member>"
+      <> "<member><Key>prodbox.io/authority-scope</Key><Value>"
+      <> owner
+      <> "</Value></member>"
+      <> "</Tags><IsTruncated>false</IsTruncated></"
+      <> result
+      <> ">"
+ where
+  result = action <> "Result"
+
+scopedIamSession
+  :: [(Text, HttpOutcome)]
+  -> IO (ProductionIamSession, IO [SignedHttpRequest], Expectation)
+scopedIamSession = scriptedIamSession scopedIamProgram
+
+scriptedIamSession
+  :: CredentialIamProgram
+  -> [(Text, HttpOutcome)]
+  -> IO (ProductionIamSession, IO [SignedHttpRequest], Expectation)
+scriptedIamSession program responses = do
+  script <- newIORef responses
+  sent <- newIORef []
+  let sender request = do
+        modifyIORef' sent (request :)
+        next <- readIORef script
+        case next of
+          (action, response) : rest -> do
+            formValue "Action" request `shouldBe` Just action
+            writeIORef script rest
+            pure (Right response)
+          [] -> do
+            expectationFailure ("unexpected IAM request " <> show (formValue "Action" request))
+            pure (Right scopedIamMissing)
+      session =
+        must
+          ( openProductionIamSessionWithSender
+              program
+              (adminCredentials (fixtureAwsRegion FixtureUsWest2))
+              sender
+          )
+      checkFinished = (map fst <$> readIORef script) `shouldReturn` []
+  pure (session, reverse <$> readIORef sent, checkFinished)
 
 formValue :: ByteString.ByteString -> SignedHttpRequest -> Maybe Text
 formValue field request =

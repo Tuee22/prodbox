@@ -70,6 +70,8 @@ data AwsAdminExecutionPhase
   | AwsAdminExecutionCleanupRequired !Bool
   | AwsAdminExecutionCleanupProven !Bool
   | AwsAdminExecutionComplete !ByteString
+  | AwsAdminExecutionBackupBackingAbsent
+  | AwsAdminExecutionBackupRetirementComplete !ByteString
   deriving stock (Eq, Show)
 
 data AwsAdminExecutionJournal = AwsAdminExecutionJournal
@@ -93,6 +95,7 @@ data AwsAdminExecutionEvent
   | CommitAwsAdminStableCleanup !Bool
   | RestartAwsAdminAfterCleanup
   | CompleteAwsAdminExecution !ByteString
+  | CommitAwsAdminBackupBackingAbsent
   deriving stock (Eq, Show)
 
 data AwsAdminExecutionJournalError
@@ -134,8 +137,18 @@ stepAwsAdminExecutionJournal event journal = do
         if initialCleanupAuthority (signedAwsAdminPermitIntent (awsAdminExecutionJournalPermit journal))
           then Right (AwsAdminExecutionCleanupRequired False)
           else Left AwsAdminExecutionTransitionRefused
+      (AwsAdminExecutionIntentCommitted False, CommitAwsAdminBackupBackingAbsent)
+        | backupRetirementJournal journal -> Right AwsAdminExecutionBackupBackingAbsent
+      (AwsAdminExecutionIntentCommitted _, CompleteAwsAdminExecution {})
+        | backupRetirementJournal journal -> Left AwsAdminExecutionTransitionRefused
       _ -> stepPhase event (awsAdminExecutionJournalPhase journal)
   pure journal {internalAwsAdminExecutionJournalPhase = nextPhase}
+
+backupRetirementJournal :: AwsAdminExecutionJournal -> Bool
+backupRetirementJournal journal =
+  case awsAdminPermitIntentKind (signedAwsAdminPermitIntent (awsAdminExecutionJournalPermit journal)) of
+    BackupRetirementKind _ -> True
+    _ -> False
 
 initialCleanupAuthority :: AwsAdminPermitIntent -> Bool
 initialCleanupAuthority intent =
@@ -180,6 +193,8 @@ stepPhase event phase = case (phase, event) of
     Right (AwsAdminExecutionComplete receipt)
   (AwsAdminExecutionIntentCommitted _, CompleteAwsAdminExecution receipt) ->
     Right (AwsAdminExecutionComplete receipt)
+  (AwsAdminExecutionBackupBackingAbsent, CompleteAwsAdminExecution receipt) ->
+    Right (AwsAdminExecutionBackupRetirementComplete receipt)
   (_, _)
     | eventMatchesPhase event phase -> Right phase
     | otherwise -> Left AwsAdminExecutionTransitionRefused
@@ -206,6 +221,8 @@ eventMatchesPhase event phase = case (event, phase) of
   (CommitAwsAdminStableCleanup used, AwsAdminExecutionCleanupProven actualUsed) ->
     used == actualUsed
   (CompleteAwsAdminExecution receipt, AwsAdminExecutionComplete actual) -> receipt == actual
+  (CompleteAwsAdminExecution receipt, AwsAdminExecutionBackupRetirementComplete actual) -> receipt == actual
+  (CommitAwsAdminBackupBackingAbsent, AwsAdminExecutionBackupBackingAbsent) -> True
   _ -> False
 
 data WireExecutionPhase = WireExecutionPhase
@@ -261,10 +278,19 @@ decodeAwsAdminExecutionJournal bytes = do
   withSomeSignedAwsAdminPermit somePermit $ \permit -> do
     phase <- phaseFromWire (wireJournalPhase wire)
     let journal = AwsAdminExecutionJournal permit phase
+    unless (phaseMatchesProgram (backupRetirementJournal journal) phase) $
+      Left AwsAdminExecutionJournalInvalid
     unless
       (encodeAwsAdminExecutionJournal journal == bytes)
       (Left AwsAdminExecutionJournalNonCanonical)
     pure journal
+
+phaseMatchesProgram :: Bool -> AwsAdminExecutionPhase -> Bool
+phaseMatchesProgram backup phase = case phase of
+  AwsAdminExecutionIntentCommitted False -> True
+  AwsAdminExecutionBackupBackingAbsent -> backup
+  AwsAdminExecutionBackupRetirementComplete _ -> backup
+  _ -> not backup
 
 journalToWire :: AwsAdminExecutionJournal -> WireExecutionJournal
 journalToWire journal =
@@ -296,6 +322,9 @@ phaseToWire phase = case phase of
     (emptyPhase 7 False)
       { wirePhaseWorkerReceipt = Just receipt
       }
+  AwsAdminExecutionBackupBackingAbsent -> emptyPhase 8 False
+  AwsAdminExecutionBackupRetirementComplete receipt ->
+    (emptyPhase 9 False) {wirePhaseWorkerReceipt = Just receipt}
 
 emptyPhase :: Word8 -> Bool -> WireExecutionPhase
 emptyPhase tag used =
@@ -346,6 +375,15 @@ phaseFromWire wire = do
         Just receipt
           | not (ByteString.null receipt) && ByteString.length receipt <= 32 * 1024 ->
               Right (AwsAdminExecutionComplete receipt)
+        _ -> Left AwsAdminExecutionJournalInvalid
+    8
+      | not used && emptyFields key predecessors targetReceipt workerReceipt ->
+          Right AwsAdminExecutionBackupBackingAbsent
+    9 | key == Nothing && null predecessors && targetReceipt == Nothing && not used ->
+      case workerReceipt of
+        Just receipt
+          | not (ByteString.null receipt) && ByteString.length receipt <= 32 * 1024 ->
+              Right (AwsAdminExecutionBackupRetirementComplete receipt)
         _ -> Left AwsAdminExecutionJournalInvalid
     _ -> Left AwsAdminExecutionJournalInvalid
   unless (phaseToWire phase == wire) (Left AwsAdminExecutionJournalNonCanonical)

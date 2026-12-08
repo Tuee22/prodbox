@@ -19,6 +19,7 @@ module Prodbox.ControlPlane.LifecycleAuthorityAuthentication
   , lifecycleAuthorityManifestSignerDigest
   , withLifecycleAuthorityAuthenticatedTransport
   , withLifecycleAuthorityProviderAuthenticatedTransport
+  , withLifecycleAuthorityProviderAuthenticatedTransportAt
   , withLifecycleAuthorityRetainedDeliveryAuthenticatedTransport
   , withLifecycleAuthorityTlsWorkflowAuthenticatedTransport
   , withProviderWorkerAuthenticatedTransport
@@ -103,6 +104,7 @@ import Prodbox.ControlPlane.LocalClient
   , withLocalLifecycleAuthorityAuthenticatedTransport
   , withLocalLifecycleAuthorityAuthenticatedTransportAt
   , withLocalLifecycleAuthorityProviderAuthenticatedTransport
+  , withLocalLifecycleAuthorityProviderAuthenticatedTransportAt
   , withLocalLifecycleAuthorityRetainedDeliveryAuthenticatedTransport
   , withLocalLifecycleAuthorityTlsWorkflowAuthenticatedTransport
   , withLocalProviderWorkerAuthenticatedTransport
@@ -404,7 +406,30 @@ withLifecycleAuthorityProviderAuthenticatedTransport
        -> IO value
      )
   -> IO (Either LifecycleAuthorityAuthenticationError value)
-withLifecycleAuthorityProviderAuthenticatedTransport authentication action = do
+withLifecycleAuthorityProviderAuthenticatedTransport =
+  withProviderAuthenticatedTransportUsing withLocalLifecycleAuthorityProviderAuthenticatedTransport
+
+withLifecycleAuthorityProviderAuthenticatedTransportAt
+  :: [(String, String)]
+  -> LifecycleAuthorityAuthentication
+  -> ( AuthenticatedClientTransport 'LifecycleAuthorityRuntime
+       -> IO value
+     )
+  -> IO (Either LifecycleAuthorityAuthenticationError value)
+withLifecycleAuthorityProviderAuthenticatedTransportAt environment =
+  withProviderAuthenticatedTransportUsing
+    (withLocalLifecycleAuthorityProviderAuthenticatedTransportAt environment)
+
+withProviderAuthenticatedTransportUsing
+  :: ( AuthenticatedTransportBounds
+       -> AuthenticatedClientProviders IO
+       -> (AuthenticatedClientTransport 'LifecycleAuthorityRuntime -> IO value)
+       -> IO (Either LocalLifecycleAuthorityError value)
+     )
+  -> LifecycleAuthorityAuthentication
+  -> (AuthenticatedClientTransport 'LifecycleAuthorityRuntime -> IO value)
+  -> IO (Either LifecycleAuthorityAuthenticationError value)
+withProviderAuthenticatedTransportUsing connect authentication action = do
   case authorityDurationFromMicros providerDeadlineExtensionMicros of
     Left err -> pure (Left (LifecycleAuthorityRequestLifetimeInvalid err))
     Right extension -> do
@@ -417,7 +442,7 @@ withLifecycleAuthorityProviderAuthenticatedTransport authentication action = do
                     (provideAuthenticatedClientDeadline ordinaryProviders)
               }
       result <-
-        withLocalLifecycleAuthorityProviderAuthenticatedTransport
+        connect
           (lifecycleAuthenticationBounds authentication)
           providerProviders
           action

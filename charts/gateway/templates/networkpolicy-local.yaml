@@ -1,0 +1,83 @@
+{{- if .Values.localRoleConfig }}
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: gateway-local
+  namespace: {{ .Release.Namespace }}
+spec:
+  podSelector:
+    matchLabels:
+      {{- include "gateway.selectorLabels" . | nindent 6 }}
+  policyTypes: [Ingress, Egress]
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              {{- include "gateway.selectorLabels" . | nindent 14 }}
+      ports:
+        - {protocol: TCP, port: {{ .Values.ports.rest }}}
+        - {protocol: TCP, port: {{ .Values.ports.events }}}
+  egress:
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+      ports:
+        - {protocol: UDP, port: 53}
+        - {protocol: TCP, port: 53}
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: {{ required "local Vault namespace is required" .Values.localVaultNamespace }}
+          podSelector:
+            matchLabels: {app: vault}
+      ports:
+        - {protocol: TCP, port: 8200}
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: {{ required "local Authority namespace is required" .Values.localAuthorityNamespace }}
+          podSelector:
+            matchLabels: {app.kubernetes.io/name: prodbox-lifecycle-authority}
+      ports:
+        - {protocol: TCP, port: {{ .Values.localAuthorityPort }}}
+    {{- if .Values.localObjectNamespace }}
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: {{ .Values.localObjectNamespace | quote }}
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: prodbox-minio
+              app.kubernetes.io/instance: minio
+      ports:
+        - {protocol: TCP, port: 9000}
+    {{- end }}
+    - to:
+        - podSelector:
+            matchLabels:
+              {{- include "gateway.selectorLabels" . | nindent 14 }}
+      ports:
+        - {protocol: TCP, port: {{ .Values.ports.rest }}}
+        - {protocol: TCP, port: {{ .Values.ports.events }}}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: vault-local-gateway
+  namespace: {{ .Values.localVaultNamespace }}
+spec:
+  podSelector:
+    matchLabels: {app: vault}
+  policyTypes: [Ingress]
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: {{ .Release.Namespace }}
+          podSelector:
+            matchLabels:
+              {{- include "gateway.selectorLabels" . | nindent 14 }}
+      ports:
+        - {protocol: TCP, port: 8200}
+{{- end }}

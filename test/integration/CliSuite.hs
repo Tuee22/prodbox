@@ -8343,7 +8343,24 @@ integrationCliSuite = do
         result `shouldBe` ExitSuccess
         errors `shouldBe` ""
         output
-          `shouldBe` "Built-in local suites:\n  unit\n  env\n  cli\n  evidence\n  phase-01\nLegacy topology-defined suites require a separate test topology and are not listed here.\n"
+          `shouldBe` unlines
+            [ "Built-in local suites:"
+            , "  unit"
+            , "  env"
+            , "  cli"
+            , "  evidence"
+            , "  phase-01"
+            , "  phase-04"
+            , "  phase-04-reply-loss"
+            , "  phase-04-recovery"
+            , "  aws-iam"
+            , "  phase-05"
+            , "  aws-lifecycle-canary"
+            , "  phase-06"
+            , "  create-interrupted"
+            , "  mutations"
+            , "Legacy topology-defined suites require a separate test topology and are not listed here."
+            ]
         doesFileExist (tmpDir </> "prodbox.dhall") `shouldReturn` False
         doesDirectoryExist (tmpDir </> ".test-data") `shouldReturn` False
 
@@ -8368,15 +8385,20 @@ integrationCliSuite = do
           (output ++ errors) `shouldContain` "The cumulative scenario runner is not implemented yet"
           doesFileExist (tmpDir </> "prodbox.dhall") `shouldReturn` False
           doesDirectoryExist (tmpDir </> ".test-data") `shouldReturn` False
-        forM_ [["test", "integration", "aws-iam"]] $ \arguments -> do
-          (result, output, errors) <-
-            readCreateProcessWithExitCode
-              (proc binary arguments) {cwd = Just tmpDir, env = Just environment}
-              ""
-          result `shouldBe` ExitFailure 1
-          (output ++ errors) `shouldContain` "Cannot run this test until its generated configuration"
-          doesFileExist (tmpDir </> "prodbox.dhall") `shouldReturn` False
-          doesDirectoryExist (tmpDir </> ".test-data") `shouldReturn` False
+        forM_
+          [ (["test", "integration", "aws-iam"], "Invalid argument")
+          , (["test", "run", "aws-iam"], "The Phase 4 scenario requires --config for a fresh test identity.")
+          , (["test", "run", "phase-06"], "The Phase 6 scenario requires --config for a fresh test identity.")
+          ]
+          $ \(arguments, refusal) -> do
+            (result, output, errors) <-
+              readCreateProcessWithExitCode
+                (proc binary arguments) {cwd = Just tmpDir, env = Just environment}
+                ""
+            result `shouldBe` ExitFailure 1
+            (output ++ errors) `shouldContain` refusal
+            doesFileExist (tmpDir </> "prodbox.dhall") `shouldReturn` False
+            doesDirectoryExist (tmpDir </> ".test-data") `shouldReturn` False
         (coverageResult, coverageOutput, coverageErrors) <-
           readCreateProcessWithExitCode
             (proc binary ["test", "run", "unit", "--coverage"]) {cwd = Just tmpDir, env = Just environment}
@@ -8553,7 +8575,8 @@ integrationCliSuite = do
         when (exitCode /= ExitSuccess) (expectationFailure stderrText)
         exitCode `shouldBe` ExitSuccess
         stderrText `shouldBe` ""
-        stdoutText `shouldContain` "aws.access_key_id=Vault:secret/aws/lifecycle-provider#access_key_id"
+        stdoutText `shouldContain` ("aws.region=" ++ fixtureAwsRegion FixtureUsEast1)
+        stdoutText `shouldNotContain` "aws.access_key_id="
         stdoutText `shouldContain` ("storage.manual_pv_host_root=" ++ (tmpDir </> ".data"))
 
     it "validates config without requiring any Python backend" $
@@ -8767,48 +8790,37 @@ integrationCliSuite = do
         commands `shouldNotContain` "put-"
         commands `shouldNotContain` "delete-"
 
-    -- Sprint 1.91: `aws policy` now reads the configured `ses.capture_bucket`,
-    -- so it runs against an authored Tier-0 fixture rather than in a bare
-    -- directory. The printed grant is the copy an operator pastes into IAM, and
-    -- the two capture ARNs in it used to be compiled.
-    it "renders native aws policy JSON directly from the built Haskell frontend" $
+    it "requires an explicit selected deployment for scoped AWS maintenance" $
       withSystemTempDirectory "prodbox-hs-cli" $ \tmpDir -> do
         binary <- resolveBinaryPath >>= \b -> installOperatorBinaryInDir b tmpDir
         writeRepoMarkers tmpDir
         writeTier0Fixture tmpDir (tier0FixtureWithParameters validConfigForNuke)
 
-        (exitCode, stdoutText, stderrText) <-
-          readCreateProcessWithExitCode
-            (proc binary ["aws", "policy", "--tier", "full"]) {cwd = Just tmpDir}
-            ""
+        forM_
+          [
+            ( ["admin", "aws", "credentials", "policy"]
+            , "Policy inspection requires an explicit selected --config"
+            )
+          , (["admin", "aws", "quotas", "check"], "S3 quota commands require an explicit selected --config")
+          , (["admin", "aws", "quotas", "request"], "S3 quota commands require an explicit selected --config")
+          , (["admin", "aws", "quotas", "status"], "S3 quota commands require an explicit selected --config")
+          ]
+          $ \(arguments, refusal) -> do
+            (status, stdoutText, stderrText) <-
+              readCreateProcessWithExitCode (proc binary arguments) {cwd = Just tmpDir} ""
+            status `shouldBe` ExitFailure 1
+            stdoutText `shouldBe` ""
+            stderrText `shouldContain` refusal
 
-        exitCode `shouldBe` ExitSuccess
-        stderrText `shouldBe` ""
-        stdoutText `shouldContain` "\"Sid\": \"Ec2TestStackLifecycle\""
-        stdoutText `shouldContain` "\"Sid\": \"IamEksRoleLifecycle\""
-        stdoutText `shouldContain` "\"Sid\": \"EksTestStackLifecycle\""
-        stdoutText `shouldContain` "\"Sid\": \"SesCaptureBucketRead\""
-        stdoutText `shouldContain` "\"Sid\": \"SesCaptureObjectRead\""
-        stdoutText `shouldContain` "\"Sid\": \"SesReadOnly\""
-        -- The configured bucket reaches the printed grant; the compiled one is gone.
-        stdoutText `shouldContain` "arn:aws:s3:::prodbox-test-ses-capture"
-        stdoutText `shouldContain` "arn:aws:s3:::prodbox-test-ses-capture/*"
-        stdoutText `shouldNotContain` "arn:aws:s3:::prodbox-ses-capture"
-
-    it "refuses to print an AWS policy naming a capture bucket nobody configured" $
+    it "refuses the retired host AWS policy and quota commands" $
       withSystemTempDirectory "prodbox-hs-cli" $ \tmpDir -> do
         binary <- resolveBinaryPath >>= \b -> installOperatorBinaryInDir b tmpDir
         writeRepoMarkers tmpDir
-        writeTier0Fixture tmpDir (tier0FixtureWithParameters validConfig)
 
-        (exitCode, stdoutText, stderrText) <-
-          readCreateProcessWithExitCode
-            (proc binary ["aws", "policy", "--tier", "full"]) {cwd = Just tmpDir}
-            ""
-
-        exitCode `shouldBe` ExitFailure 1
-        stdoutText `shouldBe` ""
-        stderrText `shouldContain` "ses.capture_bucket must be configured"
+        forM_ [["aws", "policy"], ["aws", "quotas", "check"], ["aws", "quotas", "request"]] $ \arguments -> do
+          (status, _, _) <-
+            readCreateProcessWithExitCode (proc binary arguments) {cwd = Just tmpDir} ""
+          status `shouldSatisfy` (/= ExitSuccess)
 
     it "runs native gateway config-gen through the built frontend" $
       withSystemTempDirectory "prodbox-hs-cli" $ \tmpDir -> do
@@ -11717,7 +11729,7 @@ integrationCliSuite = do
         createUserRecord `shouldBe` False
 
     it
-      "refuses native aws-iam setup before mutation when descriptor-bound cleanup is unavailable"
+      "requires an explicit test identity for aws-iam even when legacy AWS material exists"
       $ withSystemTempDirectory "prodbox-hs-cli"
       $ \tmpDir -> do
         repoRoot <- getCurrentDirectory
@@ -11744,27 +11756,21 @@ integrationCliSuite = do
           (fixtureAwsRegion FixtureUsWest2)
         seedFakeAwsHarnessState tmpDir
         envVars <- fakeAwsHarnessEnvironment tmpDir binary
+        configBeforeHarness <- BS.readFile (tmpDir </> "prodbox.dhall")
 
         (exitCode, stdoutText, stderrText) <-
-          runInstalledWithFakeAuthorityEnvironment
-            tmpDir
-            binary
-            ["test", "integration", "aws-iam"]
-            envVars
+          readCreateProcessWithExitCode
+            (proc binary ["test", "run", "aws-iam"]) {cwd = Just tmpDir, env = Just envVars}
+            ""
 
         exitCode `shouldBe` ExitFailure 1
-        stdoutText `shouldContain` "Phase 1/2: validating integration prerequisites"
-        stdoutText `shouldNotContain` "Phase 2/2: running test suites"
+        stdoutText `shouldBe` ""
         stderrText
-          `shouldContain` "Lifecycle-owned AWS harness cleanup failed"
-        stderrText
-          `shouldContain` "descriptor-bound cleanup response/status mismatch"
+          `shouldContain` "The Phase 4 scenario requires --config for a fresh test identity."
+        doesDirectoryExist (tmpDir </> ".test-data") `shouldReturn` False
 
-        configAfterHarness <- readFile (tmpDir </> "prodbox.dhall")
-        configAfterHarness `shouldContain` "path = \"aws/lifecycle-provider\""
-        configAfterHarness `shouldContain` "field = \"access_key_id\""
-        configAfterHarness `shouldNotContain` "AKIALEAKED"
-        configAfterHarness `shouldNotContain` "leaked-secret"
+        configAfterHarness <- BS.readFile (tmpDir </> "prodbox.dhall")
+        (configAfterHarness == configBeforeHarness) `shouldBe` True
         vaultAccessKeyAfterHarness <-
           readFakeVaultField tmpDir "secret" lifecycleProviderVaultPath "access_key_id"
         vaultSecretKeyAfterHarness <-
@@ -11782,7 +11788,7 @@ integrationCliSuite = do
         deletedRoles `shouldBe` False
 
     it
-      "does not bypass external-material ingress while running the IAM-only harness"
+      "preserves absent ACME EAB material when aws-iam scope selection is refused"
       $ withSystemTempDirectory "prodbox-hs-cli"
       $ \tmpDir -> do
         repoRoot <- getCurrentDirectory
@@ -11812,14 +11818,13 @@ integrationCliSuite = do
         seedFakeAwsHarnessState tmpDir
         envVars <- fakeAwsHarnessEnvironment tmpDir binary
 
-        (exitCode, _stdoutText, _stderrText) <-
-          runInstalledWithFakeAuthorityEnvironment
-            tmpDir
-            binary
-            ["test", "integration", "aws-iam"]
-            envVars
+        (exitCode, _stdoutText, stderrText) <-
+          readCreateProcessWithExitCode
+            (proc binary ["test", "run", "aws-iam"]) {cwd = Just tmpDir, env = Just envVars}
+            ""
 
         exitCode `shouldBe` ExitFailure 1
+        stderrText `shouldContain` "The Phase 4 scenario requires --config for a fresh test identity."
 
         -- An IAM-only run has no attested ingress Job and therefore must not
         -- project the fixture through a direct host/Vault fallback.
@@ -16346,21 +16351,18 @@ testSecretsDhall = testSecretsDhallWithAdmin "" "" "" Nothing
 -- capacity plan had diverged from `defaultResourcePlan`.
 validConfig :: Settings.ConfigFile
 validConfig =
-  configWithAwsAndAcme
-    lifecycleProviderVaultPath
-    (fixtureAwsRegion FixtureUsEast1)
-    True
+  fixtureBaseConfig (fixtureAwsRegion FixtureUsEast1)
 
 validConfigWithBlankOperationalAwsAndConfiguredAdmin :: Settings.ConfigFile
 validConfigWithBlankOperationalAwsAndConfiguredAdmin =
-  (fixtureBaseConfig lifecycleProviderVaultPath (fixtureAwsRegion FixtureUsEast1) False)
+  (fixtureBaseConfig (fixtureAwsRegion FixtureUsEast1))
     { Settings.pulumi_state_backend =
         fixturePulumiBackend "prodbox-fixture-state" (fixtureAwsRegion FixtureUsEast1)
     }
 
 validConfigForNuke :: Settings.ConfigFile
 validConfigForNuke =
-  (fixtureBaseConfig lifecycleProviderVaultPath (fixtureAwsRegion FixtureUsEast1) False)
+  (fixtureBaseConfig (fixtureAwsRegion FixtureUsEast1))
     { -- Sprint 5.30: the AWS-tier validator Sprint `1.81` introduced requires a
       -- non-empty subzone, and the SES readiness command validates at that tier.
       -- The pre-migration fixture left it empty; the fixture never decoded, so
@@ -16384,7 +16386,7 @@ validConfigForNuke =
 
 validConfigWithLeakedOperationalAwsAndConfiguredAdmin :: Settings.ConfigFile
 validConfigWithLeakedOperationalAwsAndConfiguredAdmin =
-  (fixtureBaseConfig lifecycleProviderVaultPath (fixtureAwsRegion FixtureUsWest2) False)
+  (fixtureBaseConfig (fixtureAwsRegion FixtureUsWest2))
     { -- This fixture drives the AWS-tier IAM harness. Keep its substrate
       -- coordinates valid so the named unavailable-Credential-Provisioner
       -- refusal is the first failure, rather than an unrelated config refusal.
@@ -16410,19 +16412,12 @@ fixtureAwsSubstrate =
 zeroSslConfig :: Settings.ConfigFile
 zeroSslConfig = validConfig
 
-configWithAwsAndAcme :: String -> String -> Bool -> Settings.ConfigFile
-configWithAwsAndAcme awsVaultPath regionValue includeSessionToken =
-  (fixtureBaseConfig awsVaultPath regionValue includeSessionToken)
-    { Settings.pulumi_state_backend =
-        fixturePulumiBackend "prodbox-fixture-state" (fixtureAwsRegion FixtureUsEast1)
-    }
-
 -- | The shared fixture shape: production defaults plus the handful of fields
 -- every integration fixture overrides.
-fixtureBaseConfig :: String -> String -> Bool -> Settings.ConfigFile
-fixtureBaseConfig awsVaultPath regionValue includeSessionToken =
+fixtureBaseConfig :: String -> Settings.ConfigFile
+fixtureBaseConfig regionValue =
   syntheticConfigFile
-    { Settings.aws = fixtureAwsCredentials awsVaultPath regionValue includeSessionToken
+    { Settings.aws = Settings.AwsRegionSection (Text.pack regionValue)
     , Settings.route53 = Settings.Route53Section {Settings.zone_id = Text.pack "Z1234567890ABC"}
     , Settings.domain =
         (Settings.domain syntheticConfigFile)
@@ -16432,20 +16427,6 @@ fixtureBaseConfig awsVaultPath regionValue includeSessionToken =
     , Settings.pulumi_state_backend =
         fixturePulumiBackend "prodbox-fixture-state" (fixtureAwsRegion FixtureUsEast1)
     }
-
-fixtureAwsCredentials :: String -> String -> Bool -> Settings.AwsCredentialsRef
-fixtureAwsCredentials awsVaultPath regionValue includeSessionToken =
-  Settings.AwsCredentialsRef
-    { Settings.awsCredentialAccessKeyId = fixtureVaultRef vaultPath (Text.pack "access_key_id")
-    , Settings.awsCredentialSecretAccessKey = fixtureVaultRef vaultPath (Text.pack "secret_access_key")
-    , Settings.awsCredentialSessionToken =
-        if includeSessionToken
-          then Just (fixtureVaultRef vaultPath (Text.pack "session_token"))
-          else Nothing
-    , Settings.awsCredentialRegion = Text.pack regionValue
-    }
- where
-  vaultPath = Text.pack awsVaultPath
 
 fixtureAcme :: Settings.AcmeSection
 fixtureAcme =

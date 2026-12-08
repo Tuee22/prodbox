@@ -66,6 +66,15 @@ data ReviewedMutation
   | M06IntentOmitted
   | M06RetireBeforeDependants
   | M06RetirementUnverified
+  | M06BackupWriterActive
+  | M07DeleteSkipped
+  | M07ReadBackSkipped
+  | M07CustodyRetiredEarly
+  | M08ResidueAsAbsent
+  | M08UnansweredAsAbsent
+  | M09SkipComponentDependencies
+  | M09RetainRemovedSelection
+  | M09LostPostgresBinding
   deriving (Eq, Show)
 
 data ReviewedMutationError
@@ -80,6 +89,22 @@ data PreparedMutation = PreparedMutation !PublicEvidenceDigest !ByteString.ByteS
   deriving (Eq, Show)
 
 reviewedSourcePath :: ReviewedMutation -> FilePath
+reviewedSourcePath M09LostPostgresBinding =
+  "src/Prodbox/Control/PlatformCatalog.hs"
+reviewedSourcePath M09RetainRemovedSelection =
+  "src/Prodbox/Config/LocalPlatformSpec.hs"
+reviewedSourcePath M09SkipComponentDependencies =
+  "src/Prodbox/Control/PlatformReconcile.hs"
+reviewedSourcePath M07DeleteSkipped =
+  "src/Prodbox/ControlPlane/StorageCanaryProvider.hs"
+reviewedSourcePath M07ReadBackSkipped =
+  "src/Prodbox/ControlPlane/ProviderWorkerExecution.hs"
+reviewedSourcePath M07CustodyRetiredEarly =
+  "src/Prodbox/Lifecycle/Authority/Admission.hs"
+reviewedSourcePath M08ResidueAsAbsent =
+  "src/Prodbox/Aws/Native/S3Canary.hs"
+reviewedSourcePath M08UnansweredAsAbsent =
+  "src/Prodbox/Aws/Native/S3Canary.hs"
 reviewedSourcePath M00FutureDependency =
   "src/Prodbox/CheckCode.hs"
 reviewedSourcePath M00InvalidRemover =
@@ -139,10 +164,28 @@ reviewedSourcePath M06RetireBeforeDependants =
   "src/Prodbox/Lifecycle/CredentialProvisioner/AwsAdminExecution.hs"
 reviewedSourcePath M06RetirementUnverified =
   "src/Prodbox/Control/ProviderIamVerifier.hs"
+reviewedSourcePath M06BackupWriterActive =
+  "src/Prodbox/ControlPlane/AuthorityBackupRetirementProduction.hs"
 reviewedSourcePath M04MirrorGenesisAsFresh = "src/Prodbox/ControlPlane/AdmissionJournalMirror.hs"
 reviewedSourcePath M04IgnoreMirrorCommitment = "src/Prodbox/ControlPlane/AdmissionJournalMirror.hs"
 
 reviewedTestPath :: ReviewedMutation -> Text
+reviewedTestPath M09LostPostgresBinding =
+  "prodbox-unit.P06-T01 platform catalog.binds PostgreSQL claims to named retained volumes of different sizes"
+reviewedTestPath M09RetainRemovedSelection =
+  "prodbox-unit.deployment scope coordinates.minimal bootstrap projection.renders a structured version-3 draft that the real decoder validates"
+reviewedTestPath M09SkipComponentDependencies =
+  "prodbox-unit.P06-T01 platform catalog.refuses missing catalog dependencies before platform effects for the mutation catalog"
+reviewedTestPath M07DeleteSkipped =
+  "prodbox-unit.Sprint 1.62 native AWS clients.Phase 5 storage-canary native ownership.removes the exact owned bucket after complete empty inventories"
+reviewedTestPath M07ReadBackSkipped =
+  "prodbox-unit.Sprint 4.50 isolated Provider Worker execution boundary.demands independent S3 read-back despite a successful storage-canary delete response"
+reviewedTestPath M07CustodyRetiredEarly =
+  "prodbox-unit.Sprint 7.36 Provider dispatch admission/execution lanes.retains the recovery store while the admitted canary still exists"
+reviewedTestPath M08ResidueAsAbsent =
+  "prodbox-unit.Sprint 1.62 native AWS clients.Phase 5 storage-canary native ownership.independently retains a reported owned version in the audit"
+reviewedTestPath M08UnansweredAsAbsent =
+  "prodbox-unit.Sprint 1.62 native AWS clients.Phase 5 storage-canary native ownership.keeps denied and unanswered inventory unobservable even after an absent ownership read"
 reviewedTestPath M00FutureDependency =
   "prodbox-unit.Sprint 0.9 documentation-harmony pure helpers.numerical phase plan contracts.rejects future numerical phase dependencies including range endpoints"
 reviewedTestPath M00InvalidRemover =
@@ -215,12 +258,30 @@ reviewedTestPath M06RetireBeforeDependants =
   "prodbox-unit.AWS-admin Credential Provisioner Authority.Sprint 5.51 IAM-first credential revocation.revokes the Target generation only after IAM absence was observed for the mutation catalog"
 reviewedTestPath M06RetirementUnverified =
   "prodbox-unit.P04-T04 independent retirement verdict.calls the family clean only when nothing of it is observed for the mutation catalog"
+reviewedTestPath M06BackupWriterActive =
+  "prodbox-unit.AWS-admin Credential Provisioner Authority.Sprint 5.51 per-invocation credential slots.Phase 4 scopes a new shared backup and preserves its own retained genesis"
 reviewedTestPath M04MirrorGenesisAsFresh =
   "prodbox-unit.admission history.never reads a journal mirror without its genesis record as never admitted for the mutation catalog"
 reviewedTestPath M04IgnoreMirrorCommitment =
   "prodbox-unit.admission history.requires recovery when the journal disappears after its genesis reservation was used"
 
 reviewedAssertion :: ReviewedMutation -> Text
+reviewedAssertion M09LostPostgresBinding =
+  "services.preserves_data_binding"
+reviewedAssertion M09RetainRemovedSelection =
+  "services.deleted_selection_stays_absent"
+reviewedAssertion M09SkipComponentDependencies =
+  "services.requires_dependencies"
+reviewedAssertion M07DeleteSkipped =
+  "delete.requires_resource_absence"
+reviewedAssertion M07ReadBackSkipped =
+  "delete.requires_readback"
+reviewedAssertion M07CustodyRetiredEarly =
+  "delete.preserves_recovery_custody"
+reviewedAssertion M08ResidueAsAbsent =
+  "observer.rejects_residue"
+reviewedAssertion M08UnansweredAsAbsent =
+  "observer.unanswered_is_unobservable"
 reviewedAssertion M00FutureDependency =
   "plan.rejects_future_dependency"
 reviewedAssertion M00InvalidRemover =
@@ -277,24 +338,41 @@ reviewedAssertion M05PendingNoChange = "lifecycle.pending_intent_blocks_noop"
 reviewedAssertion M06IntentOmitted = "credentials.intent_precedes_effect"
 reviewedAssertion M06RetireBeforeDependants = "credentials.dependants_precede_retirement"
 reviewedAssertion M06RetirementUnverified = "credentials.retirement_requires_observed_absence"
+reviewedAssertion M06BackupWriterActive = "credentials.backup_writer_precedes_retirement"
 reviewedAssertion M04MirrorGenesisAsFresh = "lifecycle.uninitialized_mirror_is_not_fresh"
 reviewedAssertion M04IgnoreMirrorCommitment = "lifecycle.modified_mirror_requires_recovery"
 
 reviewedSourceDigest :: ReviewedMutation -> Text
+reviewedSourceDigest M09LostPostgresBinding =
+  "a66f4b51819ea49178a499f22775d1f8e39e8eaaae173b712167ed56e3d58fd1"
+reviewedSourceDigest M09RetainRemovedSelection =
+  "6bbc0867a0265ed2e1702439df63dcaf7ee2e7d894a4205c2d0c7895a42494a1"
+reviewedSourceDigest M09SkipComponentDependencies =
+  "da4a87e104d3513e9e6b686345f35cbe6624ec890019c025c364e586c49925a2"
+reviewedSourceDigest M07DeleteSkipped =
+  "cb926913a6a9ecf497f9925d0ce1a756958a8aa4fb1970befeb73f2fd81ed4dd"
+reviewedSourceDigest M07ReadBackSkipped =
+  "eece339b9e8ba8f752b5585e6a3732e0ba7189ac74f4cb36d14d18479d61c6c6"
+reviewedSourceDigest M07CustodyRetiredEarly =
+  "3fcb5920d61431a63ac5d445525e121aee84675d6f14fbb0aa3c0136b4674cce"
+reviewedSourceDigest M08ResidueAsAbsent =
+  "47aecbc14a13570817b00db7d48334cedf06b3f9be29212ab885c70467e1d107"
+reviewedSourceDigest M08UnansweredAsAbsent =
+  "47aecbc14a13570817b00db7d48334cedf06b3f9be29212ab885c70467e1d107"
 reviewedSourceDigest M00FutureDependency =
-  "db296023a0fb91727b57c4b52d45d3adbd7da70b4e9b624a1497d130dd6e82f5"
+  "e823862ec0a19b2e45734fff6d0fc5d554621eed8a40ef1018e3ce0eff5bf129"
 reviewedSourceDigest M00InvalidRemover =
-  "db296023a0fb91727b57c4b52d45d3adbd7da70b4e9b624a1497d130dd6e82f5"
+  "e823862ec0a19b2e45734fff6d0fc5d554621eed8a40ef1018e3ce0eff5bf129"
 reviewedSourceDigest M00MissingEvidence =
-  "db296023a0fb91727b57c4b52d45d3adbd7da70b4e9b624a1497d130dd6e82f5"
+  "e823862ec0a19b2e45734fff6d0fc5d554621eed8a40ef1018e3ce0eff5bf129"
 reviewedSourceDigest M00ForeignEvidence =
-  "db296023a0fb91727b57c4b52d45d3adbd7da70b4e9b624a1497d130dd6e82f5"
+  "e823862ec0a19b2e45734fff6d0fc5d554621eed8a40ef1018e3ce0eff5bf129"
 reviewedSourceDigest M00MissingCurrentSource =
-  "db296023a0fb91727b57c4b52d45d3adbd7da70b4e9b624a1497d130dd6e82f5"
-reviewedSourceDigest M01OverlappingRoots = "5c03d6f72122af8438cf609c5a51d144774c67bb9fe6cbc79240b66fa3591e12"
+  "e823862ec0a19b2e45734fff6d0fc5d554621eed8a40ef1018e3ce0eff5bf129"
+reviewedSourceDigest M01OverlappingRoots = "cbe991048e8e458a9fb484b50fff0ca4943355a17db29562d350be71f36ddfaa"
 reviewedSourceDigest M01ArtifactBytes = "7284e324f79d558274f7afb567f9f2443920371cc9156128d689bf93de74f4e2"
 reviewedSourceDigest M01UnconfirmedNode = "7036faac60c71259193bb46ab0bda1f7752bb854d81dff5c7de21864ebd292d0"
-reviewedSourceDigest M01UnknownRecreate = "5198083b3503309deb0014aa746718c1731a599014029a1ff20af8d75710f369"
+reviewedSourceDigest M01UnknownRecreate = "81af68089f13fcc4c3893009ffcac8938d5020f352eb20e4c818d9ca50a49a4b"
 reviewedSourceDigest M01ExternalFamily = "ece7a31811fc8ab93eaddb6ca044bd9f672954878a13415931c3ed1511637461"
 reviewedSourceDigest M01FailedRemoval = "bc0b010a6ab203cf5d7bf4e74316f3583a2807acb42c512469f2cd9becc76381"
 reviewedSourceDigest M01ForeignControl =
@@ -306,9 +384,9 @@ reviewedSourceDigest M01ForeignControllerReceipt =
 reviewedSourceDigest M01WrongControllerNode =
   "581ccbbd117ec9ebed9aac3b00df662ada24523673845521b25744794875dc5a"
 reviewedSourceDigest M01ForeignNamespaceCleanup =
-  "7c7dc233a4f597258868548e2ca7b489d7bf8b72b949e216447b9b0985409539"
+  "cf971205bf379865d7d9b4d2fcc6c0bfa1604861a85790b10251f46ea8cb0f0e"
 reviewedSourceDigest M01ReplacedNamespace =
-  "7c7dc233a4f597258868548e2ca7b489d7bf8b72b949e216447b9b0985409539"
+  "cf971205bf379865d7d9b4d2fcc6c0bfa1604861a85790b10251f46ea8cb0f0e"
 reviewedSourceDigest M01ForeignScope =
   "e36f928e3370ecad2433dc753d2f53ae1c8af85cc214db1842b9dcdc8f304d20"
 reviewedSourceDigest M01ForeignNetwork =
@@ -316,9 +394,9 @@ reviewedSourceDigest M01ForeignNetwork =
 reviewedSourceDigest M01UnownedPull =
   "e6d5e8de5018e6682c007baa317d030dfa12b2736ee93a0d4245f46a495054d3"
 reviewedSourceDigest M01AuthorityUnobservable =
-  "9e2f68318192293a74189bc8de465a7d97df1e80bd30445b3c54657429b7c2c2"
+  "003d10583f151dda114a8850ccb068df88b66a46cc964ee62a3b543fd5f9ec28"
 reviewedSourceDigest M01AuthorityFence =
-  "dc9db941adcb13581209d04773c281d4a1764eab3872465a80a1aee838eb9d67"
+  "296055972bbab26b243b783cef317f4550528ae22dd87a1b759bf41ec20314fa"
 reviewedSourceDigest M01ReceiptOnlyRemoval =
   "bc0b010a6ab203cf5d7bf4e74316f3583a2807acb42c512469f2cd9becc76381"
 reviewedSourceDigest M02MissingReport = "e838f617e90537a56bc7ee9af2e113bb9a5bc939dfe95c4c663dece5645b22f1"
@@ -331,14 +409,15 @@ reviewedSourceDigest M02FabricatedSuccess =
 reviewedSourceDigest M03ProductionUnlock = "ca2b33da348d85b5ecd16dd66ff01a6729453b2d7bfe4e4cd3c9ce4f20d4ce09"
 reviewedSourceDigest M03VaultIncarnation = "ca2b33da348d85b5ecd16dd66ff01a6729453b2d7bfe4e4cd3c9ce4f20d4ce09"
 reviewedSourceDigest M03BackupContent = "c04744eb50e05203f065b9b7a075573ea77bfc77aa38b652fbecdae60aa9ffac"
-reviewedSourceDigest M04UnknownAsFresh = "03844695f0097ed3338ca2a28f99ef9a3b5dde528d1f0b1a1325e0cc12f202da"
-reviewedSourceDigest M04MissingAsFresh = "03844695f0097ed3338ca2a28f99ef9a3b5dde528d1f0b1a1325e0cc12f202da"
-reviewedSourceDigest M05PendingNoChange = "03844695f0097ed3338ca2a28f99ef9a3b5dde528d1f0b1a1325e0cc12f202da"
-reviewedSourceDigest M06IntentOmitted = "f2b6f5ca5c68d82ee7bd0b26e4cb848640b33b967e76f093947680403247f063"
-reviewedSourceDigest M06RetireBeforeDependants = "b6e4d88f06c02537fab8c83e95ec2f539863e7f956b7543e48a4c938bed18927"
-reviewedSourceDigest M06RetirementUnverified = "858204f84ebe0de915dd74af33825534b8dbf2d19e4e425b8647c8ac379d64a5"
-reviewedSourceDigest M04MirrorGenesisAsFresh = "070f6256be7dcb522e6cea2327831c076e1863332b37b42f6a7362f33c6c65c3"
-reviewedSourceDigest M04IgnoreMirrorCommitment = "070f6256be7dcb522e6cea2327831c076e1863332b37b42f6a7362f33c6c65c3"
+reviewedSourceDigest M04UnknownAsFresh = "b92a5efff9d96d90bd010dba724a08b9a147d5c41b9c72df75590bfe5c9c63ef"
+reviewedSourceDigest M04MissingAsFresh = "b92a5efff9d96d90bd010dba724a08b9a147d5c41b9c72df75590bfe5c9c63ef"
+reviewedSourceDigest M05PendingNoChange = "b92a5efff9d96d90bd010dba724a08b9a147d5c41b9c72df75590bfe5c9c63ef"
+reviewedSourceDigest M06IntentOmitted = "863040768a9cda577cd558cbc54a35360030db99a087b523c16da804fd403319"
+reviewedSourceDigest M06RetireBeforeDependants = "95bbbcab7a47fee5295677c1436c3dee51033a89a9d3f959f7e36e012aaea7b8"
+reviewedSourceDigest M06RetirementUnverified = "300c0917691c82e57ccad17315dfac7363c9c85828bdb138871fe7c5e7af7f3d"
+reviewedSourceDigest M06BackupWriterActive = "2b23685f764a92af31a68dc3b45226d0ba32423e412cd0679b224d79b00ae344"
+reviewedSourceDigest M04MirrorGenesisAsFresh = "be4b4637bfeb70c634d80fd4b63763adc147bfa8b3a7b13b7c2e6b08bac10aab"
+reviewedSourceDigest M04IgnoreMirrorCommitment = "be4b4637bfeb70c634d80fd4b63763adc147bfa8b3a7b13b7c2e6b08bac10aab"
 
 -- The hash identifies the domain, target, pinned source and exact old/new
 -- bytes. It is not a unified-diff digest and does not authorize a write.
@@ -378,6 +457,22 @@ prepareReviewedMutation mutation bytes
           _ -> Left MutationPatchSiteNotUnique
 
 oldSite :: ReviewedMutation -> Text
+oldSite M09LostPostgresBinding =
+  "  hostPath: {path: /var/lib/prodbox/postgres/"
+oldSite M09RetainRemovedSelection =
+  "  | components == localPlatformComponents prior = Right prior"
+oldSite M09SkipComponentDependencies =
+  "reconcileSelection ctx selected = case validateComponentSelection selected of"
+oldSite M07DeleteSkipped =
+  "          S3.S3VersionPage [] -> aws (S3.deleteCanaryBucket handle send scope)\n"
+oldSite M07ReadBackSkipped =
+  "        after <- observeProviderMutation operation session coordinate\n"
+oldSite M07CustodyRetiredEarly =
+  "  Just StorageCanaryAbsent {} -> True\n  _ -> False\n\nauthorityAggregatePhase04AwsRetired"
+oldSite M08ResidueAsAbsent =
+  "    S3CanaryBucketOwned | S3VersionPage entries <- versions -> pure (S3CanaryInventoryOwned entries)\n"
+oldSite M08UnansweredAsAbsent =
+  "  versions <- ExceptT observeVersions\n"
 oldSite M03ProductionUnlock =
   "  Test -> TestSelfUnseal\n  _ -> ProtectedProduction\n"
 oldSite M03VaultIncarnation =
@@ -396,6 +491,8 @@ oldSite M06RetireBeforeDependants =
   "            Right False -> pure (Left AwsAdminIdentityStillPresent)\n"
 oldSite M06RetirementUnverified =
   "    && not (providerRolePresent state)\n"
+oldSite M06BackupWriterActive =
+  "    | backupRetirementBinding progress == binding && backupRetirementWriterIsSettled progress ->\n"
 oldSite M04MirrorGenesisAsFresh =
   "      JournalMemberMissing -> pure (JournalUnobservable \"the journal was never initialized by this Authority\")\n"
 oldSite M04IgnoreMirrorCommitment =
@@ -460,6 +557,22 @@ oldSite M02FabricatedSuccess =
   "  independent <- maybe (Left EvidenceIndependentObservationMissing) Right maybeIndependent\n  require (reportBinding report == expected) EvidenceReportBindingMismatch\n"
 
 newSite :: ReviewedMutation -> Text
+newSite M09LostPostgresBinding =
+  "  hostPath: {path: /tmp/prodbox/postgres/"
+newSite M09RetainRemovedSelection =
+  "  | components == localPlatformComponents prior || components /= localPlatformComponents prior = Right prior"
+newSite M09SkipComponentDependencies =
+  "reconcileSelection ctx selected = case validateComponentSelection [] of"
+newSite M07DeleteSkipped =
+  "          S3.S3VersionPage [] -> pure ()\n"
+newSite M07ReadBackSkipped =
+  "        after <- case intent of\n          StorageCanaryIntent Canary.CanaryDelete _ -> pure (ProviderEffectSatisfied Canary.storageCanaryAbsentEvidence)\n          _ -> observeProviderMutation operation session coordinate\n"
+newSite M07CustodyRetiredEarly =
+  "  Just StorageCanaryAbsent {} -> True\n  Just StorageCanaryPresent {} -> True\n  _ -> False\n\nauthorityAggregatePhase04AwsRetired"
+newSite M08ResidueAsAbsent =
+  "    S3CanaryBucketOwned | S3VersionPage _ <- versions -> pure S3CanaryInventoryAbsent\n"
+newSite M08UnansweredAsAbsent =
+  "  versions <- ExceptT (fmap (either (const (Right S3VersionBucketMissing)) Right) observeVersions)\n"
 newSite M03ProductionUnlock =
   "  Test -> TestSelfUnseal\n  _ -> TestSelfUnseal\n"
 newSite M03VaultIncarnation =
@@ -478,6 +591,8 @@ newSite M06RetireBeforeDependants =
   "            Right False -> revokeTarget\n"
 newSite M06RetirementUnverified =
   "    && True\n"
+newSite M06BackupWriterActive =
+  "    | backupRetirementBinding progress == binding && (backupRetirementWriterIsSettled progress || not (backupRetirementWriterIsSettled progress)) ->\n"
 newSite M04MirrorGenesisAsFresh =
   "      JournalMemberMissing -> pure (JournalRead [])\n"
 newSite M04IgnoreMirrorCommitment =

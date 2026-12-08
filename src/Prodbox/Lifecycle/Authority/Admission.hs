@@ -37,6 +37,13 @@ module Prodbox.Lifecycle.Authority.Admission
   , authorityAggregatePulumiCheckpoints
   , authorityAggregateConfig
   , authorityAggregateDecommission
+  , authorityAggregateBackupRetirement
+  , StorageCanaryJournal (..)
+  , authorityAggregateStorageCanary
+  , StorageCanaryAdmissionRefusal (..)
+  , authorityAggregatePhase04AwsRetired
+  , reserveAuthorityBackupRetirement
+  , completeAuthorityBackupRetirementStage
   , authorityAggregateProviderAdmissionEpochView
   , authorityAggregateNeedsProviderCredentialQuiescence
   , authorityAggregateProviderCredentialRecoveryView
@@ -96,12 +103,22 @@ module Prodbox.Lifecycle.Authority.Admission
   , stepRegisteredAuthoritySubmission
   , observeRegisteredAuthoritySubmission
 
+    -- * Retained local application operation
+  , authorityAggregateLocalPlatform
+  , LocalPlatformAdmissionDecision (..)
+  , stepLocalPlatformAdmission
+  , LocalPlatformSettlementDecision (..)
+  , stepLocalPlatformSettlement
+  , authorizedLocalPlatformCaller
+
     -- * Retained Provider operations
   , AuthorityProviderOperation (..)
   , AuthorityProviderSubmissionDecision (..)
   , AuthorityProviderSettlementDecision (..)
   , stepRegisteredProviderSubmission
+  , stepRegisteredProviderSubmissionAtScope
   , stepRegisteredProviderSettlement
+  , settleInterruptedStorageCanaryObservations
 
     -- * Pulumi checkpoint projection
   , authorityCheckpointOperationRef
@@ -116,7 +133,7 @@ where
 import Codec.CBOR.Decoding qualified as Cbor
 import Codec.CBOR.Encoding qualified as Cbor
 import Codec.Serialise (Serialise (decode, encode), serialise)
-import Control.Monad (unless)
+import Control.Monad (foldM, unless)
 import Crypto.Hash.SHA256 qualified as SHA256
 import Data.Bifunctor (first)
 import Data.ByteString qualified as ByteString
@@ -124,6 +141,7 @@ import Data.ByteString.Lazy qualified as LazyByteString
 import Data.Foldable (traverse_)
 import Data.Map.Strict (Map)
 import Data.Map.Strict qualified as Map
+import Data.Maybe (isJust)
 import Data.Set qualified as Set
 import Data.Text (Text)
 import Data.Text qualified as Text
@@ -132,8 +150,8 @@ import Numeric (showHex)
 import Numeric.Natural (Natural)
 import Prodbox.Ses.InviteEvidence (retiredInviteMailEvidence)
 
-import Prodbox.ControlPlane.CallerPrincipal (CallerPrincipal)
-import Prodbox.ControlPlane.Coordinate (AuthorityScope)
+import Prodbox.ControlPlane.CallerPrincipal (CallerPrincipal (CallerOperatorCli, CallerTestHarness))
+import Prodbox.ControlPlane.Coordinate (AuthorityScope, authorityScopeText, mkAuthorityScope)
 import Prodbox.ControlPlane.RequestAuthentication (SigningKeyGeneration)
 import Prodbox.ControlPlane.RpcClientRegistration
   ( RpcClientRegistrationError
@@ -155,6 +173,7 @@ import Prodbox.Lifecycle.Authority.BackupRepair
   , BackupRepairDecision
   , stepBackupRepair
   )
+import Prodbox.Lifecycle.Authority.BackupRetirement qualified as BackupRetirement
 import Prodbox.Lifecycle.Authority.ClientRegistry
   ( ClientSubmissionKey
   , RegisteredClientGeneration
@@ -182,8 +201,9 @@ import Prodbox.Lifecycle.Authority.CompletedProviderPredecessor
   , ProviderPredecessorCoordinates
   )
 import Prodbox.Lifecycle.Authority.Config
-  ( ConfigProposal
+  ( ConfigProposal (proposalSchema)
   , ConfigProposeDecision
+  , ConfigSchemaVersion (ConfigSchemaVersion)
   , ConfigState
   , ConfigStateInvariantError
   , SchemaValidity
@@ -211,6 +231,17 @@ import Prodbox.Lifecycle.Authority.Genesis
   , authorityEpochValue
   , initialGenesisState
   , stepGenesis
+  )
+import Prodbox.Lifecycle.Authority.LocalPlatformOperation
+  ( LocalPlatformJournal (..)
+  , LocalPlatformReadBack
+  , LocalPlatformRequest (localPlatformAuthority)
+  , localPlatformClient
+  , localPlatformJournalSequence
+  , localPlatformReadBackMatches
+  , localPlatformRequestCurrent
+  , localPlatformRequestDigest
+  , localPlatformRequestIsMaintenance
   )
 import Prodbox.Lifecycle.Authority.Migration
   ( MigrationAuthorityStatus (..)
@@ -254,7 +285,7 @@ import Prodbox.Lifecycle.Authority.ProviderAdmissionEpoch.Internal
   , ProviderCredentialLineageArchive
   , ProviderCredentialMutationRefusal (..)
   , ProviderCredentialMutationReservation
-  , ProviderCredentialRecoveryView
+  , ProviderCredentialRecoveryView (ProviderCredentialRecoveryIdle, ProviderCredentialRecoveryRetired)
   , ProviderCredentialRevocationReceipt
   , ProviderPendingWork (NoPendingProviderWork, PendingProviderWork)
   , bindProviderAdmissionServingGenerationInternal
@@ -273,6 +304,7 @@ import Prodbox.Lifecycle.Authority.ProviderAdmissionEpoch.Internal
   , providerAdmissionNeedsCredentialQuiescenceInternal
   , providerBootstrapPredecessorPhase
   , providerCredentialLineageArchiveReservationInternal
+  , providerCredentialMutationReservationIsRevoke
   , providerCredentialRecoveryViewInternal
   , providerCredentialRetirementInstallDraftMatchesInternal
   , providerCredentialServingOperationInternal
@@ -333,7 +365,8 @@ import Prodbox.Lifecycle.Authority.Submission
 import Prodbox.Lifecycle.CleanupRun (CleanupOperationId)
 import Prodbox.Lifecycle.Decommission.Frame (FrameDigest (FrameDigest))
 import Prodbox.Lifecycle.ProviderWorker.ProviderWork
-  ( ProviderIntent (RetiredSesInviteMailObservation)
+  ( ProviderIntent (ObserveProviderReadiness, RetiredSesInviteMailObservation, StorageCanaryIntent)
+  , ProviderReadinessProbe (ProviderReadinessDeniedIamRead)
   , validateProviderIntentEvidence
   )
 import Prodbox.Lifecycle.PulumiCheckpoint
@@ -343,6 +376,7 @@ import Prodbox.Lifecycle.PulumiCheckpoint
   , RegisteredPulumiCheckpoint
   , mkPulumiCheckpointOperationRef
   )
+import Prodbox.Lifecycle.StorageCanary qualified as Canary
 import Prodbox.Lifecycle.Teardown.CapabilityCustody.Universe
   ( CustodyDispositionRecord
   )
@@ -484,6 +518,27 @@ authorityProviderOperationCleanupOwner operation = case operation of
   AuthorityProviderPending _ _ owner -> owner
   AuthorityProviderCompleted _ _ _ owner -> owner
 
+data StorageCanaryJournal
+  = StorageCanaryPending
+      !Canary.StorageCanaryScope
+      !Canary.StorageCanaryAction
+      !ClientSubmissionKey
+      !OperationId
+  | StorageCanaryPresent !Canary.StorageCanaryScope !OperationId
+  | StorageCanaryAbsent !Canary.StorageCanaryScope !OperationId
+  deriving stock (Eq, Show, Generic)
+  deriving anyclass (Serialise)
+
+data StorageCanaryAdmissionRefusal
+  = StorageCanaryForeignAuthority
+  | StorageCanaryForeignGeneration
+  | StorageCanaryOperatorRequired
+  | StorageCanaryOperationPending
+  | StorageCanaryNeverAdmitted
+  | StorageCanaryTestScopeRequired
+  | StorageCanaryTestVersionNeedsCanary
+  deriving stock (Eq, Show)
+
 -- | The one retained authority object.  The epoch-binding map has exactly the
 -- same key set as the submission ledger; this is checked by the physical codec.
 -- @authorityRetainedSubmissionCapacity@ bounds in-flight plus terminal
@@ -503,6 +558,9 @@ data AuthorityAdmissionAggregate = AuthorityAdmissionAggregate
   , internalAuthorityAggregateRpcKeyRegistry :: !(Maybe RpcKeyRegistry)
   , internalAuthorityAggregateProviderAdmissionEpoch
       :: !ProviderAdmissionEpoch
+  , authorityAggregateBackupRetirement :: !(Maybe BackupRetirement.BackupRetirementProgress)
+  , authorityAggregateStorageCanary :: !(Maybe StorageCanaryJournal)
+  , authorityAggregateLocalPlatform :: !(Maybe LocalPlatformJournal)
   }
   deriving stock (Eq, Show, Generic)
 
@@ -511,11 +569,22 @@ data AuthorityAdmissionAggregate = AuthorityAdmissionAggregate
 -- fields, so v6 has list length 11 and v7 has list length 12.  The missing
 -- v6 field is never guessed as generation one: it becomes the explicit
 -- fail-closed legacy-unbound state. Registered RPC state appends one field
--- (list length 13); unregistered aggregates keep their original bytes.
+-- (list length 13). A backup deletion adds a field and gives the preceding
+-- registry field an explicit Maybe encoding. Prior aggregates keep their bytes.
 instance Serialise AuthorityAdmissionAggregate where
   encode aggregate =
     Cbor.encodeListLen
-      (case internalAuthorityAggregateRpcKeyRegistry aggregate of Nothing -> 12; Just _ -> 13)
+      ( case ( authorityAggregateLocalPlatform aggregate
+             , authorityAggregateStorageCanary aggregate
+             , authorityAggregateBackupRetirement aggregate
+             , internalAuthorityAggregateRpcKeyRegistry aggregate
+             ) of
+          (Just _, _, _, _) -> 16
+          (Nothing, Just _, _, _) -> 15
+          (Nothing, Nothing, Just _, _) -> 14
+          (Nothing, Nothing, Nothing, Just _) -> 13
+          (Nothing, Nothing, Nothing, Nothing) -> 12
+      )
       <> Cbor.encodeWord 0
       <> encode (authorityAggregateAdmission aggregate)
       <> encode (authorityAggregateMigration aggregate)
@@ -528,14 +597,25 @@ instance Serialise AuthorityAdmissionAggregate where
       <> encode (authorityAggregateConfig aggregate)
       <> encode (authorityAggregateDecommission aggregate)
       <> encode (internalAuthorityAggregateProviderAdmissionEpoch aggregate)
-      <> case internalAuthorityAggregateRpcKeyRegistry aggregate of
-        Nothing -> mempty
-        Just registry -> encode registry
+      <> case authorityAggregateLocalPlatform aggregate of
+        Just platform ->
+          encode (internalAuthorityAggregateRpcKeyRegistry aggregate)
+            <> encode (authorityAggregateBackupRetirement aggregate)
+            <> encode (authorityAggregateStorageCanary aggregate)
+            <> encode platform
+        Nothing -> case authorityAggregateStorageCanary aggregate of
+          Just canary ->
+            encode (internalAuthorityAggregateRpcKeyRegistry aggregate)
+              <> encode (authorityAggregateBackupRetirement aggregate)
+              <> encode canary
+          Nothing -> case authorityAggregateBackupRetirement aggregate of
+            Nothing -> foldMap encode (internalAuthorityAggregateRpcKeyRegistry aggregate)
+            Just progress -> encode (internalAuthorityAggregateRpcKeyRegistry aggregate) <> encode progress
 
   decode = do
     encodedFields <- Cbor.decodeListLen
-    unless (encodedFields == 11 || encodedFields == 12 || encodedFields == 13) $
-      fail "AuthorityAdmissionAggregate: expected v6, v7 or registered RPC field count"
+    unless (encodedFields >= 11 && encodedFields <= 16) $
+      fail "AuthorityAdmissionAggregate: unexpected field count"
     constructorTag <- Cbor.decodeWord
     unless (constructorTag == (0 :: Word)) $
       fail "AuthorityAdmissionAggregate: unknown constructor tag"
@@ -553,9 +633,16 @@ instance Serialise AuthorityAdmissionAggregate where
       if encodedFields == 11
         then pure initialLegacyProviderAdmissionEpochInternal
         else decode
-    rpcKeyRegistry <- case encodedFields of
-      13 -> Just <$> decode
-      _ -> pure Nothing
+    (rpcKeyRegistry, backupRetirement, storageCanary, localPlatform) <- case encodedFields of
+      13 -> (\registry -> (Just registry, Nothing, Nothing, Nothing)) <$> decode
+      14 -> (\registry backup -> (registry, Just backup, Nothing, Nothing)) <$> decode <*> decode
+      15 ->
+        (\registry backup canary -> (registry, backup, Just canary, Nothing))
+          <$> decode
+          <*> decode
+          <*> decode
+      16 -> (,,,) <$> decode <*> decode <*> decode <*> (Just <$> decode)
+      _ -> pure (Nothing, Nothing, Nothing, Nothing)
     pure
       AuthorityAdmissionAggregate
         { authorityAggregateAdmission = admission
@@ -571,6 +658,9 @@ instance Serialise AuthorityAdmissionAggregate where
         , internalAuthorityAggregateRpcKeyRegistry = rpcKeyRegistry
         , internalAuthorityAggregateProviderAdmissionEpoch =
             providerAdmissionEpoch
+        , authorityAggregateBackupRetirement = backupRetirement
+        , authorityAggregateStorageCanary = storageCanary
+        , authorityAggregateLocalPlatform = localPlatform
         }
 
 data AuthorityAdmissionConfigurationError
@@ -600,6 +690,9 @@ data AuthorityAdmissionInvariantError
   | AuthorityRpcRegistrationRuntimeMismatch
   | AuthorityRpcClientRegistrationInvalid !RpcClientRegistrationError
   | AuthorityMigrationInvariant !MigrationCodecError
+  | AuthorityBackupRetirementInvariant !BackupRetirement.BackupRetirementRefusal
+  | AuthorityStorageCanaryJournalMismatch
+  | AuthorityLocalPlatformJournalMismatch
   deriving stock (Eq, Show)
 
 initialCleanInstallAuthority
@@ -677,6 +770,9 @@ initialAuthorityWithRegisteredClients migration liveCapacity retainedCapacity re
           , internalAuthorityAggregateRpcKeyRegistry = Nothing
           , internalAuthorityAggregateProviderAdmissionEpoch =
               initialLegacyProviderAdmissionEpochInternal
+          , authorityAggregateBackupRetirement = Nothing
+          , authorityAggregateStorageCanary = Nothing
+          , authorityAggregateLocalPlatform = Nothing
           }
 
 authorityAggregateRpcKeyRegistry :: AuthorityAdmissionAggregate -> Maybe RpcKeyRegistry
@@ -829,6 +925,7 @@ data AuthorityProviderCredentialMutationRefusal
   | AuthorityCredentialMutationPredecessorCompletionRequired
   | AuthorityCredentialMutationReservationRefused !ProviderCredentialMutationRefusal
   | AuthorityCredentialMutationArchiveMissing
+  | AuthorityCredentialMutationStorageCanaryUnretired
   deriving stock (Eq, Show)
 
 reserveAuthorityProviderCredentialMutation
@@ -838,7 +935,13 @@ reserveAuthorityProviderCredentialMutation
        AuthorityProviderCredentialMutationRefusal
        (AuthorityAdmissionAggregate, ProviderCredentialLineageArchive)
 reserveAuthorityProviderCredentialMutation aggregate reservation = do
-  _ <- first AuthorityCredentialMutationAdmissionClosed (activeAuthorityEpoch aggregate)
+  unless
+    ( not (providerCredentialMutationReservationIsRevoke reservation)
+        || storageCanaryRetired aggregate
+    )
+    (Left AuthorityCredentialMutationStorageCanaryUnretired)
+  _ <-
+    first AuthorityCredentialMutationAdmissionClosed (credentialMutationEpoch aggregate reservation)
   case authorityAggregatePendingCredentialArchive aggregate of
     Just archive
       | providerCredentialLineageArchiveReservationInternal archive == reservation ->
@@ -935,9 +1038,10 @@ completeAuthorityProviderCredentialMutation
   -> ObservedProviderCredentialAdmission
   -> Either AuthorityProviderCredentialMutationRefusal AuthorityAdmissionAggregate
 completeAuthorityProviderCredentialMutation aggregate evidence = do
-  _ <- first AuthorityCredentialMutationAdmissionClosed (activeAuthorityEpoch aggregate)
   let archive = observedProviderCredentialAdmissionArchive evidence
       reservation = providerCredentialLineageArchiveReservationInternal archive
+  _ <-
+    first AuthorityCredentialMutationAdmissionClosed (credentialMutationEpoch aggregate reservation)
   next <- case observedProviderCredentialAdmissionKind evidence of
     ProviderCredentialAdmissionInstalled ->
       first
@@ -950,6 +1054,18 @@ completeAuthorityProviderCredentialMutation aggregate evidence = do
   Right (aggregate {internalAuthorityAggregateProviderAdmissionEpoch = next})
  where
   epoch = internalAuthorityAggregateProviderAdmissionEpoch aggregate
+
+-- Backup deletion closes fresh Provider work. The same journal still needs
+-- to settle its exact serving credential through the existing revoke fold.
+credentialMutationEpoch
+  :: AuthorityAdmissionAggregate
+  -> ProviderCredentialMutationReservation
+  -> Either AuthoritySubmissionGateRefusal AuthorityEpoch
+credentialMutationEpoch aggregate reservation =
+  activeAuthorityEpoch $
+    if providerCredentialMutationReservationIsRevoke reservation
+      then aggregate {authorityAggregateBackupRetirement = Nothing}
+      else aggregate
 
 authorityAggregatePendingCredentialArchive
   :: AuthorityAdmissionAggregate -> Maybe ProviderCredentialLineageArchive
@@ -1038,6 +1154,9 @@ validateAuthorityAdmissionAggregate expectedLive expectedRetained aggregate
         Right
         (validateConfigState (authorityAggregateConfig aggregate))
       validateDecommissionBinding (authorityAggregateDecommission aggregate)
+      traverse_
+        (first AuthorityBackupRetirementInvariant . BackupRetirement.validateBackupRetirementProgress)
+        (authorityAggregateBackupRetirement aggregate)
       case authorityAggregateMigration aggregate of
         AuthorityCleanInstall -> Right ()
         AuthorityMigrationControlled migration ->
@@ -1049,6 +1168,8 @@ validateAuthorityAdmissionAggregate expectedLive expectedRetained aggregate
             (internalAuthorityAggregateProviderAdmissionEpoch aggregate)
         )
       traverse_ validateProviderOperation (Map.toList (authorityAggregateProviderOperations aggregate))
+      validateStorageCanaryJournal aggregate reservationKeys
+      validateLocalPlatformJournal aggregate
  where
   ledger = authorityAggregateSubmissionLedger aggregate
   observedLiveCapacity = submissionCapacity ledger
@@ -1112,6 +1233,77 @@ validateAuthorityAdmissionAggregateWithRegisteredClients
       then Right ()
       else Left AuthorityRegisteredClientConfigurationMismatch
 
+validateStorageCanaryJournal
+  :: AuthorityAdmissionAggregate
+  -> Map (ClientId, ClientSequence) ClientSubmissionKey
+  -> Either AuthorityAdmissionInvariantError ()
+validateStorageCanaryJournal aggregate reservations = case authorityAggregateStorageCanary aggregate of
+  Nothing -> unless (Map.null canaryMutations) invalid
+  Just journal -> do
+    let scope = storageCanaryJournalScope journal
+    unless (all (matchesScope scope . authorityProviderOperationIntent) canaryMutations) invalid
+    case journal of
+      StorageCanaryPending _ action key operation -> do
+        unless (Map.keys pendingMutations == [providerOperationKey operation]) invalid
+        unless (Map.lookup (providerOperationKey operation) reservations == Just key) invalid
+        requireOperation scope (== action) operation False
+      StorageCanaryPresent _ operation -> requireOperation scope Canary.storageCanaryMutationLeavesBucket operation True
+      StorageCanaryAbsent _ operation -> requireOperation scope (== Canary.CanaryDelete) operation True
+ where
+  invalid = Left AuthorityStorageCanaryJournalMismatch
+  canaryMutations = Map.filter isCanaryMutation (authorityAggregateProviderOperations aggregate)
+  pendingMutations = Map.filter isPending canaryMutations
+  isCanaryMutation entry = case authorityProviderOperationIntent entry of
+    StorageCanaryIntent action _ -> action /= Canary.CanaryStatus
+    _ -> False
+  isPending (AuthorityProviderPending {}) = True
+  isPending (AuthorityProviderCompleted {}) = False
+  matchesScope scope (StorageCanaryIntent _ retainedScope) = retainedScope == scope
+  matchesScope _ _ = False
+  requireOperation scope actionMatches operation terminal = do
+    let key@(client, sequenceNumber) = providerOperationKey operation
+    unless
+      ( authorityAggregateSubmissionEpoch client sequenceNumber aggregate
+          == Just (operationIdEpoch operation)
+      )
+      invalid
+    unless (not terminal || Map.null pendingMutations) invalid
+    case Map.lookup key canaryMutations of
+      Just entry
+        | StorageCanaryIntent action recorded <- authorityProviderOperationIntent entry
+        , recorded == scope
+        , actionMatches action
+        , authorityProviderOperationDigest entry == operationIdDigest operation
+        , isPending entry /= terminal ->
+            Right ()
+      _ -> invalid
+
+validateLocalPlatformJournal
+  :: AuthorityAdmissionAggregate
+  -> Either AuthorityAdmissionInvariantError ()
+validateLocalPlatformJournal aggregate = case authorityAggregateLocalPlatform aggregate of
+  Nothing -> Right ()
+  journal@(Just (LocalPlatformPending operation _ request)) -> do
+    requireBinding journal operation request
+    authority <-
+      first
+        (const AuthorityLocalPlatformJournalMismatch)
+        (mkAuthorityScope (localPlatformAuthority request))
+    unless (localPlatformRequestCurrent authority (authorityAggregateConfig aggregate) request) invalid
+  journal@(Just (LocalPlatformSettled operation _ request observed)) -> do
+    requireBinding journal operation request
+    unless (localPlatformReadBackMatches request observed) invalid
+ where
+  invalid = Left AuthorityLocalPlatformJournalMismatch
+  requireBinding journal operation request =
+    unless
+      ( localPlatformJournalSequence journal > 0
+          && operationIdClient operation `elem` map localPlatformClient [CallerOperatorCli, CallerTestHarness]
+          && operationIdDigest operation == localPlatformRequestDigest request
+          && operationIdEpoch operation <= authorityAggregateAuthenticationEpoch aggregate
+      )
+      invalid
+
 submissionKeySet :: SubmissionLedger -> Set.Set (ClientId, ClientSequence)
 submissionKeySet ledger =
   Set.fromList
@@ -1130,22 +1322,123 @@ activeAuthorityEpoch aggregate =
   case authorityAggregateDecommission aggregate of
     AuthorityDecommissionFrozen -> Left AuthorityDecommissionAdmissionFrozen
     AuthorityPermanentlyStopped _ _ -> Left AuthorityDecommissionPermanentlyStopped
-    AuthorityServing ->
+    AuthorityServing
+      | Just _ <- authorityAggregateBackupRetirement aggregate -> Left AuthorityBackupRetirementFenced
+      | localPlatformMaintenancePending aggregate -> Left AuthorityLocalPlatformMaintenancePending
+      | otherwise ->
+          case authorityAggregateAdmission aggregate of
+            GenesisFrozen -> Left AuthorityGenesisFrozen
+            EstablishingBackup _ -> Left AuthorityGenesisEstablishing
+            BackupRepairFrozen _ _ -> Left AuthorityBackupRepairFrozen
+            BackupEstablished epoch _ _ -> case authorityAggregateMigration aggregate of
+              AuthorityCleanInstall -> Right epoch
+              AuthorityMigrationControlled migration ->
+                case migrationAuthorityStatus migration of
+                  MigrationLegacyWriterActive -> Left AuthorityLegacyWriterActive
+                  MigrationWritersQuiesced -> Left AuthorityMigrationWritersQuiesced
+                  MigrationReplacementWriterActive _ ->
+                    case migrationNormalAdmissionEpoch migration of
+                      Just admitted
+                        | fromIntegral (migrationEpochValue admitted) == authorityEpochValue epoch -> Right epoch
+                      _ -> Left AuthorityMigrationWritersQuiesced
+
+-- | A clean local Authority can reconcile before AWS backup genesis and
+-- after terminal cloud retirement. The cloud gate stays closed.
+activeLocalPlatformEpoch
+  :: AuthorityAdmissionAggregate
+  -> Either AuthoritySubmissionGateRefusal AuthorityEpoch
+activeLocalPlatformEpoch aggregate =
+  case activeAuthorityEpoch aggregate of
+    Left AuthorityGenesisFrozen
+      | authorityAggregateMigration aggregate == AuthorityCleanInstall -> Right authorityEpochGenesis
+    Left AuthorityBackupRetirementFenced
+      | authorityAggregatePhase04AwsRetired aggregate
+      , authorityAggregateMigration aggregate == AuthorityCleanInstall
+      , BackupEstablished epoch _ _ <- authorityAggregateAdmission aggregate ->
+          Right epoch
+    other -> other
+
+localPlatformMaintenancePending :: AuthorityAdmissionAggregate -> Bool
+localPlatformMaintenancePending aggregate = case authorityAggregateLocalPlatform aggregate of
+  Just (LocalPlatformPending _ _ request) -> localPlatformRequestIsMaintenance request
+  _ -> False
+
+-- | The production caller supplies the binding from the authenticated
+-- Provisioner journal. Gate and commit here so fresh submissions cannot race
+-- deletion. The current retirement (including its terminal result) remains
+-- replayable under its original binding.
+reserveAuthorityBackupRetirement
+  :: AuthorityAdmissionAggregate
+  -> BackupRetirement.BackupRetirementBinding
+  -> Either BackupRetirement.BackupRetirementRefusal AuthorityAdmissionAggregate
+reserveAuthorityBackupRetirement aggregate binding = do
+  case authorityAggregateBackupRetirement aggregate of
+    Just _ -> pure ()
+    Nothing -> do
+      unless
+        ( authorityAggregateDecommission aggregate == AuthorityServing
+            && authorityAggregateMigration aggregate == AuthorityCleanInstall
+            && not (localPlatformMaintenancePending aggregate)
+            && liveSubmissionCount (authorityAggregateSubmissionLedger aggregate) == 0
+            && ordinaryProviderOperationsSettled aggregate
+            && authorityAggregatePendingCredentialArchive aggregate == Nothing
+        )
+        (Left BackupRetirement.BackupRetirementPrerequisiteMissing)
       case authorityAggregateAdmission aggregate of
-        GenesisFrozen -> Left AuthorityGenesisFrozen
-        EstablishingBackup _ -> Left AuthorityGenesisEstablishing
-        BackupRepairFrozen _ _ -> Left AuthorityBackupRepairFrozen
-        BackupEstablished epoch _ _ -> case authorityAggregateMigration aggregate of
-          AuthorityCleanInstall -> Right epoch
-          AuthorityMigrationControlled migration ->
-            case migrationAuthorityStatus migration of
-              MigrationLegacyWriterActive -> Left AuthorityLegacyWriterActive
-              MigrationWritersQuiesced -> Left AuthorityMigrationWritersQuiesced
-              MigrationReplacementWriterActive _ ->
-                case migrationNormalAdmissionEpoch migration of
-                  Just admitted
-                    | fromIntegral (migrationEpochValue admitted) == authorityEpochValue epoch -> Right epoch
-                  _ -> Left AuthorityMigrationWritersQuiesced
+        EstablishingBackup _ -> Right ()
+        BackupEstablished {} -> Right ()
+        _ -> Left BackupRetirement.BackupRetirementPrerequisiteMissing
+  next <-
+    BackupRetirement.beginBackupRetirement binding (authorityAggregateBackupRetirement aggregate)
+  pure aggregate {authorityAggregateBackupRetirement = Just next}
+
+-- A compacted or unrelated operation could still own cloud resources.
+ordinaryProviderOperationsSettled :: AuthorityAdmissionAggregate -> Bool
+ordinaryProviderOperationsSettled aggregate =
+  submissionKeySet ledger == Map.keysSet provider
+    && all uncompacted (submissionClients ledger)
+    && storageCanaryRetired aggregate
+    && all settledOwnedOperation provider
+ where
+  ledger = authorityAggregateSubmissionLedger aggregate
+  provider = authorityAggregateProviderOperations aggregate
+  uncompacted (ClientSubmissions (ClientSequence floorValue) _) = floorValue == 0
+  settledOwnedOperation operation = case operation of
+    AuthorityProviderCompleted
+      _
+      (ObserveProviderReadiness ProviderReadinessDeniedIamRead)
+      _
+      ProviderOperationUnownedByCleanupRun -> True
+    AuthorityProviderCompleted _ (StorageCanaryIntent _ _) _ ProviderOperationUnownedByCleanupRun -> True
+    _ -> False
+
+storageCanaryRetired :: AuthorityAdmissionAggregate -> Bool
+storageCanaryRetired aggregate = case authorityAggregateStorageCanary aggregate of
+  Nothing -> True
+  Just StorageCanaryAbsent {} -> True
+  _ -> False
+
+authorityAggregatePhase04AwsRetired :: AuthorityAdmissionAggregate -> Bool
+authorityAggregatePhase04AwsRetired aggregate =
+  maybe False BackupRetirement.backupRetirementComplete (authorityAggregateBackupRetirement aggregate)
+    && ordinaryProviderOperationsSettled aggregate
+    && case authorityAggregateProviderCredentialRecoveryView aggregate of
+      ProviderCredentialRecoveryIdle -> True
+      ProviderCredentialRecoveryRetired {} -> True
+      _ -> False
+
+completeAuthorityBackupRetirementStage
+  :: AuthorityAdmissionAggregate
+  -> BackupRetirement.BackupRetirementBinding
+  -> BackupRetirement.BackupRetirementEvidence
+  -> Either BackupRetirement.BackupRetirementRefusal AuthorityAdmissionAggregate
+completeAuthorityBackupRetirementStage aggregate binding evidence = do
+  next <-
+    BackupRetirement.recordBackupRetirement
+      binding
+      evidence
+      (authorityAggregateBackupRetirement aggregate)
+  pure aggregate {authorityAggregateBackupRetirement = Just next}
 
 -- | A config proposal shares the exact admission gate and retained revision
 -- with operation submission.  The epoch is intentionally not copied into the
@@ -1153,6 +1446,7 @@ activeAuthorityEpoch aggregate =
 -- evolve the generation.
 data AuthorityConfigProposalDecision
   = AuthorityConfigProposalRefusedByGate !AuthoritySubmissionGateRefusal
+  | AuthorityConfigProposalLocalOperationPending !OperationId
   | AuthorityConfigProposalDecided !ConfigProposeDecision
   deriving stock (Eq, Show)
 
@@ -1162,11 +1456,7 @@ decideAuthorityConfigProposal
   -> ConfigProposal
   -> AuthorityConfigProposalDecision
 decideAuthorityConfigProposal validity aggregate proposal =
-  case activeAuthorityEpoch aggregate of
-    Left refusal -> AuthorityConfigProposalRefusedByGate refusal
-    Right _ ->
-      AuthorityConfigProposalDecided
-        (fst (stepConfigPropose validity (authorityAggregateConfig aggregate) proposal))
+  fst (stepAuthorityConfigProposal validity aggregate proposal)
 
 stepAuthorityConfigProposal
   :: SchemaValidity
@@ -1174,14 +1464,20 @@ stepAuthorityConfigProposal
   -> ConfigProposal
   -> (AuthorityConfigProposalDecision, AuthorityAdmissionAggregate)
 stepAuthorityConfigProposal validity aggregate proposal =
-  case activeAuthorityEpoch aggregate of
+  case configAdmissionEpoch of
     Left refusal -> (AuthorityConfigProposalRefusedByGate refusal, aggregate)
-    Right _ ->
-      let (decision, nextConfig) =
-            stepConfigPropose validity (authorityAggregateConfig aggregate) proposal
-       in ( AuthorityConfigProposalDecided decision
-          , aggregate {authorityAggregateConfig = nextConfig}
-          )
+    Right _ -> case authorityAggregateLocalPlatform aggregate of
+      Just (LocalPlatformPending operation _ _) -> (AuthorityConfigProposalLocalOperationPending operation, aggregate)
+      _ ->
+        let (decision, nextConfig) =
+              stepConfigPropose validity (authorityAggregateConfig aggregate) proposal
+         in ( AuthorityConfigProposalDecided decision
+            , aggregate {authorityAggregateConfig = nextConfig}
+            )
+ where
+  configAdmissionEpoch
+    | proposalSchema proposal == ConfigSchemaVersion 2 = activeLocalPlatformEpoch aggregate
+    | otherwise = activeAuthorityEpoch aggregate
 
 -- | Atomically close normal operation admission in the retained aggregate.
 -- Exact replay is a no-op; a permanently stopped Authority never reopens.
@@ -1267,6 +1563,8 @@ data AuthorityAdmissionCommand
   | ObserveProviderAdmissionRecovery !CascadeAuditFreezeBinding
   | ObserveProviderBootstrapPredecessor
   | ObserveAuthorityEpochPromotion
+  | ObserveAuthorityBackupRetirement
+  | ObserveAuthorityStorageCanary
   deriving stock (Eq, Show, Generic)
   deriving anyclass (Serialise)
 
@@ -1291,6 +1589,8 @@ data AuthorityAdmissionCommandTag
   | ObserveProviderAdmissionRecoveryTag
   | ObserveProviderBootstrapPredecessorTag
   | ObserveAuthorityEpochPromotionTag
+  | ObserveAuthorityBackupRetirementTag
+  | ObserveAuthorityStorageCanaryTag
   deriving stock (Bounded, Enum, Eq, Ord, Show)
 
 -- | Total over the closed command universe, so a new command is an
@@ -1317,6 +1617,8 @@ authorityAdmissionCommandTag command = case command of
     ObserveProviderAdmissionRecoveryTag
   ObserveProviderBootstrapPredecessor -> ObserveProviderBootstrapPredecessorTag
   ObserveAuthorityEpochPromotion -> ObserveAuthorityEpochPromotionTag
+  ObserveAuthorityBackupRetirement -> ObserveAuthorityBackupRetirementTag
+  ObserveAuthorityStorageCanary -> ObserveAuthorityStorageCanaryTag
 
 -- | Sprint 4.85: the closed vocabulary of control transitions an authenticated
 -- caller may issue, as data.
@@ -1343,6 +1645,8 @@ data AuthorityControlRoute
   | AuthorityControlProviderRecoveryObservationRoute
   | AuthorityControlProviderBootstrapPredecessorRoute
   | AuthorityControlEpochPromotionObservationRoute
+  | AuthorityControlBackupRetirementObservationRoute
+  | AuthorityControlStorageCanaryObservationRoute
   deriving stock (Bounded, Enum, Eq, Ord, Show)
 
 authorityControlRouteTag :: AuthorityControlRoute -> Text
@@ -1366,6 +1670,8 @@ authorityControlRouteTag route = case route of
   AuthorityControlProviderBootstrapPredecessorRoute ->
     "authority-control/observe-provider-bootstrap-predecessor"
   AuthorityControlEpochPromotionObservationRoute -> "authority-control/observe-epoch-promotion"
+  AuthorityControlBackupRetirementObservationRoute -> "authority-control/observe-backup-retirement"
+  AuthorityControlStorageCanaryObservationRoute -> "authority-control/observe-storage-canary"
 
 -- | Which aggregate command one externally admissible route issues.
 authorityControlRouteIssuedCommandTag
@@ -1389,6 +1695,8 @@ authorityControlRouteIssuedCommandTag route = case route of
     ObserveProviderAdmissionRecoveryTag
   AuthorityControlProviderBootstrapPredecessorRoute -> ObserveProviderBootstrapPredecessorTag
   AuthorityControlEpochPromotionObservationRoute -> ObserveAuthorityEpochPromotionTag
+  AuthorityControlBackupRetirementObservationRoute -> ObserveAuthorityBackupRetirementTag
+  AuthorityControlStorageCanaryObservationRoute -> ObserveAuthorityStorageCanaryTag
 
 -- | Does any externally admissible control route issue the Cascade-audit
 -- freeze?
@@ -1418,6 +1726,8 @@ data AuthorityAdmissionCommandRefusal
   | AuthorityMigrationPendingProviderOperations !Int
   | AuthorityMigrationEpochNotAdvanced !AuthorityEpoch !AuthorityEpoch
   | AuthorityEpochPromotionObservationRefused !EpochPromotionObservationError
+  | AuthorityBackupMutationDuringRetirement
+  | AuthorityMutationDuringLocalMaintenance
   deriving stock (Eq, Show)
 
 authorityAdmissionCommandRefusalToken :: AuthorityAdmissionCommandRefusal -> Text
@@ -1437,6 +1747,8 @@ authorityAdmissionCommandRefusalToken refusal = case refusal of
   AuthorityMigrationPendingProviderOperations _ -> "pending-provider-operations"
   AuthorityMigrationEpochNotAdvanced {} -> "epoch-not-advanced"
   AuthorityEpochPromotionObservationRefused observationError -> "epoch-observation:" <> renderEpochPromotionObservationError observationError
+  AuthorityBackupMutationDuringRetirement -> "backup-retirement-fenced"
+  AuthorityMutationDuringLocalMaintenance -> "local-platform-maintenance-pending"
 
 data AuthorityAdmissionDecision
   = AuthorityProviderGenerationBound !Natural
@@ -1453,6 +1765,8 @@ data AuthorityAdmissionDecision
   | AuthorityProviderAdmissionRecoveryObserved !ProviderAdmissionRecoveryObservation
   | AuthorityProviderBootstrapPredecessorObserved !(Maybe ProviderBootstrapPredecessor)
   | AuthorityEpochPromotionObserved !EpochPromotionObservation
+  | AuthorityBackupRetirementObserved !(Maybe BackupRetirement.BackupRetirementProgress)
+  | AuthorityStorageCanaryObserved !(Maybe StorageCanaryJournal)
   deriving stock (Eq, Show)
 
 -- | Apply one control transition to the same object used by submission.  A
@@ -1463,12 +1777,24 @@ stepAuthorityAdmission
   -> AuthorityAdmissionCommand
   -> (AuthorityAdmissionDecision, AuthorityAdmissionAggregate)
 stepAuthorityAdmission aggregate command = case command of
+  ObserveAuthorityBackupRetirement ->
+    (AuthorityBackupRetirementObserved (authorityAggregateBackupRetirement aggregate), aggregate)
+  ObserveAuthorityStorageCanary ->
+    (AuthorityStorageCanaryObserved (authorityAggregateStorageCanary aggregate), aggregate)
+  ApplyAuthorityGenesis _
+    | Just _ <- authorityAggregateBackupRetirement aggregate ->
+        refuse AuthorityBackupMutationDuringRetirement
+    | localPlatformMaintenancePending aggregate -> refuse AuthorityMutationDuringLocalMaintenance
   ApplyAuthorityGenesis genesis ->
     let (decision, nextAdmission) =
           stepGenesis (authorityAggregateAdmission aggregate) genesis
      in ( AuthorityGenesisDecided decision
         , aggregate {authorityAggregateAdmission = nextAdmission}
         )
+  ApplyAuthorityBackupRepair _
+    | Just _ <- authorityAggregateBackupRetirement aggregate ->
+        refuse AuthorityBackupMutationDuringRetirement
+    | localPlatformMaintenancePending aggregate -> refuse AuthorityMutationDuringLocalMaintenance
   ApplyAuthorityBackupRepair repair ->
     let (decision, nextAdmission) =
           stepBackupRepair (authorityAggregateAdmission aggregate) repair
@@ -1476,6 +1802,9 @@ stepAuthorityAdmission aggregate command = case command of
         , aggregate {authorityAggregateAdmission = nextAdmission}
         )
   BeginAuthorityMigration
+    | Just _ <- authorityAggregateBackupRetirement aggregate ->
+        refuse AuthorityBackupMutationDuringRetirement
+    | localPlatformMaintenancePending aggregate -> refuse AuthorityMutationDuringLocalMaintenance
     | authorityAggregateDecommission aggregate /= AuthorityServing ->
         refuse AuthorityMigrationDuringDecommission
     | otherwise -> case authorityAggregateAdmission aggregate of
@@ -1888,11 +2217,140 @@ observeRegisteredAuthoritySubmission aggregate caller generation submissionKey =
         submissionKey
     )
 
+data LocalPlatformAdmissionDecision
+  = LocalPlatformAdmitted !OperationId
+  | LocalPlatformResume !OperationId
+  | LocalPlatformAlreadySettled !OperationId
+  | LocalPlatformAdmissionBusy !OperationId
+  | LocalPlatformAdmissionRefusedByGate !AuthoritySubmissionGateRefusal
+  | LocalPlatformAdmissionRefused
+  deriving stock (Eq, Show)
+
+-- | This record uses a monotone cursor in the existing Authority aggregate.
+-- Local applications carry no provider obligations or provider ledger entries.
+stepLocalPlatformAdmission
+  :: AuthorityScope
+  -> CallerPrincipal
+  -> RegisteredClientGeneration
+  -> Natural
+  -> ClientSubmissionKey
+  -> LocalPlatformRequest
+  -> AuthorityAdmissionAggregate
+  -> Either
+       AuthorityAdmissionInvariantError
+       (LocalPlatformAdmissionDecision, AuthorityAdmissionAggregate)
+stepLocalPlatformAdmission authority caller generation expectedPrior key request aggregate = do
+  validateCurrentAggregate aggregate
+  if not
+    ( authorizedLocalPlatformCaller authority caller generation aggregate
+        && localPlatformRequestCurrent authority (authorityAggregateConfig aggregate) request
+    )
+    then refused
+    else case journal of
+      Just (LocalPlatformPending operation previousKey retained)
+        | retained == request
+        , owns operation
+        , expectedPrior == currentSequence || (priorReplay && previousKey == key) ->
+            pure (LocalPlatformResume operation, aggregate)
+        | expectedPrior == currentSequence -> pure (LocalPlatformAdmissionBusy operation, aggregate)
+        | otherwise -> refused
+      Just (LocalPlatformSettled operation previousKey retained _)
+        | priorReplay
+        , previousKey == key
+        , retained == request
+        , owns operation ->
+            pure (LocalPlatformAlreadySettled operation, aggregate)
+        | previousKey == key -> refused
+        | otherwise -> reserve
+      Nothing -> reserve
+ where
+  journal = authorityAggregateLocalPlatform aggregate
+  currentSequence = localPlatformJournalSequence journal
+  priorReplay = expectedPrior + 1 == currentSequence
+  owns operation = operationIdClient operation == localPlatformClient caller
+  refused = pure (LocalPlatformAdmissionRefused, aggregate)
+  reserve
+    | expectedPrior /= currentSequence = refused
+    | localPlatformRequestIsMaintenance request
+    , liveSubmissionCount (authorityAggregateSubmissionLedger aggregate) /= 0
+        || aggregatePendingProviderWork aggregate /= NoPendingProviderWork
+        || authorityAggregatePendingCredentialArchive aggregate /= Nothing =
+        pure (LocalPlatformAdmissionRefusedByGate AuthorityLocalPlatformProviderWorkPending, aggregate)
+    | otherwise = case activeLocalPlatformEpoch aggregate of
+        Left refusal -> pure (LocalPlatformAdmissionRefusedByGate refusal, aggregate)
+        Right epoch -> do
+          let operation =
+                OperationId
+                  epoch
+                  (localPlatformClient caller)
+                  (ClientSequence (currentSequence + 1))
+                  (localPlatformRequestDigest request)
+              next = aggregate {authorityAggregateLocalPlatform = Just (LocalPlatformPending operation key request)}
+          validateCurrentAggregate next
+          pure (LocalPlatformAdmitted operation, next)
+
+data LocalPlatformSettlementDecision
+  = LocalPlatformSettlementRecorded
+  | LocalPlatformSettlementAlreadyRecorded
+  | LocalPlatformSettlementRefused
+  deriving stock (Eq, Show)
+
+stepLocalPlatformSettlement
+  :: AuthorityScope
+  -> CallerPrincipal
+  -> RegisteredClientGeneration
+  -> OperationId
+  -> LocalPlatformReadBack
+  -> AuthorityAdmissionAggregate
+  -> Either
+       AuthorityAdmissionInvariantError
+       (LocalPlatformSettlementDecision, AuthorityAdmissionAggregate)
+stepLocalPlatformSettlement authority caller generation operation observed aggregate = do
+  validateCurrentAggregate aggregate
+  if not
+    ( authorizedLocalPlatformCaller authority caller generation aggregate
+        && operationIdClient operation == localPlatformClient caller
+    )
+    then refused
+    else case authorityAggregateLocalPlatform aggregate of
+      Just (LocalPlatformPending retained key request)
+        | retained == operation
+        , localPlatformRequestCurrent authority (authorityAggregateConfig aggregate) request
+        , localPlatformReadBackMatches request observed -> do
+            let next =
+                  aggregate
+                    { authorityAggregateLocalPlatform = Just (LocalPlatformSettled operation key request observed)
+                    }
+            validateCurrentAggregate next
+            pure (LocalPlatformSettlementRecorded, next)
+      Just (LocalPlatformSettled retained _ request prior)
+        | retained == operation
+        , localPlatformAuthority request == authorityScopeText authority
+        , prior == observed ->
+            pure (LocalPlatformSettlementAlreadyRecorded, aggregate)
+      _ -> refused
+ where
+  refused = pure (LocalPlatformSettlementRefused, aggregate)
+
+authorizedLocalPlatformCaller
+  :: AuthorityScope
+  -> CallerPrincipal
+  -> RegisteredClientGeneration
+  -> AuthorityAdmissionAggregate
+  -> Bool
+authorizedLocalPlatformCaller authority caller generation aggregate =
+  ( caller == CallerOperatorCli
+      || (caller == CallerTestHarness && "prodbox-t-" `Text.isPrefixOf` authorityScopeText authority)
+  )
+    && isJust
+      (registeredClientIdForCaller caller generation (authorityAggregateRegisteredClients aggregate))
+
 data AuthorityProviderSubmissionDecision
   = AuthorityProviderSubmissionAccepted !OperationId
   | AuthorityProviderSubmissionDuplicatePending !OperationId
   | AuthorityProviderSubmissionDuplicateCompleted !OperationId !Text
   | AuthorityProviderSubmissionRefused !AuthorityRegisteredSubmissionDecision
+  | AuthorityProviderStorageCanaryRefused !StorageCanaryAdmissionRefusal
   deriving stock (Eq, Show)
 
 data AuthorityProviderSettlementDecision
@@ -1915,7 +2373,40 @@ stepRegisteredProviderSubmission
   -> Either
        AuthorityAdmissionInvariantError
        (AuthorityProviderSubmissionDecision, AuthorityAdmissionAggregate)
-stepRegisteredProviderSubmission aggregate caller generation submissionKey digest intent owner = do
+stepRegisteredProviderSubmission aggregate =
+  stepRegisteredProviderSubmissionWithScope
+    (rpcKeyRegistryScope <$> authorityAggregateRpcKeyRegistry aggregate)
+    aggregate
+
+-- | The running Authority pins scope from its validated role configuration.
+-- Its legacy-authentication aggregate can legitimately lack an RPC registry.
+stepRegisteredProviderSubmissionAtScope
+  :: AuthorityScope
+  -> AuthorityAdmissionAggregate
+  -> CallerPrincipal
+  -> RegisteredClientGeneration
+  -> ClientSubmissionKey
+  -> RequestDigest
+  -> ProviderIntent
+  -> ProviderOperationCleanupOwner
+  -> Either
+       AuthorityAdmissionInvariantError
+       (AuthorityProviderSubmissionDecision, AuthorityAdmissionAggregate)
+stepRegisteredProviderSubmissionAtScope scope = stepRegisteredProviderSubmissionWithScope (Just scope)
+
+stepRegisteredProviderSubmissionWithScope
+  :: Maybe AuthorityScope
+  -> AuthorityAdmissionAggregate
+  -> CallerPrincipal
+  -> RegisteredClientGeneration
+  -> ClientSubmissionKey
+  -> RequestDigest
+  -> ProviderIntent
+  -> ProviderOperationCleanupOwner
+  -> Either
+       AuthorityAdmissionInvariantError
+       (AuthorityProviderSubmissionDecision, AuthorityAdmissionAggregate)
+stepRegisteredProviderSubmissionWithScope expectedScope aggregate caller generation submissionKey digest intent owner = do
   validateCurrentAggregate aggregate
   case inspectRegisteredSubmission
     (authorityAggregateSubmissionLedger aggregate)
@@ -1925,6 +2416,8 @@ stepRegisteredProviderSubmission aggregate caller generation submissionKey diges
     submissionKey
     digest of
     RegisteredSubmissionFresh
+      | Just refusal <- storageCanaryAdmissionRefusal expectedScope aggregate caller intent ->
+          pure (AuthorityProviderStorageCanaryRefused refusal, aggregate)
       | Just refusal <-
           providerAdmissionFreshSubmissionRefusalInternal
             (internalAuthorityAggregateProviderAdmissionEpoch aggregate)
@@ -1956,6 +2449,11 @@ stepRegisteredProviderSubmission aggregate caller generation submissionKey diges
                       key
                       (AuthorityProviderPending digest intent owner)
                       (authorityAggregateProviderOperations submitted)
+                , authorityAggregateStorageCanary = case intent of
+                    StorageCanaryIntent action scope
+                      | action /= Canary.CanaryStatus ->
+                          Just (StorageCanaryPending scope action submissionKey operation)
+                    _ -> authorityAggregateStorageCanary submitted
                 }
         validateCurrentAggregate next
         pure (AuthorityProviderSubmissionAccepted operation, next)
@@ -1986,6 +2484,41 @@ stepRegisteredProviderSubmission aggregate caller generation submissionKey diges
               (operationIdClient operation)
               (operationIdSequence operation)
           )
+
+storageCanaryAdmissionRefusal
+  :: Maybe AuthorityScope
+  -> AuthorityAdmissionAggregate
+  -> CallerPrincipal
+  -> ProviderIntent
+  -> Maybe StorageCanaryAdmissionRefusal
+storageCanaryAdmissionRefusal expectedScope aggregate caller intent = case intent of
+  StorageCanaryIntent action scope
+    | caller /= CallerOperatorCli -> Just StorageCanaryOperatorRequired
+    | fmap authorityScopeText expectedScope /= Just (Canary.canaryAuthorityScope scope) ->
+        Just StorageCanaryForeignAuthority
+    | Just registry <- authorityAggregateRpcKeyRegistry aggregate
+    , Just (rpcKeyRegistryScope registry) /= expectedScope ->
+        Just StorageCanaryForeignAuthority
+    | Canary.isStorageCanaryTestAction action
+    , not ("prodbox-t-" `Text.isPrefixOf` Canary.canaryAuthorityScope scope) ->
+        Just StorageCanaryTestScopeRequired
+    | otherwise -> case authorityAggregateStorageCanary aggregate of
+        Just journal
+          | storageCanaryJournalScope journal /= scope -> Just StorageCanaryForeignGeneration
+          | StorageCanaryPending {} <- journal
+          , action /= Canary.CanaryStatus ->
+              Just StorageCanaryOperationPending
+        Just StorageCanaryPresent {} -> Nothing
+        _ | action == Canary.CanaryRetainTestVersion -> Just StorageCanaryTestVersionNeedsCanary
+        Nothing | action == Canary.CanaryDelete -> Just StorageCanaryNeverAdmitted
+        _ -> Nothing
+  _ -> Nothing
+
+storageCanaryJournalScope :: StorageCanaryJournal -> Canary.StorageCanaryScope
+storageCanaryJournalScope journal = case journal of
+  StorageCanaryPending scope _ _ _ -> scope
+  StorageCanaryPresent scope _ -> scope
+  StorageCanaryAbsent scope _ -> scope
 
 -- Historical completions remain immutable, but their plaintext action token is
 -- never projected back onto a current control-plane response.
@@ -2085,9 +2618,54 @@ stepRegisteredProviderSettlement caller generation operation intent evidence agg
                               owner
                           )
                           (authorityAggregateProviderOperations aggregate)
+                    , authorityAggregateStorageCanary = case retainedIntent of
+                        StorageCanaryIntent action scope
+                          | Canary.storageCanaryMutationLeavesBucket action -> Just (StorageCanaryPresent scope operation)
+                        StorageCanaryIntent Canary.CanaryDelete scope -> Just (StorageCanaryAbsent scope operation)
+                        _ -> authorityAggregateStorageCanary aggregate
                     }
             validateCurrentAggregate next
             pure (AuthorityProviderSettlementCompleted, next)
+
+-- | A restarted Authority cannot recover the outcome of an interrupted read.
+-- Only the matching canary's observation records can be closed here. Their
+-- unavailability remains explicit and cannot settle the canary mutation.
+settleInterruptedStorageCanaryObservations
+  :: AuthorityScope
+  -> AuthorityAdmissionAggregate
+  -> Either AuthorityAdmissionInvariantError AuthorityAdmissionAggregate
+settleInterruptedStorageCanaryObservations installedScope aggregate = do
+  validateCurrentAggregate aggregate
+  settled <- case authorityAggregateStorageCanary aggregate of
+    Just journal
+      | let scope = storageCanaryJournalScope journal
+      , Canary.canaryAuthorityScope scope == authorityScopeText installedScope ->
+          foldM
+            (settleObservation scope)
+            aggregate
+            (Map.toList (authorityAggregateProviderOperations aggregate))
+    _ -> pure aggregate
+  validateCurrentAggregate settled
+  pure settled
+ where
+  settleObservation scope current (key@(client, sequenceNumber), operation) = case operation of
+    AuthorityProviderPending digest intent@(StorageCanaryIntent Canary.CanaryStatus observedScope) owner
+      | observedScope == scope
+      , owner == ProviderOperationUnownedByCleanupRun -> do
+          ledger <-
+            first
+              (const (AuthorityProviderOperationBindingMismatch client sequenceNumber))
+              (completeSubmission client sequenceNumber (authorityAggregateSubmissionLedger current))
+          pure
+            current
+              { authorityAggregateSubmissionLedger = ledger
+              , authorityAggregateProviderOperations =
+                  Map.insert
+                    key
+                    (AuthorityProviderCompleted digest intent Canary.storageCanaryObservationUnavailable owner)
+                    (authorityAggregateProviderOperations current)
+              }
+    _ -> pure current
 
 providerOperationKey :: OperationId -> (ClientId, ClientSequence)
 providerOperationKey operation =

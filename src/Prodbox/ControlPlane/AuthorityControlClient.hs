@@ -14,6 +14,8 @@ module Prodbox.ControlPlane.AuthorityControlClient
   , observeProviderBootstrapPredecessorWithTransport
   , decodeProviderBootstrapPredecessorResponse
   , decodeAuthorityControlTextResponse
+  , observeBackupRetirementWithTransport
+  , observeStorageCanaryWithTransport
   , observeEpochPromotionWithTransport
   , observeEpochPromotionWithVerifiedResponse
   , decodeEpochPromotionObservationResponse
@@ -28,6 +30,7 @@ import Data.Bifunctor (first)
 import Data.ByteString qualified as ByteString
 import Data.ByteString.Lazy qualified as LazyByteString
 import Data.Text (Text)
+import Data.Text qualified as Text
 import Data.Text.Encoding qualified as TextEncoding
 import Prodbox.Capacity.ControlPlaneReplayBudget qualified as ReplayBudget
 import Prodbox.ControlPlane.AuthenticatedTransport
@@ -38,10 +41,12 @@ import Prodbox.ControlPlane.AuthenticatedTransport
   )
 import Prodbox.ControlPlane.AuthorityAdmissionEndpoint
   ( AuthorityControlPayload
-      ( AuthorityControlObserveEpochPromotion
+      ( AuthorityControlObserveBackupRetirement
+      , AuthorityControlObserveEpochPromotion
       , AuthorityControlObserveProviderAdmissionRecovery
       , AuthorityControlObserveProviderBootstrapPredecessor
       , AuthorityControlObserveSignedEpochPromotion
+      , AuthorityControlObserveStorageCanary
       )
   )
 import Prodbox.ControlPlane.AuthorityAuthenticatedResponse
@@ -58,6 +63,11 @@ import Prodbox.ControlPlane.Codec
   , encodeControlPlaneRequest
   )
 import Prodbox.ControlPlane.RequestAuthentication (TrustedRequestKey)
+import Prodbox.Lifecycle.Authority.Admission (StorageCanaryJournal)
+import Prodbox.Lifecycle.Authority.BackupRetirement
+  ( BackupRetirementProgress
+  , validateBackupRetirementProgress
+  )
 import Prodbox.Lifecycle.Authority.EpochPromotion (EpochPromotionRequest)
 import Prodbox.Lifecycle.Authority.EpochPromotionObservation
   ( EpochPromotionObservation
@@ -103,6 +113,8 @@ data AuthorityControlClientError
   | AuthorityControlEpochObservationInvalid !EpochPromotionObservationError
   | AuthorityControlEpochObservationResponseMismatch
   | AuthorityControlEpochSubmissionResponseMismatch
+  | AuthorityControlBackupRetirementInvalid !Text
+  | AuthorityControlStorageCanaryInvalid
   deriving stock (Eq, Show)
 
 authorityControlClientWithTransport
@@ -139,6 +151,52 @@ decodeAuthorityControlTextBody body
 
 authorityControlMaximumResponseBytes :: Int
 authorityControlMaximumResponseBytes = 64 * 1024
+
+observeBackupRetirementWithTransport
+  :: AuthenticatedClientTransport 'LifecycleAuthorityRuntime
+  -> IO (Either AuthorityControlClientError (Maybe BackupRetirementProgress))
+observeBackupRetirementWithTransport transport = do
+  attempted <-
+    callAuthenticatedClientTransport
+      transport
+      LifecycleAuthorityControlRoute
+      (LazyByteString.toStrict (encodeControlPlaneRequest AuthorityControlObserveBackupRetirement))
+  pure (first AuthorityControlTransportFailed attempted >>= decodeProgress)
+ where
+  decodeProgress response@(ControlPlaneResponse status body)
+    | status == 200 = do
+        progress <-
+          first
+            AuthorityControlResponseInvalid
+            (decodeControlPlaneResponse authorityControlMaximumResponseBytes (LazyByteString.fromStrict body))
+        mapM_
+          ( first (AuthorityControlBackupRetirementInvalid . Text.pack . show)
+              . validateBackupRetirementProgress
+          )
+          progress
+        pure progress
+    | otherwise = do
+        _ <- decodeAuthorityControlTextResponse response
+        Left (AuthorityControlBackupRetirementInvalid "unexpected response")
+
+observeStorageCanaryWithTransport
+  :: AuthenticatedClientTransport 'LifecycleAuthorityRuntime
+  -> IO (Either AuthorityControlClientError (Maybe StorageCanaryJournal))
+observeStorageCanaryWithTransport transport = do
+  attempted <-
+    callAuthenticatedClientTransport
+      transport
+      LifecycleAuthorityControlRoute
+      (LazyByteString.toStrict (encodeControlPlaneRequest AuthorityControlObserveStorageCanary))
+  pure (first AuthorityControlTransportFailed attempted >>= decodeJournal)
+ where
+  decodeJournal response@(ControlPlaneResponse status body)
+    | status == 200 =
+        first AuthorityControlResponseInvalid $
+          decodeControlPlaneResponse authorityControlMaximumResponseBytes (LazyByteString.fromStrict body)
+    | otherwise = do
+        _ <- decodeAuthorityControlTextResponse response
+        Left AuthorityControlStorageCanaryInvalid
 
 observeEpochPromotionWithTransport
   :: AuthenticatedClientTransport 'LifecycleAuthorityRuntime

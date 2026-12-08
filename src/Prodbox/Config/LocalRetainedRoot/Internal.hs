@@ -105,7 +105,7 @@ import Prodbox.Settings
   ( ConfigFile (storage)
   , StorageSection (manual_pv_host_root)
   , decodeConfigDhallBytes
-  , renderConfigDhall
+  , matchesInForceConfigEncoding
   )
 import Prodbox.Settings.Coordinate
   ( mkSafeRelativePath
@@ -642,15 +642,17 @@ validateAuthorityProjection repository projection
                             (boundedDetail (Text.pack detail))
                         )
                     )
-                Right config
-                  | TextEncoding.encodeUtf8 (Text.pack (renderConfigDhall config)) /= bytes ->
+                Right config -> do
+                  canonical <- matchesInForceConfigEncoding config bytes
+                  if canonical
+                    then authorityRootFromConfig repository identity config
+                    else
                       pure
                         ( Left
                             ( LocalRetainedRootAuthorityConfigInvalid
                                 "Operator projection bytes are not canonical"
                             )
                         )
-                  | otherwise -> authorityRootFromConfig repository identity config
  where
   identity = configProjectionIdentity projection
   bytes = configProjectionBytes projection

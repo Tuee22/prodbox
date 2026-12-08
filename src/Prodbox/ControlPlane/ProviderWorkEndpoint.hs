@@ -75,7 +75,11 @@ import Prodbox.Lifecycle.ProviderWorker.ProviderWork
       , ReconcileSesReceiptRules
       , ReconcileSesSendingIdentity
       )
-  , ProviderReadinessProbe (ProviderReadinessRoute53Zone, ProviderReadinessStsIdentity)
+  , ProviderReadinessProbe
+    ( ProviderReadinessDeniedIamRead
+    , ProviderReadinessRoute53Zone
+    , ProviderReadinessStsIdentity
+    )
   , ProviderRevision
   , ProviderStackConfig
   , ProviderWorkCommand
@@ -185,6 +189,7 @@ data ProviderIntentKind
   | ReconcilePublicARecordIntent
   | ObserveEksClusterIdentityIntent
   | ObserveProviderAwsScopeIntent
+  | ObserveReadinessIamDeniedReadIntent
   deriving stock (Eq, Show, Enum, Bounded, Generic)
   deriving anyclass (Serialise)
 
@@ -320,6 +325,7 @@ rebuildIntent payload = case applyIntentKind payload of
   ObserveOperationalIdentityIntent -> Right ObserveOperationalIdentity
   ObserveProviderAwsScopeIntent -> Right ObserveProviderAwsScope
   ObserveReadinessStsIntent -> Right (ObserveProviderReadiness ProviderReadinessStsIdentity)
+  ObserveReadinessIamDeniedReadIntent -> Right (ObserveProviderReadiness ProviderReadinessDeniedIamRead)
   ObserveReadinessRoute53Intent ->
     ObserveProviderReadiness . ProviderReadinessRoute53Zone . providerStackRefText
       <$> first (fieldReason "route53-zone") (mkProviderStackRef rawRef)

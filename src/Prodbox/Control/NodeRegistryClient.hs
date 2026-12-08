@@ -1,6 +1,7 @@
 {-# LANGUAGE BangPatterns #-}
 {-# LANGUAGE OverloadedStrings #-}
 {-# LANGUAGE ScopedTypeVariables #-}
+{-# LANGUAGE TupleSections #-}
 
 -- | Anonymous, bounded reads of a pinned public kind-node manifest. No Docker
 -- operation, credential discovery, or artifact publication occurs here.
@@ -10,6 +11,7 @@ module Prodbox.Control.NodeRegistryClient
   , fetchNodeRegistryManifest
   , fetchNodeRegistryBlob
   , fetchPinnedKindTool
+  , readBoundedRegistryResponse
   ) where
 
 import Control.Exception (IOException, try)
@@ -23,6 +25,7 @@ import Data.Text qualified as Text
 import Data.Text.Encoding qualified as TextEncoding
 import Network.HTTP.Client qualified as HTTP
 import Network.HTTP.Client.TLS (tlsManagerSettings)
+import Network.HTTP.Types.Header (ResponseHeaders)
 import Network.HTTP.Types.Status (statusCode)
 import Prodbox.Control.NodeRegistryManifest
   ( NodeRegistryBlob (..)
@@ -247,7 +250,15 @@ parseToken bytes = case Aeson.decodeStrict bytes >>= AesonTypes.parseMaybe token
 
 readBounded
   :: HTTP.Manager -> HTTP.Request -> Int -> IO (Either NodeRegistryReadError ByteString.ByteString)
-readBounded manager request maximumBytes = do
+readBounded manager request maximumBytes =
+  fmap (fmap snd) (readBoundedRegistryResponse manager request maximumBytes)
+
+readBoundedRegistryResponse
+  :: HTTP.Manager
+  -> HTTP.Request
+  -> Int
+  -> IO (Either NodeRegistryReadError (ResponseHeaders, ByteString.ByteString))
+readBoundedRegistryResponse manager request maximumBytes = do
   outcome <-
     try
       ( HTTP.withResponse
@@ -261,7 +272,8 @@ readBounded manager request maximumBytes = do
  where
   readResponse response
     | statusCode (HTTP.responseStatus response) /= 200 = pure (Left NodeRegistryReadBadResponse)
-    | otherwise = collect (HTTP.responseBody response) [] 0
+    | otherwise =
+        fmap (fmap (HTTP.responseHeaders response,)) (collect (HTTP.responseBody response) [] 0)
   collect reader chunks size = do
     chunk <- HTTP.brRead reader
     let nextSize = size + ByteString.length chunk

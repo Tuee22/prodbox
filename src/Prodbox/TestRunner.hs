@@ -12,6 +12,8 @@ module Prodbox.TestRunner
   , runSelectedPhaseTwoBrokerScenario
   , runSelectedPhaseThreeScenario
   , runSelectedPhaseFourScenario
+  , runSelectedPhaseFiveScenario
+  , runSelectedPhaseSixScenario
   , renderNamedLocalTestList
   , ClusterEvidence (..)
   , TestGate (..)
@@ -214,6 +216,7 @@ import Prodbox.Test.CascadeQualification
   , cascadeQualificationResumeMode
   , qualificationCyclePurpose
   )
+import Prodbox.Test.CounterexampleValidation (runCreateInterruptedValidation)
 import Prodbox.Test.LifecycleCleanupClient
   ( HarnessBodyScope
   , HarnessCredentialDisposition (..)
@@ -239,7 +242,13 @@ import Prodbox.Test.Phase01Runner
 import Prodbox.Test.Phase02BrokerRunner (runPhase02BrokerScenario)
 import Prodbox.Test.Phase02Runner (runPhase02Scenario)
 import Prodbox.Test.Phase03Runner (runPhase03Scenario)
-import Prodbox.Test.Phase04Runner (runPhase04Scenario)
+import Prodbox.Test.Phase04Runner
+  ( runPhase04RecoveryScenario
+  , runPhase04ReplyLossScenario
+  , runPhase04Scenario
+  )
+import Prodbox.Test.Phase05Runner (runPhase05Scenario)
+import Prodbox.Test.Phase06Runner (runPhase06Scenario)
 import Prodbox.TestPlan
   ( HarnessPreparationStep (..)
   , NativeSuitePlan (..)
@@ -387,6 +396,10 @@ data NamedLocalSuite
   | NamedCli
   | NamedEvidence
   | NamedPhaseOne
+  | NamedPhaseFour
+  | NamedPhaseFive
+  | NamedPhaseSix
+  | NamedCreateInterrupted
   | NamedMutations
   deriving (Eq, Show)
 
@@ -397,6 +410,14 @@ namedLocalSuites =
   , ("cli", NamedCli)
   , ("evidence", NamedEvidence)
   , ("phase-01", NamedPhaseOne)
+  , ("phase-04", NamedPhaseFour)
+  , ("phase-04-reply-loss", NamedPhaseFour)
+  , ("phase-04-recovery", NamedPhaseFour)
+  , ("aws-iam", NamedPhaseFour)
+  , ("phase-05", NamedPhaseFive)
+  , ("aws-lifecycle-canary", NamedPhaseFive)
+  , ("phase-06", NamedPhaseSix)
+  , ("create-interrupted", NamedCreateInterrupted)
   , ("mutations", NamedMutations)
   ]
 
@@ -421,11 +442,34 @@ renderNamedLocalTestList =
 runSelectedPhaseThreeScenario :: FilePath -> IO ExitCode
 runSelectedPhaseThreeScenario = runPhase03Scenario
 
-runSelectedPhaseFourScenario :: FilePath -> IO ExitCode
-runSelectedPhaseFourScenario = runPhase04Scenario
+runSelectedPhaseFourScenario :: FilePath -> TestCommand -> IO ExitCode
+runSelectedPhaseFourScenario selected command =
+  either
+    failWith
+    (const action)
+    (validateHomeScenarioOptions "Phase 4" command)
+ where
+  action = case testScope command of
+    TestRun "phase-04-reply-loss" -> runPhase04ReplyLossScenario selected
+    TestRun "phase-04-recovery" -> runPhase04RecoveryScenario selected
+    _ -> runPhase04Scenario selected
 
 runSelectedPhaseTwoBrokerScenario :: FilePath -> IO ExitCode
 runSelectedPhaseTwoBrokerScenario = runPhase02BrokerScenario
+
+runSelectedPhaseFiveScenario :: FilePath -> TestCommand -> IO ExitCode
+runSelectedPhaseFiveScenario selected command =
+  either
+    failWith
+    (const (runPhase05Scenario selected))
+    (validateHomeScenarioOptions "Phase 5" command)
+
+runSelectedPhaseSixScenario :: FilePath -> TestCommand -> IO ExitCode
+runSelectedPhaseSixScenario selected command =
+  either
+    failWith
+    (const (runPhase06Scenario selected))
+    (validateHomeScenarioOptions "Phase 6" command)
 
 runSelectedPhaseTwoScenario :: FilePath -> IO ExitCode
 runSelectedPhaseTwoScenario = runPhase02Scenario
@@ -449,12 +493,16 @@ runSelectedPhaseScenario :: FilePath -> IO ExitCode
 runSelectedPhaseScenario = runPhase01Scenario
 
 validatePhaseOneOptions :: TestCommand -> Either String ()
-validatePhaseOneOptions command
+validatePhaseOneOptions = validateHomeScenarioOptions "Phase 1"
+
+validateHomeScenarioOptions :: String -> TestCommand -> Either String ()
+validateHomeScenarioOptions phase command
   | testCoverage command /= CoverageFlags False Nothing =
-      Left "Coverage is not supported by the Phase 1 scenario runner."
+      Left ("Coverage is not supported by the " ++ phase ++ " scenario runner.")
   | testSubstrate command /= SubstrateHomeLocal =
-      Left "The Phase 1 scenario runner does not select an AWS substrate."
-  | testRecordProfile command = Left "The Phase 1 scenario runner does not record a capacity profile."
+      Left ("The " ++ phase ++ " scenario runner does not select an AWS substrate.")
+  | testRecordProfile command =
+      Left ("The " ++ phase ++ " scenario runner does not record a capacity profile.")
   | otherwise = Right ()
 
 runTests :: FilePath -> TestCommand -> IO ExitCode
@@ -474,6 +522,14 @@ runTests repoRoot command =
           Just NamedEvidence -> runNamedEvidenceTests repoRoot command
           Just NamedMutations -> runSelectedMutationCatalog command
           Just NamedPhaseOne -> either failWith (const (runFreshPhase01Scenario repoRoot)) (validatePhaseOneOptions command)
+          Just NamedPhaseFour -> failWith "The Phase 4 scenario requires --config for a fresh test identity."
+          Just NamedPhaseFive -> failWith "The Phase 5 scenario requires --config for a fresh test identity."
+          Just NamedPhaseSix -> failWith "The Phase 6 scenario requires --config for a fresh test identity."
+          Just NamedCreateInterrupted ->
+            either
+              failWith
+              (const (runCreateInterruptedValidation repoRoot))
+              (validateHomeScenarioOptions "create-interrupted" command)
           Nothing
             | suiteName == "all" || "phase-" `isPrefixOf` suiteName ->
                 failWith ("The cumulative scenario runner is not implemented yet: " ++ suiteName)
@@ -951,11 +1007,9 @@ testScopeForTopologySuite suiteName =
     "unit" -> Right TestUnit
     "integration-all" -> Right (TestIntegration IntegrationAll)
     "cli" -> Right (TestIntegration IntegrationCli)
-    "aws-iam" -> Right (TestIntegration IntegrationAwsIam)
     "dns-aws" -> Right (TestIntegration IntegrationDnsAws)
     "aws-eks" -> Right (TestIntegration IntegrationAwsEks)
     "aws-lifecycle" -> Right (TestIntegration IntegrationAwsLifecycle)
-    "aws-lifecycle-canary" -> Right (TestIntegration IntegrationAwsLifecycleCanary)
     "env" -> Right (TestIntegration IntegrationEnv)
     "gateway-daemon" -> Right (TestIntegration IntegrationGatewayDaemon)
     "gateway-pods" -> Right (TestIntegration IntegrationGatewayPods)
@@ -1357,8 +1411,6 @@ lifecycleCleanupTargetsForSuite suitePlan =
        ]
  where
   stackTargets
-    | nativeValidations suitePlan == [ValidationAwsLifecycleCanary] =
-        lifecycleExerciseCleanupTargets AwsTestVpcCanary
     | nativeValidations suitePlan == [ValidationAwsLifecycle] =
         lifecycleExerciseCleanupTargets AwsStackCycles
     | nativeMayProvisionAwsStackGenerations suitePlan =
@@ -1401,7 +1453,6 @@ validationMayProvisionAwsStackGeneration validation =
   case validation of
     ValidationAwsEks -> True
     ValidationAwsLifecycle -> True
-    ValidationAwsLifecycleCanary -> True
     ValidationPulumi -> True
     ValidationHaRke2Aws -> True
     ValidationEksVolumeRebind -> True
@@ -2441,7 +2492,6 @@ gatewayRuntimeValidationBoundary substrate validation =
     ValidationAwsIam -> GatewayRuntimeNoBoundary
     ValidationAwsEks -> GatewayRuntimeNoBoundary
     ValidationAwsLifecycle -> GatewayRuntimeNoBoundary
-    ValidationAwsLifecycleCanary -> GatewayRuntimeNoBoundary
     ValidationPulumi -> GatewayRuntimeNoBoundary
     ValidationHaRke2Aws -> GatewayRuntimeNoBoundary
     ValidationGatewayDaemon -> GatewayRuntimeNoBoundary

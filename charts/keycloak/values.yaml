@@ -3,6 +3,7 @@ global:
   rootChart: keycloak
 
 replicaCount: 1
+deploymentStrategy: {}
 
 podAntiAffinity:
   enabled: true
@@ -28,6 +29,7 @@ ports:
   management: 9000
 
 gateway:
+  parentNamespace: ""
   className: prodbox-public-edge
   name: public-edge
   listenerName: https
@@ -84,12 +86,16 @@ oidc:
   demoUserName: demo-user
 
 postgres:
+  coordinatesFromSecret: false
   host: prodbox-keycloak-pg-ha.default.svc.cluster.local
   database: keycloak
   username: keycloak
   passwordSecretName: prodbox-keycloak-pg-pguser-keycloak
 
 vault:
+  namespace: vault
+  podLabelName: app.kubernetes.io/name
+  podLabelValue: prodbox-vault
   address: http://vault.vault.svc.cluster.local:8200
   authPath: kubernetes
   role: keycloak

@@ -28,8 +28,13 @@ import Prodbox.ControlPlane.CallerPrincipal
   ( CallerPrincipal (CallerOperatorCli, CallerService)
   , callerPrincipalCode
   )
+import Prodbox.ControlPlane.Coordinate (mkAuthorityScope)
 import Prodbox.ControlPlane.InClusterAuthorityStore
   ( InClusterAuthorityStoreConfigError (..)
+  )
+import Prodbox.ControlPlane.ProviderAssumedRoleSession
+  ( ProviderIamIdentity (..)
+  , scopedProviderWorkerConfigVersion
   )
 import Prodbox.ControlPlane.RequestAuthentication
   ( mkSigningKeyGeneration
@@ -46,6 +51,7 @@ import Prodbox.ControlPlane.Runtime
   , ControlPlaneTrustedCallerWire (..)
   , PrimaryStoreWire (..)
   , TlsRetentionStoreWire (..)
+  , ValidatedRoleStore (ValidatedProviderWorkerStore)
   , registeredClientTableFromTrustRegistry
   , validateControlPlaneConfig
   )
@@ -386,6 +392,15 @@ lifecycleAuthorityMigrationSuite =
             }
         )
         `shouldFailWith` ControlPlaneConfigAuthorityStoreInvalid InClusterAuthorityClusterIdEmpty
+    it "selects the Provider IAM identity from the validated mounted configuration version" $ do
+      let role = ProviderWorkerRuntime
+          scope = mustRight (mkAuthorityScope "home")
+          check version expected =
+            case validateControlPlaneConfig role (configFor role version RoleStoreProviderWorker) of
+              Right (ValidatedProviderWorkerStore identity) -> identity `shouldBe` expected
+              other -> expectationFailure ("unexpected Provider Worker configuration: " ++ show other)
+      check 8 LegacyProviderIamIdentity
+      check scopedProviderWorkerConfigVersion (DeploymentProviderIamIdentity scope)
     it "derives registered operation clients from the authenticated submit-route trust SSoT" $ do
       let generation = mustRight (mkSigningKeyGeneration 7)
           trusted =

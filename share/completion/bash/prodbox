@@ -5,7 +5,7 @@ _prodbox()
   COMPREPLY=()
   cur="${COMP_WORDS[COMP_CWORD]}"
   if (( COMP_CWORD <= 1 )); then
-    words="admin admin-action aws bootstrap-broker credential-provisioner lifecycle-authority provider-worker authority-backup tls-retention target-secret-agent charts cluster commands control delete status plan operations config dev dns edge gateway help host internal-kind-controller internal-kind-family-controller internal-rpc-birth-controller nuke test users vault workload"
+    words="admin admin-action aws bootstrap-broker credential-provisioner lifecycle-authority provider-worker authority-backup tls-retention target-secret-agent charts cluster commands control delete reconcile status plan operations config dev dns edge gateway help host internal-kind-controller internal-kind-family-controller internal-rpc-birth-controller nuke services test users vault workload"
   else
     key="${COMP_WORDS[@]:1:COMP_CWORD-1}"
     case "$key" in
@@ -13,13 +13,31 @@ _prodbox()
         words="aws services vault"
         ;;
       "admin aws")
-        words="credentials"
+        words="credentials quotas stack recovery"
         ;;
       "admin aws credentials")
-        words="status verify reconcile revoke privileges"
+        words="status verify reconcile revoke privileges policy"
+        ;;
+      "admin aws quotas")
+        words="check request status"
+        ;;
+      "admin aws stack")
+        words="storage-canary"
+        ;;
+      "admin aws stack storage-canary")
+        words="status reconcile delete"
+        ;;
+      "admin aws recovery")
+        words="plan apply"
+        ;;
+      "admin aws recovery plan")
+        words="storage-canary"
+        ;;
+      "admin aws recovery apply")
+        words="storage-canary"
         ;;
       "admin services")
-        words="list status logs"
+        words="list status logs reconcile delete restart"
         ;;
       "admin vault")
         words="status rotate-unlock-bundle rotate-transit-key reset-ambiguous-initialization pki"
@@ -31,10 +49,7 @@ _prodbox()
         words="run"
         ;;
       "aws")
-        words="policy quotas audit ebs stack"
-        ;;
-      "aws quotas")
-        words="check request"
+        words="audit ebs stack"
         ;;
       "aws ebs")
         words="reap-test"
@@ -106,7 +121,10 @@ _prodbox()
         words="setup show validate schema generate"
         ;;
       "dev")
-        words="check lint docs tla-check"
+        words="check config lint docs tla-check"
+        ;;
+      "dev config")
+        words="gateway"
         ;;
       "dev lint")
         words="all files docs haskell chart"
@@ -129,11 +147,14 @@ _prodbox()
       "host firewall")
         words="gateway-restrict gateway-unrestrict"
         ;;
+      "services")
+        words="list status logs"
+        ;;
       "test")
         words="list status cleanup init run all lint unit integration"
         ;;
       "test integration")
-        words="all cli aws-iam dns-aws aws-eks env gateway-daemon gateway-pods control-plane-counterexample teardown-recovery create-interrupted certificate-scope clean-room-handoff cascade-qualification cascade-qualification-receipt aws-lifecycle-receipt aws-lifecycle aws-lifecycle-canary ha-rke2-aws lifecycle pulumi eks-volume-rebind charts-storage charts-platform resource-guardrails daemon-bootstrap pulsar-broker charts-vscode charts-api charts-websocket admin-routes public-dns keycloak-invite sealed-vault"
+        words="all cli dns-aws aws-eks env gateway-daemon gateway-pods control-plane-counterexample teardown-recovery certificate-scope clean-room-handoff cascade-qualification cascade-qualification-receipt aws-lifecycle-receipt aws-lifecycle ha-rke2-aws lifecycle pulumi eks-volume-rebind charts-storage charts-platform resource-guardrails daemon-bootstrap pulsar-broker charts-vscode charts-api charts-websocket admin-routes public-dns keycloak-invite sealed-vault"
         ;;
       "users")
         words="invite list revoke"

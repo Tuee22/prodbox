@@ -234,6 +234,8 @@ applyCommand state command = case command of
   ObserveProviderAdmissionRecovery _ -> state
   ObserveProviderBootstrapPredecessor -> state
   ObserveAuthorityEpochPromotion -> state
+  ObserveAuthorityBackupRetirement -> state
+  ObserveAuthorityStorageCanary -> state
   RecordCascadeTerminalAuditReceipt _ _ -> state
   RevokeCascadeProviderCredential _ _ -> state
 

@@ -75,6 +75,7 @@ module Prodbox.Settings.Coordinate
   , IpLiteral
   , ipLiteralText
   , mkIpLiteral
+  , ipv4Loopback
 
     -- * ACME coordinates
   , EmailAddress
@@ -288,6 +289,9 @@ newtype IpLiteral = IpLiteral Text
 
 ipLiteralText :: IpLiteral -> Text
 ipLiteralText (IpLiteral value) = value
+
+ipv4Loopback :: IpLiteral
+ipv4Loopback = IpLiteral "127.0.0.1"
 
 mkIpLiteral :: Text -> Either CoordinateError IpLiteral
 mkIpLiteral raw

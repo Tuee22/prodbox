@@ -29,6 +29,38 @@ spec:
         runAsUser: 1000
         runAsGroup: 1000
         fsGroup: 1000
+      {{- if .Values.localApplication.enabled }}
+      initContainers:
+        - name: vault-credentials
+          image: {{ required "application MinIO requires the selected Vault image" .Values.localApplication.vaultImage | quote }}
+          imagePullPolicy: Never
+          securityContext:
+            runAsUser: 0
+            runAsGroup: 0
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: [ALL]
+              add: [CHOWN, DAC_OVERRIDE]
+          env:
+            - name: VAULT_ADDR
+              value: {{ printf "http://vault.%s.svc.cluster.local:8200" .Values.localApplication.vaultNamespace | quote }}
+          command:
+            - /bin/sh
+            - -ec
+            - |
+              umask 077
+              export VAULT_TOKEN="$(vault write -field=token auth/kubernetes/login role=application-minio jwt=@/var/run/secrets/kubernetes.io/serviceaccount/token)"
+              vault kv get -field=access_key secret/minio/application-root > /run/minio-credentials/access-key
+              vault kv get -field=secret_key secret/minio/application-root > /run/minio-credentials/secret-key
+              test -s /run/minio-credentials/access-key
+              test -s /run/minio-credentials/secret-key
+              chown 1000:1000 /run/minio-credentials/access-key /run/minio-credentials/secret-key /export
+          resources:
+            {{- toYaml .Values.resources.vaultCredentials | nindent 12 }}
+          volumeMounts:
+            - {name: credentials, mountPath: /run/minio-credentials}
+            - {name: data, mountPath: /export}
+      {{- end }}
       # Sprint 7.25: MinIO depends ONLY on the cluster — no Vault init container.
       # The root credential is the static, non-secret `Prodbox.Minio.RootCredential`
       # constant, injected directly by `renderMinioChartArgs` (--set rootUser /
@@ -37,8 +69,17 @@ spec:
       # post-startup gateway/Harbor bootstrap Jobs, which run after unseal.
       containers:
         - name: minio
-          image: "{{ .Values.image.repository }}:{{ .Values.image.tag }}"
+          image: {{ default (printf "%s:%s" .Values.image.repository .Values.image.tag) .Values.image.reference | quote }}
           imagePullPolicy: {{ .Values.image.pullPolicy }}
+          {{- if .Values.localApplication.enabled }}
+          command:
+            - /bin/sh
+            - -ec
+            - |
+              export MINIO_ROOT_USER="$(cat /run/minio-credentials/access-key)"
+              export MINIO_ROOT_PASSWORD="$(cat /run/minio-credentials/secret-key)"
+              exec minio server /export --console-address ":{{ .Values.ports.console }}"
+          {{- else }}
           command:
             - minio
             - server
@@ -50,6 +91,7 @@ spec:
               value: {{ .Values.rootUser | quote }}
             - name: MINIO_ROOT_PASSWORD
               value: {{ .Values.rootPassword | quote }}
+          {{- end }}
           ports:
             - name: api
               containerPort: {{ .Values.ports.api }}
@@ -70,10 +112,18 @@ spec:
             initialDelaySeconds: 15
             periodSeconds: 20
           resources:
-            {{- toYaml .Values.resources | nindent 12 }}
+            {{- toYaml (pick .Values.resources "requests" "limits" "claims") | nindent 12 }}
           volumeMounts:
             - name: data
               mountPath: /export
+            {{- if .Values.localApplication.enabled }}
+            - {name: credentials, mountPath: /run/minio-credentials, readOnly: true}
+            {{- end }}
+      {{- if .Values.localApplication.enabled }}
+      volumes:
+        - name: credentials
+          emptyDir: {medium: Memory, sizeLimit: 1Mi}
+      {{- end }}
   volumeClaimTemplates:
     - metadata:
         name: data
@@ -82,6 +132,9 @@ spec:
       spec:
         accessModes:
           - ReadWriteOnce
+        {{- if .Values.localApplication.enabled }}
+        volumeName: {{ required "application MinIO requires a retained volume" .Values.localApplication.volumeName | quote }}
+        {{- end }}
         storageClassName: {{ .Values.storage.className }}
         resources:
           requests:

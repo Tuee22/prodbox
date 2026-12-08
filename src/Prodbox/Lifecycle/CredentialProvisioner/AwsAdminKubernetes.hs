@@ -10,6 +10,7 @@ module Prodbox.Lifecycle.CredentialProvisioner.AwsAdminKubernetes
   , oneShotAwsAdminJobResources
   , AwsAdminKubernetesError (..)
   , AwsAdminPodConvergence (..)
+  , jobPodSelection
   , AwsAdminWorkerReceiptCaptureSource (..)
   , awaitAwsAdminPodObservationWith
   , decodeAwsAdminWorkerReceiptCapture
@@ -17,7 +18,9 @@ module Prodbox.Lifecycle.CredentialProvisioner.AwsAdminKubernetes
   , renderAwsAdminWorkerReceiptCaptureSource
   , renderAwsAdminJob
   , validateExistingAwsAdminJobForDeletion
+  , AwsAdminJobExecution (..)
   , productionAwsAdminKubernetesBoundary
+  , productionAwsAdminKubernetesBoundaryWith
   , operationAwsAdminKubernetesBoundary
   , OperationAwsAdminKubernetesBoundary
   , OperationAwsAdminKubernetesError (..)
@@ -263,13 +266,24 @@ credentialProvisionerNamespace = "credential-provisioner"
 workerContainerName :: Text
 workerContainerName = "credential-provisioner"
 
+data AwsAdminJobExecution = RunAwsAdminJob | InterruptProviderBeforeTarget
+
 renderAwsAdminJob
   :: Text
   -> AwsAdminJobResources
   -> Natural
   -> AwsAdminPreparedProvisioning
   -> Either AwsAdminKubernetesError Value
-renderAwsAdminJob executionImageReference resources heartbeat prepared = do
+renderAwsAdminJob = renderAwsAdminJobWith RunAwsAdminJob
+
+renderAwsAdminJobWith
+  :: AwsAdminJobExecution
+  -> Text
+  -> AwsAdminJobResources
+  -> Natural
+  -> AwsAdminPreparedProvisioning
+  -> Either AwsAdminKubernetesError Value
+renderAwsAdminJobWith execution executionImageReference resources heartbeat prepared = do
   imageReference <- boundedField "execution image reference" 512 executionImageReference
   targetWorkerRepository <- imageRepositoryWithoutTag imageReference
   unless
@@ -314,7 +328,7 @@ renderAwsAdminJob executionImageReference resources heartbeat prepared = do
                                      , "stdin" .= True
                                      , "stdinOnce" .= True
                                      , "tty" .= False
-                                     , "args" .= workerArguments targetWorkerRepository intent
+                                     , "args" .= workerArguments execution targetWorkerRepository intent
                                      , "securityContext"
                                          .= object
                                            [ "allowPrivilegeEscalation" .= False
@@ -404,8 +418,8 @@ downwardItem :: Text -> Text -> Value
 downwardItem path fieldPath =
   object ["path" .= path, "fieldRef" .= object ["fieldPath" .= fieldPath]]
 
-workerArguments :: Text -> AwsAdminPermitIntent -> [Text]
-workerArguments targetWorkerRepository intent =
+workerArguments :: AwsAdminJobExecution -> Text -> AwsAdminPermitIntent -> [Text]
+workerArguments execution targetWorkerRepository intent =
   [ "credential-provisioner"
   , "run"
   , "--ingress-schema"
@@ -436,12 +450,15 @@ workerArguments targetWorkerRepository intent =
   , "/var/run/secrets/prodbox/token"
   ]
  where
-  mode = case awsAdminPermitIntentKind intent of
-    NormalOperatorMaterialKind -> "normal"
-    GenesisBackupKind _ -> "genesis-backup"
-    BackupRepairFrozenKind _ -> "backup-repair"
-    CleanupRecoveryKind NormalOperatorMaterialCleanupProgram _ -> "normal"
-    CleanupRecoveryKind (GenesisBackupCleanupProgram _) _ -> "genesis-backup"
+  mode = case execution of
+    InterruptProviderBeforeTarget -> "phase-04-interrupt-before-target"
+    RunAwsAdminJob -> case awsAdminPermitIntentKind intent of
+      NormalOperatorMaterialKind -> "normal"
+      GenesisBackupKind _ -> "genesis-backup"
+      BackupRepairFrozenKind _ -> "backup-repair"
+      BackupRetirementKind _ -> "backup-retirement"
+      CleanupRecoveryKind NormalOperatorMaterialCleanupProgram _ -> "normal"
+      CleanupRecoveryKind (GenesisBackupCleanupProgram _) _ -> "genesis-backup"
 
 awsAdminAnnotations :: Natural -> AwsAdminPermitIntent -> Map Text Text
 awsAdminAnnotations heartbeat intent =
@@ -469,6 +486,7 @@ awsAdminAnnotations heartbeat intent =
     NormalOperatorMaterialKind -> "normal"
     GenesisBackupKind _ -> "genesis-backup"
     BackupRepairFrozenKind _ -> "backup-repair"
+    BackupRetirementKind _ -> "backup-retirement"
     CleanupRecoveryKind NormalOperatorMaterialCleanupProgram _ -> "normal"
     CleanupRecoveryKind (GenesisBackupCleanupProgram _) _ -> "genesis-backup"
   planAnnotations = case awsAdminPermitIntentPlanBinding intent of
@@ -488,8 +506,17 @@ productionAwsAdminKubernetesBoundary
   -> AwsAdminJobResources
   -> IO (Either Text Natural)
   -> AwsAdminKubernetesBoundary IO
-productionAwsAdminKubernetesBoundary connection =
-  awsAdminKubernetesBoundary (HostAwsAdminKubectl connection)
+productionAwsAdminKubernetesBoundary = productionAwsAdminKubernetesBoundaryWith RunAwsAdminJob
+
+productionAwsAdminKubernetesBoundaryWith
+  :: AwsAdminJobExecution
+  -> CredentialProvisionerJobConnection
+  -> Text
+  -> AwsAdminJobResources
+  -> IO (Either Text Natural)
+  -> AwsAdminKubernetesBoundary IO
+productionAwsAdminKubernetesBoundaryWith invocation connection =
+  awsAdminKubernetesBoundary invocation (HostAwsAdminKubectl connection)
 
 -- Only the canonical namespace/subject argument prefix is retained from the
 -- connection. The client owns its absolute tool, environment, directory and
@@ -509,6 +536,7 @@ operationAwsAdminKubernetesBoundary client connection image resources = do
         ( OperationAwsAdminKubernetesBoundary
             client
             ( awsAdminKubernetesBoundary
+                RunAwsAdminJob
                 (OwnedAwsAdminKubectl client (credentialProvisionerKubectlArguments connection []))
                 image
                 resources
@@ -563,12 +591,13 @@ ownedHeartbeat client = do
         Right value -> Right (fromInteger (max 0 (floor (toRational value * 1000000) :: Integer)))
 
 awsAdminKubernetesBoundary
-  :: AwsAdminKubectl
+  :: AwsAdminJobExecution
+  -> AwsAdminKubectl
   -> Text
   -> AwsAdminJobResources
   -> IO (Either Text Natural)
   -> AwsAdminKubernetesBoundary IO
-awsAdminKubernetesBoundary executor imageRepository resources acquireHeartbeat =
+awsAdminKubernetesBoundary invocation executor imageRepository resources acquireHeartbeat =
   AwsAdminKubernetesBoundary
     { acquireAwsAdminJobHeartbeat = acquireHeartbeat
     , createAwsAdminJob = createJob
@@ -579,7 +608,7 @@ awsAdminKubernetesBoundary executor imageRepository resources acquireHeartbeat =
     }
  where
   createJob heartbeat prepared = do
-    case renderAwsAdminJob imageRepository resources heartbeat prepared of
+    case renderAwsAdminJobWith invocation imageRepository resources heartbeat prepared of
       Left err -> pure (Left (renderError err))
       Right manifest -> do
         result <-
@@ -943,19 +972,31 @@ observeExactPodOnce executor imageRepository heartbeat prepared = do
           firstText
             AwsAdminKubernetesObservationFailed
             (eitherDecodeStrict' (awsAdminOutputStdout podsOutput))
-        pod <- case pods of
-          [onlyPod] -> Right onlyPod
-          [] -> Left (AwsAdminKubernetesObservationFailed "Job has no Pod")
-          _ -> Left (AwsAdminKubernetesObservationFailed "Job has multiple Pods")
-        saOutput <- firstApp AwsAdminKubernetesObservationFailed serviceAccountResult
-        unless
-          (awsAdminOutputExitCode saOutput == ExitSuccess)
-          (Left (AwsAdminKubernetesObservationFailed "ServiceAccount is unobservable"))
-        ServiceAccountDto saName saUid <-
-          firstText
-            AwsAdminKubernetesObservationFailed
-            (eitherDecodeStrict' (awsAdminOutputStdout saOutput))
-        validatePod imageRepository heartbeat prepared job saName saUid pod
+        selected <- jobPodSelection pods
+        case selected of
+          -- The Job controller creates the Pod asynchronously, so a Job observed
+          -- moments after creation legitimately has none yet. That is a state to
+          -- wait through inside the bounded observation budget, not a failure:
+          -- a Pod that never appears exhausts the budget and still fails closed.
+          Nothing -> Right AwsAdminPodTransitional
+          Just pod -> do
+            saOutput <- firstApp AwsAdminKubernetesObservationFailed serviceAccountResult
+            unless
+              (awsAdminOutputExitCode saOutput == ExitSuccess)
+              (Left (AwsAdminKubernetesObservationFailed "ServiceAccount is unobservable"))
+            ServiceAccountDto saName saUid <-
+              firstText
+                AwsAdminKubernetesObservationFailed
+                (eitherDecodeStrict' (awsAdminOutputStdout saOutput))
+            validatePod imageRepository heartbeat prepared job saName saUid pod
+
+-- | The one Pod a Job owns, if it has one yet. No Pod is @Nothing@ (not yet
+-- created); more than one is a refusal, never a pick.
+jobPodSelection :: [a] -> Either AwsAdminKubernetesError (Maybe a)
+jobPodSelection pods = case pods of
+  [] -> Right Nothing
+  [onlyPod] -> Right (Just onlyPod)
+  _ -> Left (AwsAdminKubernetesObservationFailed "Job has multiple Pods")
 
 validatePod
   :: Text

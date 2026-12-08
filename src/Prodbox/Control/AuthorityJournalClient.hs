@@ -83,11 +83,12 @@ import Prodbox.Control.AuthorityDeploy
 import Prodbox.Control.JournalStore (journalDirectory, observeJournal)
 import Prodbox.Control.KindArchiveTransaction (observeActiveAuthorityFence)
 import Prodbox.Control.KindIntent
-  ( KindIntentObservation (KindIntentMatches, KindIntentMissing)
+  ( KindIntentObservation (KindIntentInvalid, KindIntentMatches, KindIntentMissing)
   , KindIntentResult (KindIntentRecorded)
   , observeKindOwnerFamilyIntent
   , observeKindTeardownAdmission
   , recordKindTeardownAdmission
+  , recoverEmptyKindTeardownAdmission
   )
 import Prodbox.Control.KindKubeconfigFile (withKindKubeconfigSnapshot)
 import Prodbox.Control.KindLease
@@ -226,7 +227,7 @@ admitKindTeardown bootstrap
           retained <- observeRetainedAuthorityJournal bootstrap
           case retained of
             RetainedAuthorityJournalBound -> admitRetained operation stable
-            RetainedAuthorityJournalAbsent -> admitEarly operation stable
+            RetainedAuthorityJournalAbsent -> admitEarly recordKindTeardownAdmission operation stable
             _ -> pure (Left "the retained Authority journal is unconfirmed")
         KindIntentMatches recorded | recorded == operation -> do
           eligible <- observeKindTeardownAdmissionUnderLease bootstrap operation stable
@@ -235,8 +236,9 @@ admitKindTeardown bootstrap
                 then Right ()
                 else Left "the retained early teardown admission conflicts with the current scope"
             )
+        KindIntentInvalid -> admitEarly recoverEmptyKindTeardownAdmission operation stable
         _ -> pure (Left "the retained early teardown decision is foreign or unobservable")
-  admitEarly operation stable = do
+  admitEarly publish operation stable = do
     (verdict, source) <- currentAdmission bootstrap
     case (verdict, source) of
       (NeverAdmitted, FromLocalControlJournal) -> do
@@ -244,7 +246,7 @@ admitKindTeardown bootstrap
         if not eligible
           then pure (Left "early teardown admission changed before recording")
           else do
-            written <- recordKindTeardownAdmission bootstrap operation
+            written <- publish bootstrap operation
             retained <- observeKindTeardownAdmission bootstrap
             closing <- kindTeardownEligible bootstrap operation stable
             pure $
@@ -270,7 +272,7 @@ admitKindTeardown bootstrap
           (verdict, source) <- currentAdmission bootstrap
           selected <- stillSelected
           case (selected, verdict, source) of
-            (True, NeverAdmitted, FromAuthority _) -> do
+            (True, clean, FromAuthority _) | clean `elem` [NeverAdmitted, AwsRetirementConfirmed] -> do
               written <- recordJournalRemovalFence custody payload
               observed <- observeJournalRemovalFence custody payload
               closing <- stillSelected
@@ -435,7 +437,12 @@ currentAdmissionObserved root clusterId selectedKubeconfig retained = do
             (admissionOutcome (Left "the retained Authority journal exists but the Authority is unavailable"))
     Right Nothing -> do
       local <- observeJournal root
-      pure (classifyAdmission local, FromLocalControlJournal)
+      let verdict = case classifyAdmission local of
+            AwsRetirementConfirmed ->
+              RecoveryRequired
+                (RecoveryJournalUnobservable "a terminal AWS retirement needs the selected Authority")
+            other -> other
+      pure (verdict, FromLocalControlJournal)
 
 admissionOutcome :: Either String (AdmissionVerdict, Text) -> (AdmissionVerdict, AdmissionSource)
 admissionOutcome answered = case answered of
@@ -572,24 +579,29 @@ decodeAuthorityAdmission expectedCluster bytes = case Aeson.decodeStrict bytes o
   Nothing -> Left "the Authority's answer could not be decoded"
   Just value -> case AesonTypes.parseMaybe answerFields value of
     Nothing -> Left "the Authority's answer lacks required journal metadata"
-    Just (clusterId, verdict, detail, observedAt)
+    Just (clusterId, verdict, detail, observedAt, pending)
       | clusterId /= expectedCluster -> Left "the journal answer belongs to a different control cluster"
-      | otherwise -> (,observedAt) <$> decideVerdict verdict detail
+      | otherwise -> (,observedAt) <$> decideVerdict verdict detail pending
 
-answerFields :: Aeson.Value -> AesonTypes.Parser (Text, Text, Text, Text)
+answerFields :: Aeson.Value -> AesonTypes.Parser (Text, Text, Text, Text, Maybe [Text])
 answerFields =
   Aeson.withObject "answer" $ \object ->
-    (,,,)
+    (,,,,)
       <$> (object .: "cluster_id")
       <*> (object .: "verdict")
       <*> (object .: "detail")
       <*> (object .: "observed_at")
+      <*> (object Aeson..:? "pending_operations")
 
-decideVerdict :: Text -> Text -> Either String AdmissionVerdict
-decideVerdict verdict detail = case verdict of
+decideVerdict :: Text -> Text -> Maybe [Text] -> Either String AdmissionVerdict
+decideVerdict verdict detail pending = case verdict of
   "never-admitted" -> Right NeverAdmitted
   "admitted-settled" -> Right AdmittedSettled
-  "admitted-pending" -> Right (AdmittedPending [detail])
+  "aws-retirement-confirmed" -> Right AwsRetirementConfirmed
+  "admitted-pending" -> case pending of
+    Nothing -> Right (AdmittedPending [detail])
+    Just operations@(_ : _) -> Right (AdmittedPending operations)
+    Just [] -> Left "the Authority answered pending without operation identities"
   "recovery-required" -> Right (RecoveryRequired (RecoveryJournalUnobservable detail))
   _ -> Left "the Authority answered an unknown verdict"
 

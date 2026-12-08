@@ -1040,16 +1040,12 @@ scenario selected projection fresh = do
       -- cluster is Ready: nothing of that name may be created or touched.
       let nameAnchor = fixtureBase </> "a01-03-nameproject"
           nameDirectory = fixtureBase </> "a01-03-name"
-          shifted = case kindPlanHostPorts (bootstrapKindPlan projection) of
-            [api, http, https] ->
-              Text.replace (Text.pack ("api_port = " ++ show api)) (Text.pack ("api_port = " ++ show (api + 100)))
-                . Text.replace
-                  (Text.pack ("http_host_port = " ++ show http))
-                  (Text.pack ("http_host_port = " ++ show (http + 100)))
-                . Text.replace
-                  (Text.pack ("https_host_port = " ++ show https))
-                  (Text.pack ("https_host_port = " ++ show (https + 100)))
-            _ -> id
+          shiftPort field port = Text.replace (coordinate port) (coordinate shiftedPort)
+           where
+            coordinate value = Text.pack (field ++ " = " ++ show value)
+            shiftedPort = if port <= 65435 then port + 100 else port - 100
+          portFields = ["api_port", "http_host_port", "https_host_port", "registry_host_port"]
+          shifted = foldr (.) id (zipWith shiftPort portFields (kindPlanHostPorts (bootstrapKindPlan projection)))
           nameText =
             Text.unpack . shifted $
               Text.replace
@@ -2222,7 +2218,10 @@ data SiblingLifecycle = SiblingLifecycle
 observeSecondScope
   :: FilePath -> BootstrapProjection -> ByteString.ByteString -> String -> IO SiblingLifecycle
 observeSecondScope executable first entropy firstIdentifier =
-  case (bootstrapNodeArtifact first, bootstrapKindTool first, kindPlanHostPorts (bootstrapKindPlan first)) of
+  case ( bootstrapNodeArtifact first
+       , bootstrapKindTool first
+       , take 3 (kindPlanHostPorts (bootstrapKindPlan first))
+       ) of
     (Just node, Just kind, [firstApi, firstHttp, firstHttps]) -> do
       let choosePort base width offset original =
             let preferred = base + seedPort offset `mod` width

@@ -36,6 +36,22 @@ spec:
       {{- end }}
       securityContext:
         fsGroup: 1000
+      {{- if .Values.local.enabled }}
+      initContainers:
+        - name: prepare-workspace
+          image: {{ .Values.vscode.image | quote }}
+          imagePullPolicy: IfNotPresent
+          securityContext:
+            runAsUser: 0
+            allowPrivilegeEscalation: false
+            capabilities: {drop: [ALL], add: [CHOWN, FOWNER]}
+          command: ["/bin/sh", "-ec", "chown 1000:1000 /workspace; chmod 0770 /workspace"]
+          resources:
+            {{- toYaml .Values.resources.vaultSecrets | nindent 12 }}
+          volumeMounts:
+            - name: data
+              mountPath: /workspace
+      {{- end }}
       containers:
         - name: vscode
           image: {{ .Values.vscode.image | quote }}
@@ -77,6 +93,9 @@ spec:
         accessModes:
           - ReadWriteOnce
         storageClassName: {{ .Values.storage.className }}
+        {{- if .Values.local.enabled }}
+        volumeName: {{ required "local VS Code requires a retained workspace volume" .Values.storage.volumeName | quote }}
+        {{- end }}
         resources:
           requests:
             storage: {{ .Values.storage.size }}

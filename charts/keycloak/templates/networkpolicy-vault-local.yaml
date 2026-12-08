@@ -1,0 +1,24 @@
+{{- if .Values.gateway.parentNamespace }}
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: vault-local-keycloak
+  namespace: {{ .Values.vault.namespace }}
+spec:
+  podSelector:
+    matchLabels:
+      {{ .Values.vault.podLabelName | quote }}: {{ .Values.vault.podLabelValue | quote }}
+  policyTypes: [Ingress]
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: {{ .Release.Namespace }}
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: keycloak
+              app.kubernetes.io/instance: {{ .Release.Name }}
+      ports:
+        - protocol: TCP
+          port: {{ .Values.ports.vault }}
+{{- end }}

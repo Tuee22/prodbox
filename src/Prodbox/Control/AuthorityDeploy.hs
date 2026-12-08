@@ -11,10 +11,13 @@
 module Prodbox.Control.AuthorityDeploy
   ( deployAuthority
   , deployAuthorityWithAdmission
+  , deployPublishedAuthority
+  , renderPublishedAuthority
   , authorityNamespace
   , RetainedAuthorityJournal (..)
   , observeRetainedAuthorityJournal
   , retainedAuthorityCustody
+  , authorityJournalDirectoryName
   ) where
 
 import Control.Concurrent (threadDelay)
@@ -42,12 +45,14 @@ import Prodbox.Config.DeploymentScope
   , scopeRoot
   , withScopeRootDescriptor
   )
+import Prodbox.Control.AuthorityBackupDeploy (authorityBackupObserverManifest)
 import Prodbox.Control.BrokerDeploy (runtimeImageTag, runtimeRepository)
 import Prodbox.Control.KindArchiveTransaction (kindArchivePendingAbsent)
 import Prodbox.Control.KindIntent
   ( KindIntentObservation (KindIntentMissing)
   , observeKindTeardownAdmission
   )
+import Prodbox.Control.KindKubeconfigFile (withKindKubeconfigSnapshot)
 import Prodbox.Control.KindLease (KindLeaseOutcome (KindLeaseCompleted), withKindLease)
 import Prodbox.Control.KindNodeBootstrap
   ( JournalRecordObservation (..)
@@ -56,7 +61,14 @@ import Prodbox.Control.KindNodeBootstrap
   )
 import Prodbox.Control.ManagementPolicy (managementNamespace)
 import Prodbox.Control.ManagementRestore (managementRestoreIdle)
-import Prodbox.Control.ServiceSupport (ServiceStep (..), run)
+import Prodbox.Control.RuntimeImagePublication
+  ( PublishedRuntimeImage
+  , observeRecordedRuntimeImage
+  , publishedTag
+  , resolvePublishedRuntimeImage
+  )
+import Prodbox.Control.ServiceSupport (ServiceStep (..), run, stageDaemonImageStep)
+import Prodbox.Control.TargetAgentDeploy (rolloutFields, waitDeploymentReady)
 import Prodbox.ControlPlane.AdmissionJournalMirror
   ( JournalRemovalFence (JournalRemovalFenceAbsent)
   , journalCustodyMountDirectory
@@ -99,13 +111,9 @@ deployAuthorityWithAdmission bootstrap authorized = do
         ready <- stable
         if journal && ready
           then do
-            permitted <- withJournalCustodyLease (retainedAuthorityCustody bootstrap) $ \custody custodyStable -> do
-              fence <- observeJournalRemovalFence custody ByteString.empty
-              valid <- (&&) <$> custodyStable <*> stable
-              retained <- observeRetainedAuthorityJournal bootstrap
-              pure (fence == JournalRemovalFenceAbsent && valid && retained == RetainedAuthorityJournalBound)
-            if permitted == Just True
-              then deployUnderLease bootstrap
+            permitted <- retainedJournalAllowsDeployment bootstrap stable
+            if permitted
+              then deployUnderLease bootstrap stable
               else
                 pure
                   [ ServiceStep
@@ -127,6 +135,41 @@ deployAuthorityWithAdmission bootstrap authorized = do
           "the scope lease or deployment closing observation is unconfirmed"
       ]
 
+-- | Refresh the already-enrolled Authority while the credential flow holds
+-- the scope lease. The Agent and the provisioner's outbox use the same
+-- published manifest for their selected Target identity.
+deployPublishedAuthority
+  :: BootstrapProjection -> IO Bool -> PublishedRuntimeImage -> IO [ServiceStep]
+deployPublishedAuthority bootstrap stable published = do
+  checkpoint <- observeKindTeardownAdmission bootstrap
+  archive <- withScopeRootDescriptor (bootstrapScope bootstrap) $ \root sameRoot ->
+    (&&) <$> kindArchivePendingAbsent root <*> sameRoot
+  idle <- managementRestoreIdle bootstrap
+  permitted <- retainedJournalAllowsDeployment bootstrap stable
+  if checkpoint == KindIntentMissing && archive == Right True && idle && permitted
+    then
+      applyPublishedAuthorityDeployment
+        bootstrap
+        stable
+        published
+        ( \kubectl -> do
+            ready <- waitDeploymentReady authorityNamespace "lifecycle-authority" "authority-ready" kubectl
+            pure [ready]
+        )
+    else
+      pure
+        [ ServiceStep "authority-admission" False "the selected Authority deployment admission is unconfirmed"
+        ]
+
+retainedJournalAllowsDeployment :: BootstrapProjection -> IO Bool -> IO Bool
+retainedJournalAllowsDeployment bootstrap stable = do
+  permitted <- withJournalCustodyLease (retainedAuthorityCustody bootstrap) $ \custody custodyStable -> do
+    fence <- observeJournalRemovalFence custody ByteString.empty
+    valid <- (&&) <$> custodyStable <*> stable
+    retained <- observeRetainedAuthorityJournal bootstrap
+    pure (fence == JournalRemovalFenceAbsent && valid && retained == RetainedAuthorityJournalBound)
+  pure (permitted == Just True)
+
 data RetainedAuthorityJournal
   = RetainedAuthorityJournalAbsent
   | RetainedAuthorityJournalReserved
@@ -136,6 +179,9 @@ data RetainedAuthorityJournal
 
 journalDirectoryName, journalCustodyName, journalIntentName, journalBindingName :: FilePath
 journalDirectoryName = "authority-journal"
+
+authorityJournalDirectoryName :: FilePath
+authorityJournalDirectoryName = journalDirectoryName
 journalCustodyName = "authority-journal-custody"
 journalIntentName = "authority-journal-intent.json"
 journalBindingName = "authority-journal-binding.json"
@@ -242,94 +288,155 @@ prepareRetainedJournal bootstrap = do
     confirmed <- observeRetainedAuthorityJournal bootstrap
     pure (prepared == Right True && confirmed == RetainedAuthorityJournalBound)
 
-deployUnderLease :: BootstrapProjection -> IO [ServiceStep]
-deployUnderLease bootstrap = do
-  let scope = bootstrapScope bootstrap
-      root = scopeRoot scope
-      kubeconfig = root </> "control" </> "kubeconfig"
-      socket = bootstrapRuntimeSocket bootstrap
-      clusterId = Text.pack (scopeKindName scope)
-      docker arguments = run 60 "/usr/bin/docker" (["--host", "unix://" ++ socket] ++ arguments) ByteString.empty
-      kubectl seconds arguments input =
-        run
-          seconds
-          "/usr/bin/kubectl"
-          (["--kubeconfig", kubeconfig, "--request-timeout=60s"] ++ arguments)
-          input
-  tag <- runtimeImageTag
+deployUnderLease :: BootstrapProjection -> IO Bool -> IO [ServiceStep]
+deployUnderLease bootstrap stable = do
+  retained <- observeRecordedRuntimeImage bootstrap
+  case retained of
+    Left refusal -> pure [ServiceStep "authority-image" False refusal]
+    Right Nothing -> deployLocal
+    Right (Just published) -> applyPublishedAuthorityDeployment bootstrap stable published seedAndWait
+ where
+  scope = bootstrapScope bootstrap
+  clusterId = Text.pack (scopeKindName scope)
+  deployLocal = do
+    let socket = bootstrapRuntimeSocket bootstrap
+        docker arguments = run 60 "/usr/bin/docker" (["--host", "unix://" ++ socket] ++ arguments) ByteString.empty
+    tag <- runtimeImageTag
+    uid <- getEffectiveUserID
+    gid <- getEffectiveGroupID
+    identified <- docker ["inspect", "--format", "{{.Id}}", tag]
+    case identified of
+      Right (0, out, _) -> do
+        let imageId = filter (`notElem` ("\n\r " :: String)) out
+            image =
+              ResolvedCustomImage
+                runtimeRepository
+                (drop 1 (dropWhile (/= ':') (drop (length runtimeRepository) tag)))
+                (Just imageId)
+                (Just imageId)
+        applyAuthorityDeployment
+          bootstrap
+          (renderAuthorityDeployment clusterId image tag (toInteger uid) (toInteger gid))
+          seedAndWait
+      _ ->
+        pure
+          [ ServiceStep
+              "authority-image"
+              False
+              "the runtime image is not present locally; run `control services` first"
+          ]
+  seedAndWait kubectl = do
+    seeded <- seedStore kubectl
+    if serviceStepOk seeded
+      then do
+        _ <-
+          kubectl
+            60
+            [ "-n"
+            , authorityNamespace
+            , "delete"
+            , "pod"
+            , "-l"
+            , "app.kubernetes.io/name=prodbox-lifecycle-authority"
+            , "--wait=true"
+            ]
+            ByteString.empty
+        ready <- waitReady kubectl
+        pure [seeded, ready]
+      else pure [seeded]
+
+applyPublishedAuthorityDeployment
+  :: BootstrapProjection
+  -> IO Bool
+  -> PublishedRuntimeImage
+  -> ( (Int -> [String] -> ByteString.ByteString -> IO (Either String (Int, String, String)))
+       -> IO [ServiceStep]
+     )
+  -> IO [ServiceStep]
+applyPublishedAuthorityDeployment bootstrap stable published finish = do
   uid <- getEffectiveUserID
   gid <- getEffectiveGroupID
-  identified <- docker ["inspect", "--format", "{{.Id}}", tag]
-  case identified of
-    Right (0, out, _) -> do
-      let imageId = filter (`notElem` ("\n\r " :: String)) out
-          image =
-            ResolvedCustomImage
-              runtimeRepository
-              (drop 1 (dropWhile (/= ':') (drop (length runtimeRepository) tag)))
-              (Just imageId)
-              (Just imageId)
-      case valuesForLifecycleAuthority
-        clusterId
-        (Text.pack ("http://minio." ++ managementNamespace ++ ".svc:9000"))
-        authorityNamespace
-        "lifecycle-authority"
-        (Just image) of
-        Left refusal -> pure [ServiceStep "authority-config" False refusal]
-        Right values -> case roleDhall values of
-          Nothing -> pure [ServiceStep "authority-config" False "the generated values carry no role configuration"]
-          Just dhall -> do
-            let patched =
-                  replaceAll
-                    "vault.vault.svc.cluster.local"
-                    ("vault." ++ managementNamespace ++ ".svc.cluster.local")
-                    dhall
-            applied <-
-              kubectl
-                90
-                ["apply", "-f", "-"]
-                (ByteString8.pack (manifest tag patched (toInteger uid) (toInteger gid)))
-            case applied of
-              Right (0, _, _) -> do
-                seeded <- seedStore kubectl
-                if not (serviceStepOk seeded)
-                  then
-                    pure
-                      [ ServiceStep "authority-config" True "role configuration rendered"
-                      , ServiceStep "authority-apply" True "manifests applied"
-                      , seeded
-                      ]
-                  else do
-                    _ <-
-                      kubectl
-                        60
-                        [ "-n"
-                        , authorityNamespace
-                        , "delete"
-                        , "pod"
-                        , "-l"
-                        , "app.kubernetes.io/name=prodbox-lifecycle-authority"
-                        , "--wait=true"
-                        ]
-                        ByteString.empty
-                    ready <- waitReady kubectl
-                    pure
-                      [ ServiceStep "authority-config" True "role configuration rendered"
-                      , ServiceStep "authority-apply" True "manifests applied"
-                      , seeded
-                      , ready
-                      ]
-              Right (code, _, err) ->
-                pure
-                  [ServiceStep "authority-apply" False ("kubectl apply exit " ++ show code ++ ": " ++ take 300 err)]
-              Left failure -> pure [ServiceStep "authority-apply" False failure]
-    _ ->
-      pure
-        [ ServiceStep
-            "authority-image"
-            False
-            "the runtime image is not present locally; run `control services` first"
-        ]
+  case renderPublishedAuthority clusterId reference (toInteger uid) (toInteger gid) published of
+    Left refusal -> pure [ServiceStep "authority-config" False refusal]
+    Right rendered -> do
+      staged <- stageDaemonImageStep docker (scopeRoot scope) "authority-image-import" reference node
+      held <- stable
+      if serviceStepOk staged && held
+        then (staged :) <$> applyAuthorityDeployment bootstrap (Right rendered) finish
+        else
+          pure
+            [staged, ServiceStep "authority-apply" False "the runtime image or selected scope is unconfirmed"]
+ where
+  scope = bootstrapScope bootstrap
+  clusterId = Text.pack (scopeKindName scope)
+  node = scopeKindName scope ++ "-control-plane"
+  reference = runtimeRepository ++ ":" ++ publishedTag published
+  socket = bootstrapRuntimeSocket bootstrap
+  docker seconds arguments = run seconds "/usr/bin/docker" (["--host", "unix://" ++ socket] ++ arguments)
+
+renderPublishedAuthority
+  :: Text.Text -> String -> Integer -> Integer -> PublishedRuntimeImage -> Either String String
+renderPublishedAuthority clusterId localReference uid gid published = do
+  image <- resolvePublishedRuntimeImage published
+  rendered <- renderAuthorityDeployment clusterId image localReference uid gid
+  pure (rendered ++ "---\n" ++ authorityBackupObserverManifest)
+
+renderAuthorityDeployment
+  :: Text.Text -> ResolvedCustomImage -> String -> Integer -> Integer -> Either String String
+renderAuthorityDeployment clusterId image reference uid gid = do
+  values <-
+    valuesForLifecycleAuthority
+      clusterId
+      (Text.pack ("http://minio." ++ managementNamespace ++ ".svc:9000"))
+      authorityNamespace
+      "lifecycle-authority"
+      (Just image)
+  dhall <- maybe (Left "the generated values carry no role configuration") Right (roleDhall values)
+  (identity, _) <-
+    maybe (Left "the Authority has no registered Target Agent identity") Right (rolloutFields values)
+  let patched =
+        replaceAll
+          "vault.vault.svc.cluster.local"
+          ("vault." ++ managementNamespace ++ ".svc.cluster.local")
+          dhall
+  pure (manifest reference identity patched uid gid)
+
+applyAuthorityDeployment
+  :: BootstrapProjection
+  -> Either String String
+  -> ( (Int -> [String] -> ByteString.ByteString -> IO (Either String (Int, String, String)))
+       -> IO [ServiceStep]
+     )
+  -> IO [ServiceStep]
+applyAuthorityDeployment bootstrap rendered finish = case rendered of
+  Left refusal -> pure [ServiceStep "authority-config" False refusal]
+  Right source -> do
+    selected <- withKindKubeconfigSnapshot bootstrap $ \kubeconfig -> do
+      let kubectl seconds arguments input =
+            run
+              seconds
+              "/usr/bin/kubectl"
+              (["--kubeconfig", kubeconfig, "--request-timeout=60s"] ++ arguments)
+              input
+      applied <- kubectl 90 ["apply", "-f", "-"] (ByteString8.pack source)
+      case applied of
+        Right (0, _, _) -> do
+          completed <- finish kubectl
+          pure
+            ( ServiceStep "authority-config" True "role configuration rendered"
+                : ServiceStep "authority-apply" True "manifests applied"
+                : completed
+            )
+        Right (code, _, err) ->
+          pure
+            [ServiceStep "authority-apply" False ("kubectl apply exit " ++ show code ++ ": " ++ take 300 err)]
+        Left failure -> pure [ServiceStep "authority-apply" False failure]
+    pure
+      ( either
+          (const [ServiceStep "authority-apply" False "the selected kubeconfig is unavailable"])
+          id
+          selected
+      )
 
 roleDhall :: Aeson.Value -> Maybe String
 roleDhall (Aeson.Object top) = do
@@ -347,8 +454,8 @@ replaceAll needle replacement = go
         replacement ++ go (drop (length needle) text)
     | otherwise = c : go rest
 
-manifest :: String -> String -> Integer -> Integer -> String
-manifest tag dhall uid gid =
+manifest :: String -> String -> String -> Integer -> Integer -> String
+manifest tag targetAgentIdentity dhall uid gid =
   unlines
     [ "apiVersion: v1"
     , "kind: Namespace"
@@ -383,6 +490,8 @@ manifest tag dhall uid gid =
           ++ labels
           ++ ", annotations: {prodbox.io/image-build-id: \""
           ++ tag
+          ++ "\", prodbox.io/target-agent-identity: \""
+          ++ targetAgentIdentity
           ++ "\"}}"
       , "    spec:"
       , "      serviceAccountName: prodbox-lifecycle-authority"

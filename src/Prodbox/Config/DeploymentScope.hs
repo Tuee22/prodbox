@@ -29,12 +29,14 @@ module Prodbox.Config.DeploymentScope
   , prepareFreshScope
   , prepareFreshScopeWithConfig
   , validArtifactDeclaration
+  , validDeploymentIdentifier
   , validRootGeneration
   , scopeEnvironment
   , scopeIdentifier
   , scopeProjectAnchor
   , scopeRoot
   , scopeKindName
+  , isFreshTestKindName
   , scopeKubeconfig
   , scopeApiPort
   , requireDisjointScopes
@@ -60,7 +62,7 @@ import Data.ByteString qualified as ByteString
 import Data.ByteString.Lazy qualified as LazyByteString
 import Data.Char (isAsciiLower, isDigit)
 import Data.IORef (modifyIORef', newIORef, readIORef, writeIORef)
-import Data.List (isPrefixOf)
+import Data.List (isPrefixOf, stripPrefix)
 import Foreign.C.Error (throwErrnoIfMinus1_)
 import Foreign.C.String (CString, withCString)
 import Foreign.C.Types (CInt (..), CUInt (..))
@@ -213,7 +215,7 @@ deploymentScope projectAnchor environment identifier apiPort
       || (environment == Test && ".data" `elem` splitDirectories projectAnchor)
       || '\0' `elem` projectAnchor =
       Left InvalidProjectAnchor
-  | not (validIdentifier identifier) = Left InvalidDeploymentIdentifier
+  | not (validDeploymentIdentifier identifier) = Left InvalidDeploymentIdentifier
   | apiPort <= 0 || apiPort > 65535 = Left InvalidApiPort
   | otherwise =
       Right
@@ -231,9 +233,9 @@ deploymentScope projectAnchor environment identifier apiPort
     Test -> (".test-data", "t")
   root = projectAnchor </> directory </> identifier
 
-validIdentifier :: String -> Bool
-validIdentifier [] = False
-validIdentifier identifier@(first : rest) =
+validDeploymentIdentifier :: String -> Bool
+validDeploymentIdentifier [] = False
+validDeploymentIdentifier identifier@(first : rest) =
   length identifier <= 40
     && all validCharacter identifier
     && validEdge first
@@ -664,6 +666,9 @@ validRootGeneration generation =
     && all
       (\character -> (character >= '0' && character <= '9') || (character >= 'a' && character <= 'f'))
       generation
+
+isFreshTestKindName :: String -> Bool
+isFreshTestKindName = maybe False validRootGeneration . stripPrefix "prodbox-t-run-"
 
 readMarkerBytes :: Fd -> [ByteString.ByteString] -> Int -> IO ByteString.ByteString
 readMarkerBytes fd chunks total

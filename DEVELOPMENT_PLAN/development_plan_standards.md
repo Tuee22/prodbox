@@ -115,4 +115,4 @@ The owner is the phase that removes the item. A phase cannot close while its row
 
 Change the owning contract first, then numerical task/acceptance/removal ownership, implementation, actual validation and closure. Follow [Documentation Standards](../documents/documentation_standards.md). Keep stable architecture free of dated implementation diaries.
 
-The current adoption request changes Markdown only. It completes the documentation subtask, not Phase 0's executable checker migration. `CheckCode.hs` still recognizes old paths, sprint grammar and generated-section rules; the first implementation session must migrate those rules and their negative/mutation tests before claiming `prodbox dev check` passes under this contract. Do not bypass or weaken the checker to obtain green output.
+The documentation-only adoption preceded the Phase 0 executable checker migration. The numerical queue, generated-section rules and evidence bindings are now enforced by the migrated checker. Maintain those checks and their negative and mutation coverage as the contracts evolve. [Phase 0 validation](evidence/phase_00_validation.md).

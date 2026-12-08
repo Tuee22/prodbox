@@ -19,8 +19,10 @@ spec:
     - name: {{ .Values.gateway.name | quote }}
       namespace: {{ .Values.gateway.namespace | quote }}
       sectionName: {{ .Values.gateway.listenerName | quote }}
+  {{- if not .Values.local.enabled }}
   hostnames:
     - {{ .Values.gateway.host | quote }}
+  {{- end }}
   rules:
     - matches:
         - path:
@@ -41,8 +43,10 @@ spec:
     - name: {{ .Values.gateway.name | quote }}
       namespace: {{ .Values.gateway.namespace | quote }}
       sectionName: {{ .Values.gateway.listenerName | quote }}
+  {{- if not .Values.local.enabled }}
   hostnames:
     - {{ .Values.gateway.host | quote }}
+  {{- end }}
   rules:
     - matches:
         - path:

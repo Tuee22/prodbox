@@ -242,6 +242,7 @@ import Prodbox.Lifecycle.ProviderWorker.ProviderWork
   , validateProviderStackConfig
   , validateTestVpcCanaryRef
   )
+import Prodbox.Lifecycle.StorageCanary qualified as Canary
 import Prodbox.Lifecycle.TargetCommitIntent
   ( TargetValueDigest
   , credentialGenerationValue
@@ -632,6 +633,7 @@ wireProviderIntent intent = case intent of
       Nothing
   ObserveOperationalIdentity -> simple 11 "operational-identity"
   ObserveProviderReadiness ProviderReadinessStsIdentity -> simple 12 "sts"
+  ObserveProviderReadiness ProviderReadinessDeniedIamRead -> simple 12 "iam-denied-read"
   ObserveProviderReadiness (ProviderReadinessRoute53Zone zoneId) -> simple 13 zoneId
   ReconcileSesDns ref ->
     WireProviderIntent
@@ -732,6 +734,14 @@ wireProviderIntent intent = case intent of
       Nothing
       (Just (providerNativeStackFamilyAccountId ref))
       (Just (providerNativeStackFamilyRegion ref <> "\n" <> testVpcCanaryRequestWireText request))
+  StorageCanaryIntent action scope ->
+    WireProviderIntent
+      45
+      (Canary.storageCanaryScopeWire scope)
+      Nothing
+      Nothing
+      (Just (Canary.storageCanaryActionText action))
+      Nothing
   ObserveHomeDns01Records scope -> simple 40 (homeDns01ScopeWireText scope)
   ObserveSesInviteMailResidue scope -> simple 41 (inviteMailScopeWireText scope)
   ReapSesInviteMailResidue scope -> simple 42 (inviteMailScopeWireText scope)
@@ -1299,9 +1309,10 @@ providerIntentFromWire wire = case wireProviderIntentTag wire of
       else Left (ProviderCommittedIntentValueInvalid "invalid operational identity selector")
   12 -> do
     selector <- simpleText wire
-    if selector == "sts"
-      then Right (ObserveProviderReadiness ProviderReadinessStsIdentity)
-      else Left (ProviderCommittedIntentValueInvalid "invalid STS readiness selector")
+    case selector of
+      "sts" -> Right (ObserveProviderReadiness ProviderReadinessStsIdentity)
+      "iam-denied-read" -> Right (ObserveProviderReadiness ProviderReadinessDeniedIamRead)
+      _ -> Left (ProviderCommittedIntentValueInvalid "invalid readiness selector")
   13 -> do
     zoneId <- simpleText wire
     pure (ObserveProviderReadiness (ProviderReadinessRoute53Zone zoneId))
@@ -1520,6 +1531,18 @@ providerIntentFromWire wire = case wireProviderIntentTag wire of
         (ProviderCommittedIntentValueInvalid . renderTestCanaryError)
         (testVpcCanaryRequestFromWireText requestText)
     pure (PlantTestVpcCanary ref request)
+  45 -> do
+    noRevision wire
+    noStackConfig wire
+    noTertiary wire
+    actionText <- requireSecondary "missing storage-canary action" wire
+    action <-
+      maybe (Left (ProviderCommittedIntentValueInvalid "invalid storage-canary action")) Right $
+        Canary.parseStorageCanaryAction actionText
+    scope <-
+      first (const (ProviderCommittedIntentValueInvalid "invalid storage-canary scope")) $
+        Canary.parseStorageCanaryScopeWire resource
+    pure (StorageCanaryIntent action scope)
   tag -> Left (ProviderCommittedIntentUnsupportedAction tag)
  where
   resource = wireProviderIntentResource wire

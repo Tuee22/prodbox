@@ -22,17 +22,20 @@ module Prodbox.Http.Client
   , httpPostJsonNoResponse
   , httpRequestRaw
   , httpRequestRawBounded
+  , httpRequestRawBoundedWithHeaders
+  , httpRequestRawBoundedWithManager
   , httpRequestRawBoundedNoIdle
   , httpRequestNoBody
   , HttpDownloadError (..)
   , HttpDownload (..)
   , renderHttpDownloadError
   , httpDownloadToFile
+  , httpDownloadHttpsToFile
   , renderHttpError
   )
 where
 
-import Control.Exception (Exception, SomeException, throwIO, try)
+import Control.Exception (Exception, IOException, SomeException, throwIO, try)
 import Control.Monad (when)
 import Crypto.Hash.SHA256 qualified as SHA256
 import Data.Aeson (FromJSON, ToJSON, eitherDecode, encode)
@@ -49,7 +52,7 @@ import Network.HTTP.Client
   , HttpException (..)
   , HttpExceptionContent (..)
   , Manager
-  , ManagerSettings (managerIdleConnectionCount)
+  , ManagerSettings (managerIdleConnectionCount, managerModifyRequest)
   , Request
   , RequestBody (..)
   , Response
@@ -71,6 +74,7 @@ import Network.HTTP.Client
   , responseStatus
   , responseTimeout
   , responseTimeoutMicro
+  , secure
   , withResponse
   )
 import Network.HTTP.Client.Internal (Connection, managerTlsProxyConnection)
@@ -416,7 +420,23 @@ httpRequestRawBounded
   -> String
   -> Maybe BL.ByteString
   -> IO (Either HttpBoundedError (Int, BS.ByteString))
-httpRequestRawBounded = httpRequestRawBoundedWithManager sharedTlsManager
+httpRequestRawBounded config maximumBytes httpMethod headers url body =
+  fmap (fmap statusAndBody) $
+    httpRequestRawBoundedWithHeaders config maximumBytes httpMethod headers url body
+
+-- | Read the first bounded response, including its final validated headers.
+httpRequestRawBoundedWithHeaders
+  :: HttpConfig
+  -> Int
+  -> Method
+  -> [Header]
+  -> String
+  -> Maybe BL.ByteString
+  -> IO (Either HttpBoundedError (Int, [Header], BS.ByteString))
+httpRequestRawBoundedWithHeaders = httpRequestRawBoundedWithManager sharedTlsManager
+
+statusAndBody :: (Int, [Header], BS.ByteString) -> (Int, BS.ByteString)
+statusAndBody (status, _, body) = (status, body)
 
 -- | Same wire, header, body, redirect, retry and timeout policy as the shared
 -- client. Released connections are closed rather than retained for reuse. The
@@ -429,8 +449,12 @@ httpRequestRawBoundedNoIdle
   -> String
   -> Maybe BL.ByteString
   -> IO (Either HttpBoundedError (Int, BS.ByteString))
-httpRequestRawBoundedNoIdle = httpRequestRawBoundedWithManager noIdleTlsManager
+httpRequestRawBoundedNoIdle config maximumBytes httpMethod headers url body =
+  fmap (fmap statusAndBody) $
+    httpRequestRawBoundedWithManager noIdleTlsManager config maximumBytes httpMethod headers url body
 
+-- | Use a caller-owned trust store and connection policy while applying the
+-- standard bounded response reader, deadline and redirect behavior.
 httpRequestRawBoundedWithManager
   :: Manager
   -> HttpConfig
@@ -439,7 +463,7 @@ httpRequestRawBoundedWithManager
   -> [Header]
   -> String
   -> Maybe BL.ByteString
-  -> IO (Either HttpBoundedError (Int, BS.ByteString))
+  -> IO (Either HttpBoundedError (Int, [Header], BS.ByteString))
 httpRequestRawBoundedWithManager manager config maximumBytes httpMethod extraHeaders url maybeBody
   | maximumBytes < 0 = pure (Left (HttpBoundedResponseTooLarge 0 maximumBytes))
   | otherwise = do
@@ -469,9 +493,10 @@ httpRequestRawBoundedWithManager manager config maximumBytes httpMethod extraHea
             try
               ( try
                   ( withResponse request manager $ \response -> do
-                      consume FinalHeaderBlock (responseHeaders response)
+                      let headers = responseHeaders response
+                      consume FinalHeaderBlock headers
                       boundedBody <- readBoundedBody maximumBytes (responseBody response)
-                      pure (statusCode (responseStatus response), boundedBody)
+                      pure (statusCode (responseStatus response), headers, boundedBody)
                   )
               )
           pure $ case result of
@@ -484,9 +509,9 @@ httpRequestRawBoundedWithManager manager config maximumBytes httpMethod extraHea
                 ( HttpBoundedTransport
                     (HttpConnectionFailure ("invalid URL " ++ invalidUrl ++ ": " ++ reason))
                 )
-            Right (Right (_status, Left observedBytes)) ->
+            Right (Right (_, _, Left observedBytes)) ->
               Left (HttpBoundedResponseTooLarge observedBytes maximumBytes)
-            Right (Right (status, Right body)) -> Right (status, body)
+            Right (Right (status, headers, Right body)) -> Right (status, headers, body)
 
 readBoundedBody
   :: Int
@@ -572,10 +597,41 @@ httpDownloadToFile
   -> String
   -> FilePath
   -> IO (Either HttpDownloadError HttpDownload)
-httpDownloadToFile config maximumBytes url destination
+httpDownloadToFile = downloadToFile sharedTlsManager
+
+-- | As 'httpDownloadToFile', requiring TLS on the initial request and every
+-- redirect before a connection is opened.
+httpDownloadHttpsToFile
+  :: HttpConfig
+  -> Int
+  -> String
+  -> FilePath
+  -> IO (Either HttpDownloadError HttpDownload)
+httpDownloadHttpsToFile = downloadToFile httpsDownloadManager
+
+{-# NOINLINE httpsDownloadManager #-}
+httpsDownloadManager :: Manager
+httpsDownloadManager =
+  unsafePerformIO $
+    newManager
+      boundedTlsManagerSettings
+        { managerModifyRequest = \request ->
+            if secure request
+              then managerModifyRequest boundedTlsManagerSettings request
+              else throwIO (InvalidUrlException "" "artifact download requires HTTPS")
+        }
+
+downloadToFile
+  :: Manager
+  -> HttpConfig
+  -> Int
+  -> String
+  -> FilePath
+  -> IO (Either HttpDownloadError HttpDownload)
+downloadToFile manager config maximumBytes url destination
   | maximumBytes < 0 = pure (Left (HttpDownloadTooLarge 0 maximumBytes))
   | otherwise = do
-      requestResult <- try (parseRequest url) :: IO (Either SomeException Request)
+      requestResult <- try (parseRequest url) :: IO (Either HttpException Request)
       case requestResult of
         Left ex ->
           pure (Left (HttpDownloadTransport (HttpConnectionFailure (show ex))))
@@ -587,16 +643,12 @@ httpDownloadToFile config maximumBytes url destination
                   }
           streamed <-
             try
-              ( withManager $ \manager ->
-                  withResponse request manager $ \response ->
-                    let status = statusCode (responseStatus response)
-                     in if status < 200 || status >= 300
-                          then pure (Left (HttpDownloadStatus status))
-                          else withFile destination WriteMode $ \handle ->
-                            streamBoundedBody
-                              maximumBytes
-                              (responseBody response)
-                              handle
+              ( withResponse request manager $ \response ->
+                  let status = statusCode (responseStatus response)
+                   in if status < 200 || status >= 300
+                        then pure (Left (HttpDownloadStatus status))
+                        else withFile destination WriteMode $ \handle ->
+                          streamBoundedBody maximumBytes (responseBody response) handle
               )
           completed <- case streamed of
             Left (HttpExceptionRequest _ content) ->
@@ -611,7 +663,7 @@ httpDownloadToFile config maximumBytes url destination
             Right outcome -> pure outcome
           case completed of
             Left err -> do
-              _ <- try (removeFile destination) :: IO (Either SomeException ())
+              _ <- try (removeFile destination) :: IO (Either IOException ())
               pure (Left err)
             Right download -> pure (Right download)
 
@@ -638,7 +690,7 @@ streamBoundedBody maximumBytes reader handle = go 0 SHA256.init
         if nextObserved > maximumBytes
           then pure (Left (HttpDownloadTooLarge nextObserved maximumBytes))
           else do
-            written <- try (BS.hPut handle chunk) :: IO (Either SomeException ())
+            written <- try (BS.hPut handle chunk) :: IO (Either IOException ())
             case written of
               Left ex -> pure (Left (HttpDownloadWriteFailed (show ex)))
               Right () -> go nextObserved (SHA256.update context chunk)

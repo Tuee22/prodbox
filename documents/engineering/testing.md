@@ -3,7 +3,7 @@
 **Status**: Authoritative source
 **Supersedes**: Pre-refactor unit, integration-fixture and test-topology doctrine
 **Generated sections**: none
-**Applicability**: Adopted target contract; evidence/tooling migration is still open in Phase 0
+**Applicability**: Adopted testing contract and implemented public evidence tooling
 
 > **Purpose**: Define one isolated test runner, real acceptance evidence and bounded source-mutation gates.
 
@@ -12,15 +12,45 @@
 `test run NAME` selects a typed scenario from one registry; unit, CLI, integration, mutation, fault and aggregate scenarios share context/evidence/cleanup ownership. The harness drives the actual public production implementation. No second install/provision/cleanup implementation can pass while the operator command remains broken.
 
 The named `unit`, `env`, `cli`, and `evidence` routes select existing local
-test suites. The `phase-01` route is under active development: it prepares a
-fresh test identity and pinned inputs, then drives the Phase 1 scenario; its
-automatic preparation and real lifecycle have not yet completed acceptance.
+test suites. The `phase-01` route prepares a fresh test identity and pinned
+inputs before it runs the local kind scenario.
 The CLI suite contains legacy lifecycle fixtures and refuses to start
 when an RKE2 installation marker exists or cannot be observed. The local routes
 refuse unsupported coverage and AWS-substrate options and use a limited child
 environment; that environment is not an operating-system sandbox. `test list`
 reports these built-in local routes and identifies topology-defined suites as a
 separate legacy source; it does not yet list the complete target scenario catalog.
+The `aws-iam` suite uses the same Phase 4 credential scenario as
+`phase-04`. Select a fresh test identity with
+`prodbox --config PATH test run aws-iam`. The scenario drives the public
+Provisioner and ordinary delete on the selected local control plane with
+real AWS IAM and STS.
+[Phase 4 validation status](../../DEVELOPMENT_PLAN/phase_04_ephemeral_credentials.md)
+
+Use `prodbox --config PATH test run phase-04-reply-loss` on a fresh test
+identity for the Provider install restart case. The runner withholds the
+validated reply from the real Job, reads the recorded Authority operation
+and Vault Target, and retries the original operation through the public
+reconcile.
+
+Use `prodbox --config PATH test run phase-04-recovery` on a fresh test
+identity to exercise both interruption points. The real Provisioner
+first stops after committing the IAM key and before Vault delivery.
+The runner reads the original operation, the scoped IAM inventory and
+the empty Vault Target. After the test permit expires, the normal
+recovery path resumes the original operation. The runner then
+withholds the validated Job reply and verifies the recovered Target
+generation, Vault version and ordinary deletion.
+
+Use `prodbox --config PATH test run aws-lifecycle-canary` or
+`test run phase-05` against a fresh test identity. These names select the
+same S3 scenario. It drives scoped policy and quota commands, interrupts
+creation before dispatch and after the AWS effect, exercises digest-bound
+recovery and reads exact version, marker, credential and cleanup
+postconditions. The read-only `test run create-interrupted` command replays
+the frozen registered-stack counterexample.
+[Phase 5 validation status](../../DEVELOPMENT_PLAN/phase_05_first_complete_aws_lifecycle.md).
+
 `test status RUN_ID` currently reads retained local mutation-campaign records
 for that exact run. It reports incomplete because Docker state, worker
 settlement and workspace cleanup are not yet observed by that path; it does
@@ -88,6 +118,11 @@ The bounded mutation workflow is `prodbox test run mutations`. Use `prodbox test
 Use `prodbox test run mutations:phase-02` to run the three reviewed bootstrap mutations through the same executor. Their retained campaign status and unused-storage recovery use the existing test commands.
 
 Use `prodbox test run mutations:phase-03` to run the reviewed Authority admission and retained-journal variants, or `mutations:CASE` to select one. The same commands observe and recover their retained campaign storage.
+
+Use `prodbox test run mutations:phase-05` for the storage-canary and affected
+earlier cases. The isolated cases cover skipped bucket deletion, missing
+independent read-back, early backup retirement, and missing or falsely
+absent inventory. [Phase 5 assertion bindings](../../DEVELOPMENT_PLAN/mutation_cases.md#phase-5-assertion-bindings).
 
 ## Implemented through Phase 2
 

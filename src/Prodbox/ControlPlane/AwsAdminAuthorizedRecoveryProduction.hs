@@ -10,6 +10,8 @@ module Prodbox.ControlPlane.AwsAdminAuthorizedRecoveryProduction
   , productionProveAwsAdminAttestedRecovery
   , productionObserveExpiredAwsAdminAttemptAbsence
   , productionObserveCredentialWorkerQuiescence
+  , productionObserveAuthorityBackupWriter
+  , productionObserveAuthorityBackupWriterAbsence
   , fixedAwsAdminCredentialQuiescenceRegression
   , fixedAwsAdminAttestedRecoveryRegression
   , classifyAwsAdminRecoveryJournalObservation
@@ -19,6 +21,8 @@ where
 
 import Control.Concurrent (threadDelay)
 import Control.Exception (try)
+import Control.Monad (unless)
+import Control.Monad.Trans.Except (ExceptT (..), except, runExceptT, throwE)
 import Data.Aeson (FromJSON (..), Value, eitherDecodeStrict', withObject, (.!=), (.:), (.:?))
 import Data.Bifunctor (first)
 import Data.ByteString qualified as ByteString
@@ -45,13 +49,20 @@ import Network.HTTP.Client
   , withResponse
   )
 import Network.HTTP.Client.TLS (mkManagerSettings)
-import Network.HTTP.Types.Status (statusCode)
+import Network.HTTP.Types.Status (ok200, statusCode)
 import Network.TLS
   ( ClientParams (..)
   , Shared (..)
   , defaultParamsClient
   )
 import Prodbox.CLI.Output (writeDiagnosticLine)
+import Prodbox.ControlPlane.AuthorityBackupWriterInventory
+  ( backupWriterDeploymentInventoryPath
+  , backupWriterPodInventoryPath
+  , backupWriterReplicaSetInventoryPath
+  , decodeAuthorityBackupWriter
+  , decodeEmptyAuthorityBackupInventory
+  )
 import Prodbox.Gateway.Emitter.KubernetesLease
   ( projectedTokenSupplierAt
   )
@@ -131,6 +142,8 @@ classifyAwsAdminRecoveryJournalObservation
   -> AwsAdminAttemptJournalObservation
 classifyAwsAdminRecoveryJournalObservation observation = case observation of
   AwsAdminExecutionJournalRecoveryAbsent -> AwsAdminAttemptJournalAbsent
+  AwsAdminExecutionJournalRecoveryPresent AwsAdminExecutionJournalBackupBackingAbsent ->
+    AwsAdminAttemptJournalBackupBackingAbsent
   AwsAdminExecutionJournalRecoveryPresent
     (AwsAdminExecutionJournalIntentCommitted AwsAdminExecutionInitialAttempt) ->
       AwsAdminAttemptJournalInitialIntentCommitted
@@ -246,14 +259,58 @@ classifyCredentialWorkloadList expected status bytes
 observeCredentialWorkloadList
   :: Manager -> CredentialWorkloadKind -> IO AwsAdminAttemptResourceObservation
 observeCredentialWorkloadList manager kind = do
+  let (_, _, path) = credentialWorkloadCoordinates kind
+  observed <- readKubernetesInventory manager path
+  pure $ case observed of
+    Just (status, body) -> classifyCredentialWorkloadList kind status body
+    Nothing -> AwsAdminAttemptResourceUnobservable
+
+productionObserveAuthorityBackupWriter :: IO (Either Text (Maybe Text))
+productionObserveAuthorityBackupWriter =
+  withBackupInventoryObservation readBackupWriter
+
+productionObserveAuthorityBackupWriterAbsence :: IO (Either Text ())
+productionObserveAuthorityBackupWriterAbsence =
+  withBackupInventoryObservation $ \manager -> runExceptT $ do
+    writer <- ExceptT (readBackupWriter manager)
+    pods <- ExceptT (readBackupInventory manager backupWriterPodInventoryPath)
+    replicaSets <- ExceptT (readBackupInventory manager backupWriterReplicaSetInventoryPath)
+    noPods <- except (first Text.pack (decodeEmptyAuthorityBackupInventory "v1" "PodList" pods))
+    noReplicaSets <-
+      except
+        (first Text.pack (decodeEmptyAuthorityBackupInventory "apps/v1" "ReplicaSetList" replicaSets))
+    unless (writer == Nothing && noPods && noReplicaSets) $
+      throwE "the selected backup writer or its workloads still exist"
+
+withBackupInventoryObservation :: (Manager -> IO (Either Text a)) -> IO (Either Text a)
+withBackupInventoryObservation observe = do
+  attempted <- timeout kubernetesObservationTimeoutMicros $ do
+    manager <- kubernetesManager
+    maybe (pure (Left "the selected Kubernetes API is unavailable")) observe manager
+  pure (maybe (Left "the backup workload inventory deadline expired") id attempted)
+
+readBackupWriter :: Manager -> IO (Either Text (Maybe Text))
+readBackupWriter manager =
+  fmap
+    (>>= first Text.pack . decodeAuthorityBackupWriter)
+    (readBackupInventory manager backupWriterDeploymentInventoryPath)
+
+readBackupInventory :: Manager -> String -> IO (Either Text ByteString.ByteString)
+readBackupInventory manager path = do
+  observed <- readKubernetesInventory manager path
+  pure $ case observed of
+    Just (status, body) | status == statusCode ok200 -> Right body
+    _ -> Left "the selected backup workload inventory is unobservable"
+
+readKubernetesInventory :: Manager -> String -> IO (Maybe (Int, ByteString.ByteString))
+readKubernetesInventory manager path = do
   tokenResult <- projectedTokenSupplierAt inClusterTokenPath
   case tokenResult of
-    Left _ -> pure AwsAdminAttemptResourceUnobservable
+    Left _ -> pure Nothing
     Right token -> do
-      let (_, _, path) = credentialWorkloadCoordinates kind
       parsed <- try (parseRequest (secretApiBaseUrl <> path))
       case parsed of
-        Left (_ :: HttpException) -> pure AwsAdminAttemptResourceUnobservable
+        Left (_ :: HttpException) -> pure Nothing
         Right base -> do
           let request =
                 base
@@ -273,8 +330,8 @@ observeCredentialWorkloadList manager kind = do
                   :: IO (Either HttpException (Int, Maybe ByteString.ByteString))
               )
           pure $ case completed of
-            Just (Right (status, Just body)) -> classifyCredentialWorkloadList kind status body
-            _ -> AwsAdminAttemptResourceUnobservable
+            Just (Right (status, Just body)) -> Just (status, body)
+            _ -> Nothing
 
 collectCredentialWorkloadBody :: BodyReader -> IO (Maybe ByteString.ByteString)
 collectCredentialWorkloadBody reader = collect 0 []

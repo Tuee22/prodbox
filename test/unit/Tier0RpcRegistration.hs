@@ -303,13 +303,13 @@ tier0RpcRegistrationSuite = describe "Sprint 6.5 independent Tier-0 registration
     withPinConfig registered $ \_ path -> do
       let previous = project registered
           parameters = Tier0.parameters previous
-          credentials = Tier0.aws parameters
+          acme = Tier0.acme parameters
           unsafe =
             previous
               { Tier0.parameters =
                   parameters
-                    { Tier0.aws =
-                        credentials {Settings.awsCredentialAccessKeyId = SecretRefTestPlaintext "must-never-be-rendered"}
+                    { Tier0.acme =
+                        acme {Settings.eab_key_id = Just (SecretRefTestPlaintext "must-never-be-rendered")}
                     }
               }
       before <- BS.readFile path

@@ -564,6 +564,7 @@ import Prodbox.Lifecycle.Teardown.RecoveryPlane
   )
 import Prodbox.Minio.ObjectStoreTypes
   ( defaultObjectStoreBucket
+  , gatewayObjectStorePolicy
   , minioClusterServiceEndpoint
   , minioClusterServiceNamespace
   , minioSigningRegion
@@ -632,7 +633,7 @@ import Prodbox.Settings
   , storage
   , validateAndLoadBootstrapSettings
   , validateAndLoadSettings
-  , validateOperationalAwsCredentials
+  , validateOperationalAwsRegion
   , validatedConfig
   , validatedCoordinates
   , validatedDeploymentContext
@@ -4091,7 +4092,7 @@ loadPostMinioLifecycleSettings = validateAndLoadSettings
 -- reconciler; this cluster bootstrap path must not write Route 53 records.
 applyPublicEdgeReconcile :: FilePath -> ValidatedSettings -> String -> String -> IO ExitCode
 applyPublicEdgeReconcile repoRoot settings prodboxId labelValue =
-  case validateOperationalAwsCredentials (validatedConfig settings) of
+  case validateOperationalAwsRegion (validatedConfig settings) of
     Left err ->
       failWith
         ( err
@@ -6226,24 +6227,7 @@ gatewayMinioBootstrapManifestItems =
 -- @s3:GetObject@/@s3:PutObject@ on @prodbox-state/*@ plus @s3:ListBucket@ on
 -- @prodbox-state@.
 gatewayMinioPolicyJson :: String
-gatewayMinioPolicyJson =
-  unlines
-    [ "{"
-    , "  \"Version\": \"2012-10-17\","
-    , "  \"Statement\": ["
-    , "    {"
-    , "      \"Effect\": \"Allow\","
-    , "      \"Action\": [\"s3:GetObject\", \"s3:PutObject\", \"s3:DeleteObject\"],"
-    , "      \"Resource\": [\"arn:aws:s3:::" ++ defaultObjectStoreBucket ++ "/*\"]"
-    , "    },"
-    , "    {"
-    , "      \"Effect\": \"Allow\","
-    , "      \"Action\": [\"s3:ListBucket\"],"
-    , "      \"Resource\": [\"arn:aws:s3:::" ++ defaultObjectStoreBucket ++ "\"]"
-    , "    }"
-    , "  ]"
-    , "}"
-    ]
+gatewayMinioPolicyJson = BS8.unpack (BL.toStrict (encode gatewayObjectStorePolicy))
 
 -- | The Authority owns the same opaque retained-object namespace during
 -- cutover, including deletion during its typed lifecycle programs.  It has no
@@ -7565,7 +7549,7 @@ trimProbeBody = Text.unpack . Text.strip . Text.pack
 resolveOperationalAwsCredentialGate
   :: FilePath -> ValidatedSettings -> IO OperationalAwsCredentialGate
 resolveOperationalAwsCredentialGate repoRoot settings =
-  case validateOperationalAwsCredentials config of
+  case validateOperationalAwsRegion config of
     Left err -> pure (operationalAwsCredentialGateFromResult (Left err))
     Right () -> do
       readiness <-

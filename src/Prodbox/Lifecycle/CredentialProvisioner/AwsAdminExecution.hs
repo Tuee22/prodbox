@@ -219,6 +219,7 @@ import Prodbox.Lifecycle.CredentialProvisioner.ProductionIam
   , observeProductionIamFamilyAbsent
   , productionIamJointAuthorization
   , renderProductionIamErrorCause
+  , retireProductionBackupPrefix
   , waitProductionIamVisibilityGrace
   )
 import Prodbox.Lifecycle.CredentialProvisioner.TargetMaterial
@@ -244,12 +245,13 @@ data AwsAdminIamBoundary m = AwsAdminIamBoundary
   , internalDeleteIamKey :: ProvisionedAccessKeyId -> m (Either Text ())
   , internalCreateIamKey :: m AwsAccessKeyCreateResult
   , internalDestroyIamIdentity :: m (Either Text ())
+  , internalRetireBackupPrefix :: m (Either Text ())
   , internalObserveIamIdentityAbsent :: m (Either Text Bool)
   , internalWaitIamVisibilityGrace :: m (Either Text ())
   }
 
 mkAwsAdminIamBoundary
-  :: (Functor m)
+  :: (Applicative m)
   => m (Either Text ())
   -> m AccessKeyInventoryObservation
   -> (ProvisionedAccessKeyId -> m (Either Text ()))
@@ -269,6 +271,7 @@ mkAwsAdminIamBoundary ensurePrerequisites observeKeysAction deleteKey createKey 
     , internalDeleteIamKey = deleteKey
     , internalCreateIamKey = createKey
     , internalDestroyIamIdentity = destroyIdentity
+    , internalRetireBackupPrefix = pure (Left "backup prefix retirement is unavailable")
     , internalObserveIamIdentityAbsent = observeIdentityAbsent
     , internalWaitIamVisibilityGrace = waitVisibility
     }
@@ -297,6 +300,7 @@ productionAwsAdminIamBoundary session =
           pure $ case result of
             Left err -> Left (boundedShow err)
             Right _ -> Right True
+    , internalRetireBackupPrefix = retireProductionBackupPrefix session
     , internalWaitIamVisibilityGrace = waitProductionIamVisibilityGrace
     }
 
@@ -1600,6 +1604,7 @@ decideAwsAdminInstallInventory kind planBinding attempt inventory =
         (GenesisBackupKind _, AwsAdminInstallWithoutPlanBinding) ->
           AwsAdminInstallRefuseNonempty
         (BackupRepairFrozenKind _, _) -> AwsAdminInstallRefuseNonempty
+        (BackupRetirementKind _, _) -> AwsAdminInstallRefuseNonempty
         (CleanupRecoveryKind program _, _) -> case program of
           NormalOperatorMaterialCleanupProgram -> AwsAdminInstallRefuseNonempty
           GenesisBackupCleanupProgram _ -> AwsAdminInstallRequireCleanup
@@ -1630,17 +1635,21 @@ executeAwsAdminPermit journalBoundary iam delivery permit = do
         Left err -> pure (Left err)
         Right () -> case awsAdminExecutionJournalPhase journal of
           AwsAdminExecutionComplete receiptBytes ->
-            pure $ do
-              receipt <- decodeAwsAdminWorkerReceipt receiptBytes
-              validateWorkerReceiptForPermit permit prepared receipt
-              Right receipt
+            readCompletedReceipt receiptBytes
+          AwsAdminExecutionBackupRetirementComplete receiptBytes ->
+            readCompletedReceipt receiptBytes
           AwsAdminExecutionIntentCommitted recoveryUsed ->
             case awsAdminPermitIntentAction intent of
-              RevokeOperatorMaterial -> do
-                result <- revokeIdentity iam delivery permit prepared
-                case result of
-                  Left err -> pure (Left err)
-                  Right receipt -> completeJournal remaining journal receipt
+              RevokeOperatorMaterial ->
+                case awsAdminPermitIntentKind intent of
+                  BackupRetirementKind _ -> do
+                    backing <- internalRetireBackupPrefix iam
+                    case backing of
+                      Left detail -> pure (Left (AwsAdminIdentityDestroyFailed detail))
+                      Right () -> do
+                        next <- commitJournalEvent journal CommitAwsAdminBackupBackingAbsent
+                        either (pure . Left) (driveExecution (remaining - 1)) next
+                  _ -> finishRevocation remaining journal
               action -> do
                 prerequisites <- internalEnsureIamPrerequisites iam
                 case prerequisites of
@@ -1712,6 +1721,21 @@ executeAwsAdminPermit journalBoundary iam delivery permit = do
             | otherwise -> do
                 next <- commitJournalEvent journal RestartAwsAdminAfterCleanup
                 either (pure . Left) (driveExecution (remaining - 1)) next
+          AwsAdminExecutionBackupBackingAbsent ->
+            case awsAdminPermitIntentKind intent of
+              BackupRetirementKind _ -> finishRevocation remaining journal
+              _ -> pure (Left AwsAdminExecutionJournalPermitMismatch)
+
+  finishRevocation remaining journal = do
+    result <- revokeIdentity iam delivery permit prepared
+    case result of
+      Left err -> pure (Left err)
+      Right receipt -> completeJournal remaining journal receipt
+
+  readCompletedReceipt receiptBytes = pure $ do
+    receipt <- decodeAwsAdminWorkerReceipt receiptBytes
+    validateWorkerReceiptForPermit permit prepared receipt
+    Right receipt
 
   prepareAttempt remaining journal predecessors recoveryUsed = do
     next <-

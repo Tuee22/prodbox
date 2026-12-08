@@ -26,9 +26,9 @@ Disposition `Preserved` retains capability with the common context/engine. `Repl
 | ID | Current leaf | Target path/capability | Disposition | Phase | Visibility | Current options (including inherited globals) | Required options |
 |---|---|---|---|---:|---|---|---|
 | C001 | `prodbox admin-action run` | `prodbox internal admin-action run` | Internalized | 1 | Internal | `--verbose`, `--version`, `--action`, `--operation-id`, `--deadline-micros`, `--pod-name-file`, `--pod-uid-file`, `--service-account-token-file`, `--dry-run`, `--plan-file`, `--config` | `--action`, `--operation-id`, `--deadline-micros`, `--pod-name-file`, `--pod-uid-file`, `--service-account-token-file` |
-| C002 | `prodbox aws policy` | `prodbox admin aws credentials policy` | Replaced | 5 | Maintenance | `--verbose`, `--version`, `--tier`, `--config` | — |
-| C005 | `prodbox aws quotas check` | `prodbox admin aws quotas check` | Preserved | 5 | Maintenance | `--verbose`, `--version`, `--config` | — |
-| C006 | `prodbox aws quotas request` | `prodbox admin aws quotas request` | Preserved | 5 | Maintenance | `--verbose`, `--version`, `--tier`, `--config` | — |
+| C002 | `prodbox admin aws credentials policy` | `prodbox admin aws credentials policy` | Replaced | 5 | Maintenance | `--verbose`, `--version`, `--config` | — |
+| C005 | `prodbox admin aws quotas check` | `prodbox admin aws quotas check` | Replaced | 5 | Maintenance | `--verbose`, `--version`, `--config` | — |
+| C006 | `prodbox admin aws quotas request` | `prodbox admin aws quotas request` | Replaced | 5 | Maintenance | `--verbose`, `--version`, `--desired`, `--config` | — |
 | C007 | `prodbox aws audit` | `prodbox admin aws audit` | Preserved | 8 | Maintenance | `--verbose`, `--version`, `--stack`, `--emit-readonly-script`, `--config` | — |
 | C008 | `prodbox aws ebs reap-test` | `prodbox admin aws recovery plan / apply ebs` | Replaced | 8 | Maintenance | `--verbose`, `--version`, `--yes`, `--config` | — |
 | C009 | `prodbox aws stack eks diff` | `prodbox admin aws stack eks diff` | Replaced | 8 | Maintenance | `--verbose`, `--version`, `--config` | — |
@@ -79,7 +79,7 @@ Disposition `Preserved` retains capability with the common context/engine. `Repl
 | C054 | `prodbox cluster wait` | `prodbox admin control wait` | Replaced | 3 | Maintenance | `--verbose`, `--version`, `--timeout`, `--namespace`, `--config` | — |
 | C055 | `prodbox cluster workload-logs` | `prodbox services logs` | Replaced | 6 | Operator | `--verbose`, `--version`, `--namespace`, `--tail`, `--config` | — |
 | C056 | `prodbox commands` | `prodbox commands` | Preserved | 1 | Operator | `--verbose`, `--version`, `--tree`, `--json`, `--config` | — |
-| C057 | `prodbox config setup` | `prodbox config setup` | Preserved | 1 | Operator | `--verbose`, `--version`, `--dry-run`, `--plan-file`, `--fresh-test`, `--config` | — |
+| C057 | `prodbox config setup` | `prodbox config setup` | Preserved | 1 | Operator | `--verbose`, `--version`, `--dry-run`, `--plan-file`, `--fresh-test`, `--registry-host-port`, `--config` | Phase 6 adds the version 4 loopback registry reservation to selected setup. |
 | C058 | `prodbox config show` | `prodbox config show` | Preserved | 1 | Operator | `--verbose`, `--version`, `--config` | — |
 | C059 | `prodbox config validate` | `prodbox config validate` | Preserved | 1 | Operator | `--verbose`, `--version`, `--config` | — |
 | C060 | `prodbox config schema` | `prodbox config schema` | Preserved | 1 | Operator | `--verbose`, `--version`, `--config` | — |
@@ -115,7 +115,6 @@ Disposition `Preserved` retains capability with the common context/engine. `Repl
 | C090 | `prodbox test unit` | `prodbox test run unit` | Replaced | 1 | Developer | `--verbose`, `--version`, `--coverage`, `--cov-fail-under`, `--substrate`, `--config` | — |
 | C091 | `prodbox test integration all` | `prodbox test run all` | Replaced | 10 | Developer | `--verbose`, `--version`, `--coverage`, `--cov-fail-under`, `--substrate`, `--config` | — |
 | C092 | `prodbox test integration cli` | `prodbox test run cli` | Replaced | 1 | Developer | `--verbose`, `--version`, `--coverage`, `--cov-fail-under`, `--substrate`, `--config` | — |
-| C093 | `prodbox test integration aws-iam` | `prodbox test run aws-iam` | Replaced | 4 | Developer | `--verbose`, `--version`, `--coverage`, `--cov-fail-under`, `--substrate`, `--config` | — |
 | C094 | `prodbox test integration dns-aws` | `prodbox test run dns-aws` | Replaced | 7 | Developer | `--verbose`, `--version`, `--coverage`, `--cov-fail-under`, `--substrate`, `--config` | — |
 | C095 | `prodbox test integration aws-eks` | `prodbox test run aws-eks` | Replaced | 8 | Developer | `--verbose`, `--version`, `--coverage`, `--cov-fail-under`, `--substrate`, `--config` | — |
 | C096 | `prodbox test integration env` | `prodbox test run env` | Replaced | 1 | Developer | `--verbose`, `--version`, `--coverage`, `--cov-fail-under`, `--substrate`, `--config` | — |
@@ -123,14 +122,12 @@ Disposition `Preserved` retains capability with the common context/engine. `Repl
 | C098 | `prodbox test integration gateway-pods` | `prodbox test run gateway-pods` | Replaced | 9 | Developer | `--verbose`, `--version`, `--coverage`, `--cov-fail-under`, `--substrate`, `--record-profile`, `--config` | — |
 | C099 | `prodbox test integration control-plane-counterexample` | `prodbox test run control-plane-counterexample` | Replaced | 3 | Developer | `--verbose`, `--version`, `--coverage`, `--cov-fail-under`, `--substrate`, `--config` | — |
 | C100 | `prodbox test integration teardown-recovery` | `prodbox test run teardown-recovery` | Replaced | 3 | Developer | `--verbose`, `--version`, `--coverage`, `--cov-fail-under`, `--substrate`, `--config` | — |
-| C101 | `prodbox test integration create-interrupted` | `prodbox test run create-interrupted` | Replaced | 5 | Developer | `--verbose`, `--version`, `--coverage`, `--cov-fail-under`, `--substrate`, `--config` | — |
 | C102 | `prodbox test integration certificate-scope` | `prodbox test run certificate-scope` | Replaced | 7 | Developer | `--verbose`, `--version`, `--coverage`, `--cov-fail-under`, `--substrate`, `--config` | — |
 | C103 | `prodbox test integration clean-room-handoff` | `prodbox test run clean-room-handoff` | Replaced | 10 | Developer | `--verbose`, `--version`, `--coverage`, `--cov-fail-under`, `--substrate`, `--config` | — |
 | C104 | `prodbox test integration cascade-qualification` | `prodbox test run delete-qualification` | Replaced | 8 | Developer | `--verbose`, `--version`, `--coverage`, `--cov-fail-under`, `--substrate`, `--config` | — |
 | C105 | `prodbox test integration cascade-qualification-receipt` | `prodbox test run delete-qualification-receipt` | Replaced | 8 | Developer | `--verbose`, `--version`, `--coverage`, `--cov-fail-under`, `--substrate`, `--config` | — |
-| C106 | `prodbox test integration aws-lifecycle-receipt` | `prodbox test run aws-lifecycle-receipt` | Replaced | 5 | Developer | `--verbose`, `--version`, `--coverage`, `--cov-fail-under`, `--substrate`, `--config` | — |
+| C106 | `prodbox test integration aws-lifecycle-receipt` | `prodbox test run aws-lifecycle-receipt` | Replaced | 8 | Developer | `--verbose`, `--version`, `--coverage`, `--cov-fail-under`, `--substrate`, `--config` | — |
 | C107 | `prodbox test integration aws-lifecycle` | `prodbox test run aws-lifecycle` | Replaced | 8 | Developer | `--verbose`, `--version`, `--coverage`, `--cov-fail-under`, `--substrate`, `--config` | — |
-| C108 | `prodbox test integration aws-lifecycle-canary` | `prodbox test run aws-lifecycle-canary` | Replaced | 5 | Developer | `--verbose`, `--version`, `--coverage`, `--cov-fail-under`, `--substrate`, `--config` | — |
 | C109 | `prodbox test integration ha-rke2-aws` | `prodbox test run gateway-ha` | Replaced | 9 | Developer | `--verbose`, `--version`, `--coverage`, `--cov-fail-under`, `--substrate`, `--config` | — |
 | C110 | `prodbox test integration lifecycle` | `prodbox test run lifecycle` | Replaced | 3 | Developer | `--verbose`, `--version`, `--coverage`, `--cov-fail-under`, `--substrate`, `--config` | — |
 | C111 | `prodbox test integration pulumi` | `prodbox test run pulumi` | Replaced | 9 | Developer | `--verbose`, `--version`, `--coverage`, `--cov-fail-under`, `--substrate`, `--config` | — |
@@ -179,7 +176,7 @@ Disposition `Preserved` retains capability with the common context/engine. `Repl
 | C154 | `prodbox control vault-status` | `prodbox control vault-status` | Preserved | 2 | Operator | `--verbose`, `--version`, `--config` | — |
 | C155 | `prodbox control broker-init` | `prodbox control broker-init` | Preserved | 2 | Operator | `--verbose`, `--version`, `--config` | — |
 | C156 | `prodbox control broker-unseal` | `prodbox control broker-unseal` | Preserved | 2 | Operator | `--verbose`, `--version`, `--config` | — |
-| C161 | `prodbox delete` | `prodbox delete` | Preserved | 3 | Operator | `--verbose`, `--version`, `--config`, `--yes` | — |
+| C161 | `prodbox delete` | `prodbox delete` | Preserved | 3 | Operator | `--verbose`, `--version`, `--config`, `--yes` | `--yes` |
 | C160 | `prodbox control authority-deploy` | `prodbox control authority-deploy` | Preserved | 3 | Operator | `--verbose`, `--version`, `--config` | — |
 | C159 | `prodbox control lifecycle-status` | `prodbox control lifecycle-status` | Preserved | 3 | Operator | `--verbose`, `--version`, `--config` | — |
 | C157 | `prodbox control broker-baseline` | `prodbox control broker-baseline` | Preserved | 2 | Operator | `--verbose`, `--version`, `--config` | — |
@@ -208,11 +205,25 @@ Disposition `Preserved` retains capability with the common context/engine. `Repl
 | C184 | `prodbox control authority-backup-deploy` | `prodbox control authority-backup-deploy` | Preserved | 4 | Operator | `--verbose`, `--version`, `--config` | — |
 | C185 | `prodbox admin aws credentials reconcile` | `prodbox admin aws credentials reconcile` | Preserved | 4 | Maintenance | `--verbose`, `--version`, `--config` | — |
 | C186 | `prodbox admin aws credentials revoke` | `prodbox admin aws credentials revoke` | Preserved | 4 | Maintenance | `--verbose`, `--version`, `--config` | — |
-| C187 | `prodbox admin aws credentials privileges` | `prodbox admin aws credentials privileges` | Preserved | 4 | Maintenance | `--verbose`, `--version`, `--config` | — |
+| C187 | `prodbox admin aws credentials privileges` | `prodbox admin aws credentials privileges [--exercise]` | Preserved | 4 | Maintenance | `--verbose`, `--version`, `--config`, `--exercise` | — |
+| C188 | `prodbox admin aws stack storage-canary status` | `prodbox admin aws stack storage-canary status` | Preserved | 5 | Maintenance | `--verbose`, `--version`, `--config` | — |
+| C189 | `prodbox admin aws stack storage-canary reconcile` | `prodbox admin aws stack storage-canary reconcile` | Preserved | 5 | Maintenance | `--verbose`, `--version`, `--config` | — |
+| C190 | `prodbox admin aws stack storage-canary delete` | `prodbox admin aws stack storage-canary delete` | Preserved | 5 | Maintenance | `--verbose`, `--version`, `--config`, `--yes` | `--yes` |
+| C191 | `prodbox admin aws recovery plan storage-canary` | `prodbox admin aws recovery plan storage-canary` | Preserved | 5 | Maintenance | `--verbose`, `--version`, `--config` | — |
+| C192 | `prodbox admin aws recovery apply storage-canary` | `prodbox admin aws recovery apply storage-canary` | Preserved | 5 | Maintenance | `--verbose`, `--version`, `--config`, `--yes`, `--plan-digest` | `--yes`, `--plan-digest` |
+| C193 | `prodbox admin aws quotas status` | `prodbox admin aws quotas status` | Preserved | 5 | Maintenance | `--verbose`, `--version`, `--config` | — |
+| C194 | `prodbox services list` | `prodbox services list` | Preserved | 6 | Operator | `--verbose`, `--version`, `--config` | — |
+| C195 | `prodbox services status` | `prodbox services status` | Preserved | 6 | Operator | `--verbose`, `--version`, `--config` | — |
+| C196 | `prodbox services logs` | `prodbox services logs COMPONENT` | Preserved | 6 | Operator | `--verbose`, `--version`, `--tail`, `--config` | — |
+| C197 | `prodbox reconcile` | `prodbox reconcile --target local` | Preserved | 6 | Operator | `--verbose`, `--version`, `--config`, `--target` | `--target` |
+| C198 | `prodbox admin services delete` | `prodbox admin services delete COMPONENT --yes` | Preserved | 6 | Maintenance | `--verbose`, `--version`, `--config`, `--yes` | `--yes` |
+| C199 | `prodbox dev config gateway` | `prodbox dev config gateway OUTPUT_PATH` | Preserved | 6 | Developer | `--verbose`, `--version`, `--config`, `--node-id` | — |
+| C200 | `prodbox admin services restart` | `prodbox admin services restart registry [--operation-id ID]` | Preserved | 6 | Maintenance | `--verbose`, `--version`, `--config`, `--operation-id` | — |
+| C201 | `prodbox admin services reconcile` | `prodbox admin services reconcile` | Preserved | 6 | Maintenance | `--verbose`, `--version`, `--config` | — |
 
 ## Option disposition
 
-This list accounts for every distinct baseline long option; the leaf table records all 554 occurrences. Phase 0 tests names, requiredness, short aliases and parser scope against source. A shared spelling such as `--config`, `--target` or `--json` may have internal and public meanings; do not conflate their types. Positional and flag input validation remains fail-closed.
+This list accounts for each long option and the leaf table records each occurrence. Phase 0 tests names, requiredness, short aliases and parser scope against source. A shared spelling such as `--config`, `--target` or `--json` may have internal and public meanings. Positional and flag input validation remains fail-closed.
 
 | Baseline option | Short alias | Target policy |
 |---|---|---|
@@ -231,8 +242,10 @@ This list accounts for every distinct baseline long option; the leaf table recor
 | `--coverage` | — | Preserve as a test diagnostic, not real-effect proof. |
 | `--deadline-micros` | — | Internalize with authenticated worker/controller launch; preserve exact immutable binding and validation, never an ordinary operator permission shortcut. |
 | `--delete` | — | Preserve explicit full user removal versus disable under `users revoke`; unrelated to AWS deletion scope. |
+| `--desired` | — | Select the bounded desired S3 bucket count for the closed, Authority-attested quota action. |
 | `--dry-run` | — | Map public mutation preview to `plan` over the same request/planner. Internal bounded plan support may remain explicit; no hidden effects. |
 | `--emit-readonly-script` | — | Preserve read-only provider diagnostics with their declared field; never emit a mutating fallback script. |
+| `--exercise` | — | Run the fixed allow/deny AWS reads through the selected deployment's Lifecycle Authority and Provider Worker in Phase 4. |
 | `--finish-ns` | — | Internalize with authenticated worker/controller launch; preserve exact immutable binding and validation, never an ordinary operator permission shortcut. |
 | `--force` | — | Preserve overwrite only for authored test-plan generation; never force infrastructure or retained-state reset. |
 | `--generation` | — | Bind scoped Vault maintenance to the explicitly confirmed original storage generation. |
@@ -259,6 +272,7 @@ This list accounts for every distinct baseline long option; the leaf table recor
 | `--pod-uid-file` | — | Internalize with authenticated worker/controller launch; preserve exact immutable binding and validation, never an ordinary operator permission shortcut. |
 | `--port` | — | Preserve explicit maintenance port selection validated against the kind publication plan. |
 | `--receipt` | — | Replace monolithic nuke export with local terminal operation evidence; migration may retain exact old receipt inputs until Phase 10. |
+| `--registry-host-port` | — | Reserve a separate loopback port for the selected version 4 kind registry. HTTP and HTTPS ingress keep separate host and node ports. |
 | `--record-profile` | — | Preserve explicit measured-profile evidence; measurements do not silently certify arbitrary budgets. |
 | `--request` | — | Internalize with authenticated worker/controller launch; preserve exact immutable binding and validation, never an ordinary operator permission shortcut. |
 | `--request-digest` | — | Internalize with authenticated worker/controller launch; preserve exact immutable binding and validation, never an ordinary operator permission shortcut. |
@@ -273,7 +287,6 @@ This list accounts for every distinct baseline long option; the leaf table recor
 | `--tail` | — | Preserve bounded per-container logs on the selected target. |
 | `--target` | — | Internal worker target remains exact signed identity; public target selection uses explicit local/aws context and does not accept a worker permit. |
 | `--target-agent-identity` | — | Internalize with authenticated worker/controller launch; preserve exact immutable binding and validation, never an ordinary operator permission shortcut. |
-| `--tier` | — | Preserve read-only policy description/selection; runtime mutation permission is derived from registered intent, not an operator-selected broad tier. |
 | `--timeout` | `-t` | Preserve bounded diagnostics; cumulative operation deadline remains authoritative. |
 | `--tree` | — | Preserve command-tree introspection; internal entries require explicit inclusion. |
 | `--verbose` | `-v` | Preserve diagnostics with redaction; ordinary output remains operator vocabulary. |
@@ -325,13 +338,27 @@ mutation-campaign records and reports the actual scope of that read.
 1. Phase 3 adds retirement of a registered disposable test root through the
 selected context, including exact control read-back and retained receipts.
 
+C093 moved from `test integration aws-iam` to
+`test run aws-iam` in Phase 4. The new route requires an explicit freshly
+configured test identity and validates through the real Provisioner and
+ordinary deletion. The aggregate retains its internal IAM validation.
+
+C101 moved from `test integration create-interrupted` to the read-only
+frozen regression `test run create-interrupted`. C108 moved from
+`test integration aws-lifecycle-canary` to the S3 scenario
+`test run aws-lifecycle-canary`. Both use the registered C087 command.
+
 Target `reconcile --target aws` means the EKS application projection and closes in Phase 8; the cheap Phase 5 S3 resource uses the separately named `admin aws stack storage-canary` / test family without pretending EKS exists. The ordinary root `delete` handles all families admitted so far, starting with credential-family resources in Phase 4.
 
 ## Pulumi and legacy compute assertion split
 
 The old `test integration pulumi` is a live inventory assembly over `aws-test` (three EC2/RKE2 machines), not the cheap S3 canary. Its final named `test run pulumi` aggregation is owned by Phase 9: retain encrypted-backend/checkpoint/provider laws as Phase 5 cases, rebind HA assertions to supported kind/EKS in Phase 9, and retain only exact original-stack cleanup/import checks in Phase 10. Phase 5 does not run that old assembly against nonexistent EC2 and call it preserved. No new S3 deployment reuses the old compute identity.
 
-`aws policy`'s final public maintenance command/registry acceptance is owned by Phase 5. Phase 4 separately proves the actual generated credential's least-privilege policy and denied actions; that proof does not depend on the later human policy-rendering/quota command.
+C002, C005 and C006 replace `aws policy` and `aws quotas check/request`
+with explicit-scope admin commands. Policy inspection reads the actual
+installed Provider policies and quota reconciliation derives the exact
+allowed action from the retained request. The former unscoped `--tier`
+argument is retired for these commands.
 
 ## Closure
 

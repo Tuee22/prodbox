@@ -16,7 +16,7 @@ Scoped maintenance
 Attested exceptional-action worker
 .TP
 \fBaws\fR
-AWS IAM and quota management
+Legacy AWS stack maintenance
 .TP
 \fBbootstrap-broker\fR
 Pre-Vault Bootstrap Broker operations
@@ -53,6 +53,9 @@ Local control environment
 .TP
 \fBdelete\fR
 Delete the selected deployment's cloud-owned resources and keep the local plane
+.TP
+\fBreconcile\fR
+Reconcile the applications selected for the local deployment
 .TP
 \fBstatus\fR
 Observe local control and current lifecycle admission
@@ -95,6 +98,9 @@ Run the pinned operation-owned RPC birth controller
 .TP
 \fBnuke\fR
 Total teardown of every prodbox-owned AWS resource (operator-only)
+.TP
+\fBservices\fR
+Inspect platform components
 .TP
 \fBtest\fR
 Named test suites

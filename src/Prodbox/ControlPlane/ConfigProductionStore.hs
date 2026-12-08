@@ -5,11 +5,16 @@
 -- read-back from both failure domains.
 module Prodbox.ControlPlane.ConfigProductionStore
   ( productionConfigBlobStore
+  , productionLocalConfigBlobStore
   )
 where
 
 import Data.ByteString qualified as ByteString
 import Data.Text qualified as Text
+import Prodbox.ControlPlane.AdmissionJournalMirror
+  ( observeLocalConfigCiphertext
+  , retainLocalConfigCiphertext
+  )
 import Prodbox.ControlPlane.AuthorityBackupEndpoint
   ( authorityBackupCiphertextBytes
   , authorityBackupDigestText
@@ -90,6 +95,37 @@ productionConfigBlobStore primaryStore backupClient =
             | ByteString.null plaintext ->
                 ConfigBlobCorrupt "decrypted config payload is empty"
             | otherwise -> ConfigBlobCurrent plaintext
+
+productionLocalConfigBlobStore
+  :: InClusterAuthorityStore -> FilePath -> ConfigBlobStore IO
+productionLocalConfigBlobStore primaryStore custody =
+  ConfigBlobStore
+    { replicateConfigBlob = publish
+    , observeConfigBlob = observe
+    }
+ where
+  publish digest canonical = do
+    primary <- publishPrimaryConfigBlob primaryStore digest canonical
+    case primary of
+      Left failure -> pure (Left failure)
+      Right blob -> do
+        let reference = primaryConfigReference blob
+        replicated <- retainLocalConfigCiphertext custody reference (primaryConfigCiphertext blob)
+        pure (reference <$ replicated)
+  observe digest reference = do
+    primary <- observePrimaryConfigBlob primaryStore digest reference
+    case primary of
+      PrimaryConfigMissing -> pure ConfigBlobMissing
+      PrimaryConfigCorrupt failure -> pure (ConfigBlobCorrupt failure)
+      PrimaryConfigUnobservable failure -> pure (ConfigBlobUnobservable failure)
+      PrimaryConfigCurrent plaintext blob -> do
+        independent <- observeLocalConfigCiphertext custody reference
+        pure $ case independent of
+          Left failure -> ConfigBlobUnobservable failure
+          Right Nothing -> ConfigBlobCorrupt "the local config ciphertext replica is missing"
+          Right (Just ciphertext)
+            | ciphertext == primaryConfigCiphertext blob -> ConfigBlobCurrent plaintext
+            | otherwise -> ConfigBlobCorrupt "local config ciphertext differs from the primary"
 
 referenceText :: ConfigReference -> Text.Text
 referenceText (ConfigReference value) = value

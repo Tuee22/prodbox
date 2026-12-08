@@ -65,6 +65,7 @@ backupIntegritySuite = describe "backup content integrity" $ do
               , draftHttpNodePort = 30080
               , draftHttpsHostPort = 28443
               , draftHttpsNodePort = 30443
+              , draftRegistryHostPort = Nothing
               , draftListenAddress = "127.0.0.1"
               , draftNodePath = "artifacts/node.tar"
               , draftNodeDigest = digest

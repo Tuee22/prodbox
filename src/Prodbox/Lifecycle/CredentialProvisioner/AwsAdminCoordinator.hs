@@ -14,7 +14,7 @@ module Prodbox.Lifecycle.CredentialProvisioner.AwsAdminCoordinator
 where
 
 import Control.Exception
-  ( AsyncException
+  ( SomeAsyncException
   , SomeException
   , fromException
   , mask
@@ -171,7 +171,21 @@ coordinateAwsAdminProvisioning client kubernetes credentials requestedIntent = d
           heartbeatResult <- acquireAwsAdminJobHeartbeat kubernetes
           case heartbeatResult of
             Left detail -> pure (Left (AwsAdminCoordinatorHeartbeatUnavailable detail))
-            Right heartbeat -> coordinatePrepared heartbeat prepared
+            Right heartbeat -> do
+              first' <- coordinatePrepared heartbeat prepared
+              case first' of
+                -- A Job left by an interrupted attempt under the same deterministic
+                -- name cannot be adopted (its per-attempt annotations differ), and
+                -- 'coordinatePrepared' has by now retired it; only then is the attempt
+                -- repeated, once, with a fresh heartbeat. Any other failure, and a
+                -- failure of the cleanup itself, is returned unchanged.
+                Left (AwsAdminCoordinatorCreateFailed detail)
+                  | leftoverJobRefusal detail -> do
+                      again <- acquireAwsAdminJobHeartbeat kubernetes
+                      case again of
+                        Left detail' -> pure (Left (AwsAdminCoordinatorHeartbeatUnavailable detail'))
+                        Right heartbeat' -> coordinatePrepared heartbeat' prepared
+                other -> pure other
  where
   operationId =
     operatorMaterialOperationIdText
@@ -339,7 +353,7 @@ tryAny :: IO value -> IO (Either SomeException value)
 tryAny = try
 
 isAsyncException :: SomeException -> Bool
-isAsyncException exception = case fromException exception :: Maybe AsyncException of
+isAsyncException exception = case fromException exception :: Maybe SomeAsyncException of
   Just _ -> True
   Nothing -> False
 
@@ -350,3 +364,10 @@ leftoverAttemptRefusal detail =
   any
     (`Text.isInfixOf` detail)
     ["AwsAdminAuthorizedRecoveryJobPresent", "AwsAdminAuthorizedRecoveryPodPresent"]
+
+-- | The signature of an existing Job that this attempt cannot adopt: the create
+-- found one under the deterministic name and observing it refused its identity or
+-- per-attempt annotations. The text is the typed observation error's own.
+leftoverJobRefusal :: Text -> Bool
+leftoverJobRefusal =
+  Text.isInfixOf "Job identity or annotations drifted"

@@ -1,9 +1,6 @@
 {{- /*
-Sprint 3.18: Keycloak realm-import secrets are environment placeholders.
-The Pod's Vault init container materializes those environment variables from
-Vault KV before Keycloak starts; a sealed/unreachable Vault or missing field
-therefore fails startup closed instead of falling back to Helm `lookup` or
-values.yaml plaintext.
+Keycloak 26.0.0 resolves the Vault-supplied environment placeholders on
+startup through the directory importer for <realm>-realm.json files.
 */}}
 apiVersion: v1
 kind: ConfigMap
@@ -12,7 +9,7 @@ metadata:
   labels:
     {{- include "keycloak.labels" . | nindent 4 }}
 data:
-  realm.json: |
+  {{ printf "%s-realm.json" .Values.keycloak.realmName | quote }}: |
     {
       "realm": {{ .Values.keycloak.realmName | quote }},
       "enabled": true,

@@ -17,6 +17,8 @@ Claude Code may run `chmod 600` on `test-secrets.dhall` as required so the fixtu
 
 Complete phase-owned disposable test cleanup without asking for routine approval. Use the supported recovery path first. The standing fallback authorization covers exact local test leftovers with proved ownership and settlement, including earlier failed runs. Preserve the failed evidence, record the hand action and independently verify its postcondition. AWS mutations stay on the prodbox surface. Follow the scope and safeguards in [AGENTS.md → Autonomous test cleanup](AGENTS.md#autonomous-test-cleanup).
 
+Agents may run Docker prune at any time without asking for approval (operator decision 2026-12-07). Select the development daemon and scope the prune to disposable resources, keeping retained data, recovery images, and other projects' resources safe. Record the command and disk space before and after. [Docker cleanup scope](AGENTS.md#autonomous-test-cleanup)
+
 | Need | Canonical owner |
 |---|---|
 | Agent rules, live validation, security and Git restrictions | [AGENTS.md](AGENTS.md) |

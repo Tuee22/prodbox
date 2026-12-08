@@ -23,7 +23,13 @@ module Prodbox.Lifecycle.CredentialProvisioner.AwsAdminWorker
 where
 
 import Control.Concurrent (threadDelay)
-import Control.Exception (IOException, displayException, try)
+import Control.Exception
+  ( AsyncException (ThreadKilled)
+  , IOException
+  , displayException
+  , throwIO
+  , try
+  )
 import Control.Monad (void)
 import Crypto.Hash.SHA256 qualified as SHA256
 import Data.Bifunctor (first)
@@ -40,6 +46,7 @@ import Numeric (showHex)
 import Numeric.Natural (Natural)
 import Prodbox.CLI.Output (writeDiagnosticLine)
 import Prodbox.Capacity.RetainedMaterialDeliveryBudget qualified as RetainedMaterialDeliveryBudget
+import Prodbox.Config.DeploymentScope (isFreshTestKindName)
 import Prodbox.ControlPlane.AuthenticatedTransport
   ( AuthenticatedClientTransport
   , mkAuthenticatedClientTransport
@@ -137,7 +144,7 @@ import Prodbox.Lifecycle.Authority.RetainedMaterial
   , SRetainedMaterialSchema (SRetainedSesSmtpMaterial)
   )
 import Prodbox.Lifecycle.CredentialProvisioner.AwsAdminExecution
-  ( AwsAdminDeliveryBoundary
+  ( AwsAdminDeliveryBoundary (internalObserveCredentialTarget)
   , AwsAdminWorkerActionProgress (..)
   , AwsAdminWorkerExecutionCause (AwsAdminWorkerExecutionUnclassified)
   , AwsAdminWorkerReceipt
@@ -161,18 +168,19 @@ import Prodbox.Lifecycle.CredentialProvisioner.AwsAdminPermit
   , awsAdminJobPodUid
   , awsAdminJobServiceAccount
   , awsAdminJobServiceAccountUid
+  , awsAdminPermitIntentAction
   , awsAdminPermitIntentAuthorityEndpoint
   , awsAdminPermitIntentAuthorityScope
+  , awsAdminPermitIntentCredentialClass
   , awsAdminPermitIntentDeadline
   , awsAdminPermitIntentGeneration
-  , awsAdminPermitIntentIamParameters
+  , awsAdminPermitIntentIamProgram
   , awsAdminPermitIntentImageDigest
   , awsAdminPermitIntentKind
   , awsAdminPermitIntentOperationId
   , awsAdminPermitIntentPermitId
   , awsAdminPermitIntentPreparedTarget
   , awsAdminPermitIntentRequestDigest
-  , credentialIamParametersProgram
   , encodeSignedAwsAdminPermit
   , signedAwsAdminPermitBinding
   , signedAwsAdminPermitIntent
@@ -188,7 +196,9 @@ import Prodbox.Lifecycle.CredentialProvisioner.AwsAdminWorkerProtocol
   , withAwsAdminWorkerIngress
   )
 import Prodbox.Lifecycle.CredentialProvisioner.OperatorMaterial
-  ( operatorMaterialOperationIdText
+  ( AwsCredentialClass (LifecycleProviderCredential)
+  , OperatorMaterialAction (InstallOperatorMaterial)
+  , operatorMaterialOperationIdText
   , operatorMaterialPermitIdText
   )
 import Prodbox.Lifecycle.CredentialProvisioner.PreparedTarget
@@ -197,6 +207,7 @@ import Prodbox.Lifecycle.CredentialProvisioner.PreparedTarget
   )
 import Prodbox.Lifecycle.CredentialProvisioner.ProductionIam
   ( openProductionIamSession
+  , verifyProductionIamSessionAccount
   )
 import Prodbox.Lifecycle.Decommission.AuthorityExport
   ( AuthorityManifestSigner (readAuthorityManifestPublicKey)
@@ -245,6 +256,8 @@ data AwsAdminWorkerMode
   = AwsAdminNormalMode
   | AwsAdminGenesisBackupMode
   | AwsAdminBackupRepairMode
+  | AwsAdminBackupRetirementMode
+  | AwsAdminInterruptBeforeTargetTestMode
   deriving stock (Eq, Show)
 
 awsAdminWorkerModeToken :: AwsAdminWorkerMode -> Text
@@ -252,6 +265,8 @@ awsAdminWorkerModeToken mode = case mode of
   AwsAdminNormalMode -> "normal"
   AwsAdminGenesisBackupMode -> "genesis-backup"
   AwsAdminBackupRepairMode -> "backup-repair"
+  AwsAdminBackupRetirementMode -> "backup-retirement"
+  AwsAdminInterruptBeforeTargetTestMode -> "phase-04-interrupt-before-target"
 
 data AwsAdminWorkerOptions = AwsAdminWorkerOptions
   { awsAdminWorkerExpectedMode :: !AwsAdminWorkerMode
@@ -418,6 +433,11 @@ permitModeMatches mode permit = case (mode, awsAdminPermitIntentKind intent) of
   (AwsAdminGenesisBackupMode, GenesisBackupKind _) -> True
   (AwsAdminGenesisBackupMode, CleanupRecoveryKind (GenesisBackupCleanupProgram _) _) -> True
   (AwsAdminBackupRepairMode, BackupRepairFrozenKind _) -> True
+  (AwsAdminBackupRetirementMode, BackupRetirementKind _) -> True
+  (AwsAdminInterruptBeforeTargetTestMode, NormalOperatorMaterialKind) ->
+    isFreshTestKindName (Text.unpack (awsAdminPermitIntentAuthorityScope intent))
+      && awsAdminPermitIntentCredentialClass intent == LifecycleProviderCredential
+      && awsAdminPermitIntentAction intent == InstallOperatorMaterial
   _ -> False
  where
   intent = signedAwsAdminPermitIntent permit
@@ -449,38 +469,49 @@ executeAuthenticated resolveDelivery options session now permit credentials = do
           now
           permit of
           Left _ -> pure (Left AwsAdminWorkerPermitRejected)
-          Right () -> case credentialIamParametersProgram
-            (awsAdminPermitIntentIamParameters (signedAwsAdminPermitIntent permit)) of
+          Right () -> case awsAdminPermitIntentIamProgram (signedAwsAdminPermitIntent permit) of
             Left _ -> pure (Left AwsAdminWorkerIamProgramInvalid)
             Right program -> case openProductionIamSession program credentials of
               Left _ -> pure (Left AwsAdminWorkerIamSessionUnavailable)
               Right iamSession -> do
-                tokenResult <- sessionToken session
-                deliveryResult <- resolveDelivery session now permit options
-                case (tokenResult, deliveryResult) of
-                  (Left _, _) -> pure (Left AwsAdminWorkerVaultLoginUnavailable)
-                  (_, Left err) -> pure (Left err)
-                  (Right token, Right delivery) -> do
-                    executed <-
-                      executeAwsAdminPermit
-                        ( vaultAwsAdminExecutionJournalBoundary
-                            (sessionAddress session)
-                            token
-                            permit
-                        )
-                        (productionAwsAdminIamBoundary iamSession)
-                        ( productionRetainedCustodyAwsAdminDelivery
-                            session
-                            now
-                            (resolvedAwsAdminRetainedDelivery delivery)
-                            (resolvedAwsAdminDirectDelivery delivery)
-                        )
-                        permit
-                    pure
-                      ( first
-                          (AwsAdminWorkerExecutionFailed . classifyAwsAdminExecutionError)
-                          executed
-                      )
+                accountMatches <- verifyProductionIamSessionAccount iamSession
+                if accountMatches
+                  then executeWithIam iamSession
+                  else pure (Left AwsAdminWorkerIamSessionUnavailable)
+ where
+  executeWithIam iamSession = do
+    tokenResult <- sessionToken session
+    deliveryResult <- resolveDelivery session now permit options
+    case (tokenResult, deliveryResult) of
+      (Left _, _) -> pure (Left AwsAdminWorkerVaultLoginUnavailable)
+      (_, Left err) -> pure (Left err)
+      (Right token, Right delivery) -> do
+        executed <-
+          executeAwsAdminPermit
+            ( vaultAwsAdminExecutionJournalBoundary
+                (sessionAddress session)
+                token
+                permit
+            )
+            (productionAwsAdminIamBoundary iamSession)
+            (operationDelivery delivery)
+            permit
+        pure (first (AwsAdminWorkerExecutionFailed . classifyAwsAdminExecutionError) executed)
+
+  operationDelivery delivery =
+    case awsAdminWorkerExpectedMode options of
+      AwsAdminInterruptBeforeTargetTestMode ->
+        -- The first Target read follows the confirmed CreateAccessKey and its
+        -- committed journal update. Use normal worker cancellation and cleanup.
+        boundary {internalObserveCredentialTarget = \_ _ -> throwIO ThreadKilled}
+      _ -> boundary
+   where
+    boundary =
+      productionRetainedCustodyAwsAdminDelivery
+        session
+        now
+        (resolvedAwsAdminRetainedDelivery delivery)
+        (resolvedAwsAdminDirectDelivery delivery)
 
 -- | Revoke response is provisional; the exact accessor and correlated role
 -- inventory must both reach stable absence before a receipt can escape.

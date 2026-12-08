@@ -18,8 +18,10 @@ module Prodbox.ControlPlane.AwsAdminProvisionerEndpoint
   , AwsAdminProvisionerResponse (..)
   , AwsAdminAuthorityRepositoryResolver
   , AwsAdminProviderCredentialBoundary (..)
+  , AwsAdminBackupRetirementBoundary (..)
   , awsAdminProvisionerAuthenticatedHandler
   , challengeFor
+  , bindingFromObservation
   , awsAdminProvisionerMaximumBytes
   , awsAdminProvisionerResponseMaximumBytes
   )
@@ -60,6 +62,7 @@ import Prodbox.ControlPlane.Route
   )
 import Prodbox.ControlPlane.TargetMaterialRegistry (TargetSecretId)
 import Prodbox.Http.ReplyStatus (ReplyStatus (..))
+import Prodbox.Lifecycle.Authority.BackupRetirement (BackupRetirementProgress)
 import Prodbox.Lifecycle.Authority.ProviderAdmissionEpoch (ProviderCredentialRecoveryView)
 import Prodbox.Lifecycle.CredentialProvisioner.AwsAdminAuthority
   ( AwsAdminAttestedRecoveryProof
@@ -83,12 +86,14 @@ import Prodbox.Lifecycle.CredentialProvisioner.AwsAdminAuthority
   , prepareAwsAdminAuthorityRenewal
   )
 import Prodbox.Lifecycle.CredentialProvisioner.AwsAdminExecution
-  ( decodeAwsAdminWorkerReceipt
+  ( AwsAdminWorkerReceipt
+  , decodeAwsAdminWorkerReceipt
   , encodeAwsAdminWorkerReceipt
   )
 import Prodbox.Lifecycle.CredentialProvisioner.AwsAdminPermit
   ( AwsAdminJobBinding
   , AwsAdminPermitIntent
+  , AwsAdminPermitKind (BackupRetirementKind)
   , SignedAwsAdminPermit
   , awsAdminJobNameForPermit
   , awsAdminPermitIntentAuthorityEndpoint
@@ -96,6 +101,7 @@ import Prodbox.Lifecycle.CredentialProvisioner.AwsAdminPermit
   , awsAdminPermitIntentDeadline
   , awsAdminPermitIntentGeneration
   , awsAdminPermitIntentImageDigest
+  , awsAdminPermitIntentKind
   , awsAdminPermitIntentOperationId
   , awsAdminPermitIntentPermitId
   , awsAdminPermitIntentPreparedTarget
@@ -141,6 +147,9 @@ data AwsAdminProvisionerRequest
   | ObserveAwsAdminProviderCredentialRecovery
   | ObserveAwsAdminFirstReconcileRecovery
   | SettleAwsAdminFirstReconcileRecovery
+  | AdmitAwsAdminBackupRetirement
+  | ConfirmAwsAdminBackupWriterSettlement
+  | AdmitAwsAdminLegacyBackupRetirement !Text !(Maybe Text)
   deriving stock (Eq, Show, Generic)
   deriving anyclass (Serialise)
 
@@ -227,6 +236,7 @@ data AwsAdminProvisionerResponse
   | AwsAdminProviderCredentialRecoveryObserved !ProviderCredentialRecoveryView
   | AwsAdminFirstReconcileRecoveryObserved !Bool
   | AwsAdminFirstReconcileRecoverySettled
+  | AwsAdminBackupRetirementObserved !BackupRetirementProgress
   deriving stock (Eq, Show, Generic)
   deriving anyclass (Serialise)
 
@@ -244,6 +254,18 @@ data AwsAdminProviderCredentialBoundary m = AwsAdminProviderCredentialBoundary
   , confirmAwsAdminProviderCredentialServing :: m (Either Text ())
   }
 
+data AwsAdminBackupRetirementBoundary m = AwsAdminBackupRetirementBoundary
+  { admitAwsAdminBackupRetirement :: m (Either Text BackupRetirementProgress)
+  , admitAwsAdminLegacyBackupRetirement
+      :: Text -> Maybe Text -> m (Either Text BackupRetirementProgress)
+  , confirmAwsAdminBackupWriterSettlement :: m (Either Text BackupRetirementProgress)
+  , validateAwsAdminBackupRetirement :: AwsAdminPermitIntent -> m (Either Text ())
+  , settleAwsAdminBackupRetirement
+      :: SignedAwsAdminPermit
+      -> AwsAdminWorkerReceipt
+      -> m (Either Text ())
+  }
+
 awsAdminProvisionerMaximumBytes :: Int
 awsAdminProvisionerMaximumBytes = 256 * 1024
 
@@ -258,6 +280,7 @@ awsAdminProvisionerAuthenticatedHandler
   -> AwsAdminAuthorityRepositoryResolver m revision
   -> AwsAdminPreparedTargetLifecycle m
   -> AwsAdminProviderCredentialBoundary m
+  -> AwsAdminBackupRetirementBoundary m
   -> AuthorityManifestSigner m
   -> AuthenticatedRoleHandler m
   -> AuthenticatedRoleHandler m
@@ -268,6 +291,7 @@ awsAdminProvisionerAuthenticatedHandler
   resolveRepository
   targetLifecycle
   providerCredential
+  backupRetirement
   signer
   fallback =
     AuthenticatedRoleHandler
@@ -294,7 +318,7 @@ awsAdminProvisionerAuthenticatedHandler
         case decodeAwsAdminPermitIntent intentBytes of
           Left _ -> pure (refused "intent-codec-rejected")
           Right draft ->
-            withIntentRepository draft (prepareRequest draft)
+            withRetirementValidation draft (withIntentRepository draft (prepareRequest draft))
       AttestAwsAdminProvisioning operationId observation ->
         withOperationRepository operationId $ \repository -> do
           current <- observeAwsAdminAuthority repository
@@ -318,7 +342,7 @@ awsAdminProvisionerAuthenticatedHandler
           current <- observeAwsAdminAuthority repository
           case current >>= intentForOperation operationId of
             Left err -> pure (responseForError err)
-            Right intent -> do
+            Right intent -> withRetirementValidation intent $ do
               -- Read immediately before Transit signing. The value is never
               -- captured across Job polling and cannot extend the deadline.
               nowResult <- observeNow
@@ -351,6 +375,12 @@ awsAdminProvisionerAuthenticatedHandler
             Right state -> case observationFor operationId state of
               Left detail -> refused detail
               Right metadata -> AwsAdminProvisioningObserved metadata
+      AdmitAwsAdminBackupRetirement ->
+        backupProgress <$> admitAwsAdminBackupRetirement backupRetirement
+      AdmitAwsAdminLegacyBackupRetirement account user ->
+        backupProgress <$> admitAwsAdminLegacyBackupRetirement backupRetirement account user
+      ConfirmAwsAdminBackupWriterSettlement ->
+        backupProgress <$> confirmAwsAdminBackupWriterSettlement backupRetirement
       ObserveAwsAdminFirstReconcile -> do
         observed <- observeAwsAdminFirstReconcileContinuation targetLifecycle
         pure $ case observed of
@@ -392,6 +422,15 @@ awsAdminProvisionerAuthenticatedHandler
       (Right state, AwsAdminAuthorityRepositoryStateRejected AwsAdminAuthorityTransitionRefused) ->
         refused ("state-transition-rejected/attest-found-" <> authorityStatePhaseText state)
       _ -> responseForError err
+
+    backupProgress = either (unavailable . ("backup-retirement/" <>)) AwsAdminBackupRetirementObserved
+
+    withRetirementValidation intent action =
+      case awsAdminPermitIntentKind intent of
+        BackupRetirementKind _ -> do
+          validated <- validateAwsAdminBackupRetirement backupRetirement intent
+          either (pure . refused . ("backup-retirement/" <>)) (const action) validated
+        _ -> action
 
     withIntentRepository intent action =
       withOperationRepository (operationIdForIntent intent) action
@@ -551,7 +590,7 @@ awsAdminProvisionerAuthenticatedHandler
                 case recorded of
                   Left response -> pure response
                   Right _ -> do
-                    settled <- settleAwsAdminProviderCredential providerCredential (signedAwsAdminPermitIntent permit)
+                    settled <- settleProvisioning permit receipt
                     pure $ case settled of
                       Left detail -> unavailable ("provider-credential/settle/" <> detail)
                       Right () -> AwsAdminProvisioningCompleted (encodeAwsAdminWorkerReceipt receipt)
@@ -584,7 +623,12 @@ awsAdminProvisionerAuthenticatedHandler
       journaled <- commitAwsAdminFirstReconcileReceipt targetLifecycle permit receipt
       case journaled of
         Left _ -> pure (Left "first-reconcile-journal-unavailable")
-        Right () -> settleAwsAdminProviderCredential providerCredential (signedAwsAdminPermitIntent permit)
+        Right () -> settleProvisioning permit receipt
+
+    settleProvisioning permit receipt =
+      case awsAdminPermitIntentKind (signedAwsAdminPermitIntent permit) of
+        BackupRetirementKind _ -> settleAwsAdminBackupRetirement backupRetirement permit receipt
+        _ -> settleAwsAdminProviderCredential providerCredential (signedAwsAdminPermitIntent permit)
 
     observeSettled operationId state = do
       settled <- settleCompletedState state
@@ -606,14 +650,22 @@ awsAdminProvisionerAuthenticatedHandler
       _ -> pure (Right state)
 
     commitCompletionRecord repository permit receipt = do
-      result <- completeAwsAdminAuthority repository permit receipt
-      case result of
-        Left cause -> pure (Left (responseForError cause))
-        Right state -> do
-          journaled <- commitAwsAdminFirstReconcileReceipt targetLifecycle permit receipt
-          pure $ case journaled of
-            Left _ -> Left (unavailable "first-reconcile-journal-unavailable")
-            Right () -> Right state
+      verified <- case awsAdminPermitIntentKind (signedAwsAdminPermitIntent permit) of
+        BackupRetirementKind _ -> do
+          observed <- observeAwsAdminCompletedWorkerReceipt targetLifecycle permit
+          pure (observed == Right (Just receipt))
+        _ -> pure True
+      if verified
+        then do
+          result <- completeAwsAdminAuthority repository permit receipt
+          case result of
+            Left cause -> pure (Left (responseForError cause))
+            Right state -> do
+              journaled <- commitAwsAdminFirstReconcileReceipt targetLifecycle permit receipt
+              pure $ case journaled of
+                Left _ -> Left (unavailable "first-reconcile-journal-unavailable")
+                Right () -> Right state
+        else pure (Left (unavailable "backup-retirement/worker-journal-unconfirmed"))
 
 outboxRenewal
   :: AwsAdminPreparationTransition
@@ -796,6 +848,7 @@ responseStatus response = case response of
   AwsAdminProviderCredentialRecoveryObserved _ -> ReplyOk
   AwsAdminFirstReconcileRecoveryObserved _ -> ReplyOk
   AwsAdminFirstReconcileRecoverySettled -> ReplyOk
+  AwsAdminBackupRetirementObserved _ -> ReplyOk
 
 responseBody :: AwsAdminProvisionerResponse -> ByteString
 responseBody = LazyByteString.toStrict . encodeControlPlaneResponse

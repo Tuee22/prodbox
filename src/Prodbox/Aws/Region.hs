@@ -1,6 +1,6 @@
 {-# LANGUAGE OverloadedStrings #-}
 
--- | AWS region rendering and the two non-configurable region roles compiled
+-- | AWS region rendering and the non-configurable region roles compiled
 -- into the operator.
 --
 -- Deployment regions do not belong here. Automation obtains them from
@@ -10,6 +10,7 @@
 module Prodbox.Aws.Region
   ( awsGlobalServiceRegion
   , awsRegionFromParts
+  , awsS3BucketQuotaManagementRegion
   , canonicalRegressionAwsRegion
   )
 where
@@ -28,6 +29,11 @@ awsRegionFromParts geography area ordinal =
 -- signing region. This is protocol behavior, not a deployment choice.
 awsGlobalServiceRegion :: (IsString value) => value
 awsGlobalServiceRegion = awsRegionFromParts "us" "east" 1
+
+-- | Commercial S3 general-purpose bucket quotas are managed in this AWS
+-- region regardless of the selected deployment's bucket region.
+awsS3BucketQuotaManagementRegion :: (IsString value) => value
+awsS3BucketQuotaManagementRegion = awsGlobalServiceRegion
 
 -- | One deliberately non-global scope used only by frozen regression
 -- scenarios. It never selects a deployment target.

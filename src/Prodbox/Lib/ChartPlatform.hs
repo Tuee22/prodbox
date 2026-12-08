@@ -56,6 +56,7 @@ module Prodbox.Lib.ChartPlatform
   , resolveRuntimeChartImageForSubstrate
   , customImageTagFromMachineId
   , chartStorageSpecsForRelease
+  , chartResourcesValue
   , chartStorageBindingsForRelease
   , gatewayEmitterJournalStorageSpecs
   , resolveRuntimeChartImageForSubstrateWith
@@ -71,7 +72,13 @@ module Prodbox.Lib.ChartPlatform
   , controlPlaneRoleChartNames
   , valuesForLifecycleAuthority
   , valuesForLifecycleAuthorityWithRpcBirth
+  , valuesForLocalKeycloak
+  , valuesForLocalMinio
+  , LocalApplicationEdge (..)
+  , valuesForLocalRuntime
+  , valuesForLocalVscode
   , valuesForProviderWorker
+  , valuesForProviderWorkerOnKind
   , valuesForAuthorityBackup
   , valuesForAuthorityBackupAt
   , valuesForTlsRetention
@@ -162,7 +169,7 @@ import Prodbox.ControlPlane.AuthenticationRegistry
   , trustedCallersForRoute
   )
 import Prodbox.ControlPlane.CallerPrincipal (callerPrincipalCode)
-import Prodbox.ControlPlane.Coordinate (mkAuthorityScope)
+import Prodbox.ControlPlane.Coordinate (authorityScopeText, mkAuthorityScope)
 import Prodbox.ControlPlane.Deadline qualified as DiagnosticDeadline
 import Prodbox.ControlPlane.DedicatedAdapterStore (awsS3EndpointForRegion)
 import Prodbox.ControlPlane.Interpreter (realMonotonicNow)
@@ -178,6 +185,10 @@ import Prodbox.ControlPlane.LifecycleAuthorityAuthentication
   , withTlsRetentionAuthenticatedTransport
   )
 import Prodbox.ControlPlane.ListenPort (controlPlaneClusterServiceUrl, controlPlaneListenPort)
+import Prodbox.ControlPlane.ProviderAssumedRoleSession
+  ( ProviderIamIdentity (..)
+  , scopedProviderWorkerConfigVersion
+  )
 import Prodbox.ControlPlane.Route
   ( controlPlaneRoutePath
   , routesForRole
@@ -265,6 +276,7 @@ import Prodbox.Lifecycle.TargetSecretAgent.ChartStatics qualified as TargetSecre
 import Prodbox.Lifecycle.TlsRetention.ChartStatics qualified as TlsRetentionStatics
 import Prodbox.Minio.ObjectStoreTypes
   ( defaultObjectStoreBucket
+  , gatewayObjectStorePolicy
   , minioClusterServiceEndpoint
   )
 import Prodbox.PostgresPlatform
@@ -309,6 +321,7 @@ import Prodbox.Retry
   , retryPolicyMaxAttempts
   )
 import Prodbox.Runtime.Role (RuntimeRole (..))
+import Prodbox.Secret.VaultInventory (vaultSecretConsumerByName, vaultSecretConsumerRoleName)
 import Prodbox.Service
   ( AsServiceError (..)
   , HasPg (..)
@@ -342,6 +355,7 @@ import Prodbox.Substrate
   , substrateId
   )
 import Prodbox.Tls.CertScope (CertScopeSet, certScopeSetDnsNames, renderCertScopeSet)
+import Prodbox.Workload.Settings qualified as Workload
 import System.Directory
   ( createDirectoryIfMissing
   , doesDirectoryExist
@@ -2736,24 +2750,7 @@ valuesForKeycloak substrate namespace rootChart settings _chartSecrets sharedHos
               , "apiPathPrefix" .= apiPathPrefix
               , "websocketPathPrefix" .= websocketPathPrefix
               ]
-        , "oidc"
-            .= object
-              [ "vscodeClientId" .= keycloakVscodeClientId
-              , "redirectUri" .= ("https://" ++ sharedHostFqdn ++ vscodePathPrefix ++ "/oauth2/callback")
-              , "adminRedirectUris"
-                  .= [ "https://" ++ sharedHostFqdn ++ minioPathPrefix ++ "/oauth2/callback"
-                     ]
-              , "apiClientId" .= keycloakApiClientId
-              , "apiAudience" .= keycloakApiClientId
-              , "apiRouteClaimName" .= publicEdgeRouteClaimName
-              , "apiRouteClaimValue" .= ("api" :: String)
-              , "websocketClientId" .= keycloakWebsocketClientId
-              , "websocketAudience" .= keycloakWebsocketClientId
-              , "websocketRouteClaimName" .= publicEdgeRouteClaimName
-              , "websocketRouteClaimValue" .= ("websocket" :: String)
-              , "websocketRedirectUri" .= ("https://" ++ sharedHostFqdn ++ websocketOidcPathPrefix ++ "/callback")
-              , "demoUserName" .= ("demo-user" :: String)
-              ]
+        , "oidc" .= keycloakOidcValues sharedHostFqdn
         , "postgres"
             .= object
               [ "host" .= patroniPrimaryServiceHost namespace rootChart
@@ -2763,6 +2760,128 @@ valuesForKeycloak substrate namespace rootChart settings _chartSecrets sharedHos
               ]
         ]
     )
+
+-- | Reuse Keycloak's realm and client projection on the selected kind edge.
+-- The database is supplied by the Percona operator and the application starts
+-- with the local Keycloak Vault role. The local edge already owns its issuer.
+-- Replace the single replica serially because its required anti-affinity
+-- prevents old and new Pods from coexisting on the selected node.
+valuesForLocalKeycloak
+  :: String -> String -> String -> String -> Either String Value
+valuesForLocalKeycloak publicHost gatewayNamespace vaultNamespace database = do
+  resources <- chartResourcesValue (Capacity.resource_plan Capacity.defaultCapacitySection) "keycloak"
+  consumer <-
+    maybe (Left "The local Keycloak Vault credential consumer is unavailable.") Right $
+      vaultSecretConsumerByName "keycloak-runtime"
+  pure $
+    object
+      [ "global" .= object ["namespace" .= ("keycloak" :: String)]
+      , "deploymentStrategy"
+          .= object
+            [ "type" .= ("RollingUpdate" :: String)
+            , "rollingUpdate" .= object ["maxSurge" .= (0 :: Int), "maxUnavailable" .= (1 :: Int)]
+            ]
+      , "image"
+          .= object
+            [ "repository" .= (ContainerImage.imageRegistry image ++ "/" ++ ContainerImage.imageRepository image)
+            , "tag" .= ContainerImage.imageTag image
+            ]
+      , "gateway"
+          .= object
+            [ "parentNamespace" .= gatewayNamespace
+            , "name" .= ("edge" :: String)
+            , "listenerName" .= ("https" :: String)
+            , "host" .= publicHost
+            , "authPathPrefix" .= authPathPrefix
+            ]
+      , "keycloak"
+          .= object
+            [ "publicHost" .= publicHost
+            , "httpRelativePath" .= authPathPrefix
+            , "realmName" .= keycloakRealmName
+            ]
+      , "oidc" .= keycloakOidcValues publicHost
+      , "smtp" .= object ["enabled" .= False]
+      , "postgres"
+          .= object
+            [ "coordinatesFromSecret" .= True
+            , "database" .= database
+            , "username" .= database
+            , "passwordSecretName" .= (database ++ "-pguser-" ++ database)
+            ]
+      , "vault"
+          .= object
+            [ "namespace" .= vaultNamespace
+            , "podLabelName" .= ("app" :: String)
+            , "podLabelValue" .= ("vault" :: String)
+            , "address" .= ("http://vault." ++ vaultNamespace ++ ".svc.cluster.local:8200")
+            , "role" .= vaultSecretConsumerRoleName consumer
+            ]
+      , "resources" .= resources
+      , "resourceGuardrails" .= object ["enabled" .= False]
+      ]
+ where
+  image = ContainerImage.harborKeycloakImage
+
+keycloakOidcValues :: String -> Value
+keycloakOidcValues publicHost =
+  object
+    [ "vscodeClientId" .= keycloakVscodeClientId
+    , "redirectUri" .= ("https://" ++ publicHost ++ vscodePathPrefix ++ "/oauth2/callback")
+    , "adminRedirectUris" .= ["https://" ++ publicHost ++ minioPathPrefix ++ "/oauth2/callback"]
+    , "apiClientId" .= keycloakApiClientId
+    , "apiAudience" .= keycloakApiClientId
+    , "apiRouteClaimName" .= publicEdgeRouteClaimName
+    , "apiRouteClaimValue" .= ("api" :: String)
+    , "websocketClientId" .= keycloakWebsocketClientId
+    , "websocketAudience" .= keycloakWebsocketClientId
+    , "websocketRouteClaimName" .= publicEdgeRouteClaimName
+    , "websocketRouteClaimValue" .= ("websocket" :: String)
+    , "websocketRedirectUri" .= ("https://" ++ publicHost ++ websocketOidcPathPrefix ++ "/callback")
+    , "demoUserName" .= ("demo-user" :: String)
+    ]
+
+valuesForLocalMinio
+  :: String
+  -> Maybe (String, String)
+  -> String
+  -> String
+  -> String
+  -> String
+  -> Either String (String, Value)
+valuesForLocalMinio image gatewayAccess vaultNamespace vaultImage storageClass volumeName = do
+  let plan = Capacity.resource_plan Capacity.defaultCapacitySection
+  size <- workloadStorageSize plan "minio"
+  profile <- requireResourceProfile plan "minio"
+  pure
+    ( size
+    , object
+        [ "image" .= object ["reference" .= image]
+        , "localApplication"
+            .= object
+              [ "enabled" .= True
+              , "vaultNamespace" .= vaultNamespace
+              , "vaultImage" .= vaultImage
+              , "volumeName" .= volumeName
+              ]
+        , "gatewayAccess" .= gatewayValues
+        , "storage" .= object ["className" .= storageClass, "size" .= size]
+        , "resources" .= resourceEnvelopeValue (Capacity.resources profile)
+        , "rootUser" .= ("" :: Text.Text)
+        , "rootPassword" .= ("" :: Text.Text)
+        ]
+    )
+ where
+  gatewayValues = case gatewayAccess of
+    Nothing -> object ["enabled" .= False]
+    Just (namespace, clientImage) ->
+      object
+        [ "enabled" .= True
+        , "gatewayNamespace" .= namespace
+        , "clientImage" .= clientImage
+        , "bucket" .= defaultObjectStoreBucket
+        , "policy" .= gatewayObjectStorePolicy
+        ]
 
 keycloakAdminVaultPath :: String -> String
 keycloakAdminVaultPath namespace =
@@ -3065,11 +3184,13 @@ renderBootstrapBrokerConfigDhall clusterId minioEndpoint maybeParent statics =
 -- is intentionally absent here. StatefulSet-specific values (the Lifecycle
 -- Authority journal storage class) come from the chart's @values.yaml@ default.
 valuesForControlPlaneRole
-  :: RpcBirthConfig
+  :: Natural
+  -> RpcBirthConfig
   -> Text.Text
   -> RuntimeRole
   -> String
   -> Value
+  -> Text.Text
   -> Text.Text
   -> Text.Text
   -> Text.Text
@@ -3078,7 +3199,7 @@ valuesForControlPlaneRole
   -> String
   -> Maybe ResolvedCustomImage
   -> Either String Value
-valuesForControlPlaneRole birthConfig clusterId runtimeRole chartName serviceAccountValue vaultRole livenessPath readinessPath roleStoreDhall namespace rootChart maybeRuntimeImage = do
+valuesForControlPlaneRole schemaVersion birthConfig clusterId runtimeRole chartName serviceAccountValue vaultRole livenessPath readinessPath vaultAddress roleStoreDhall namespace rootChart maybeRuntimeImage = do
   resolvedImage <-
     case maybeRuntimeImage of
       Just imageInfo -> Right imageInfo
@@ -3122,7 +3243,9 @@ valuesForControlPlaneRole birthConfig clusterId runtimeRole chartName serviceAcc
         , "config"
             .= object
               [ "roleDhall"
-                  .= ( "{ schema_version = 8, runtime_role = "
+                  .= ( "{ schema_version = "
+                         ++ show schemaVersion
+                         ++ ", runtime_role = "
                          ++ renderDhallText (Text.pack chartName)
                          ++ ", cluster_id = "
                          ++ renderDhallText clusterId
@@ -3131,7 +3254,7 @@ valuesForControlPlaneRole birthConfig clusterId runtimeRole chartName serviceAcc
                          ++ ", role_store = "
                          ++ roleStoreDhall
                          ++ ", vault_address = "
-                         ++ renderDhallText "http://vault.vault.svc.cluster.local:8200"
+                         ++ renderDhallText vaultAddress
                          ++ ", vault_auth_path = "
                          ++ renderDhallText "kubernetes"
                          ++ ", vault_role = "
@@ -3223,6 +3346,7 @@ valuesForLifecycleAuthorityWithRpcBirth
   -> Either String Value
 valuesForLifecycleAuthorityWithRpcBirth birthConfig clusterId minioEndpoint namespace rootChart maybeRuntimeImage =
   valuesForControlPlaneRole
+    8
     birthConfig
     clusterId
     LifecycleAuthorityRuntime
@@ -3231,6 +3355,7 @@ valuesForLifecycleAuthorityWithRpcBirth birthConfig clusterId minioEndpoint name
     (AuthorityStatics.lifecycleAuthorityStaticVaultRole s)
     (AuthorityStatics.lifecycleAuthorityStaticLivenessPath s)
     (AuthorityStatics.lifecycleAuthorityStaticReadinessPath s)
+    (vaultServiceAddress "vault")
     ( roleStorePrimaryDhall
         minioEndpoint
         (Text.pack defaultObjectStoreBucket)
@@ -3248,11 +3373,78 @@ valuesForProviderWorker
   -> String
   -> Maybe ResolvedCustomImage
   -> Either String Value
-valuesForProviderWorker settings clusterId namespace rootChart maybeRuntimeImage = do
+valuesForProviderWorker settings =
+  valuesForProviderWorkerWithCapacity 8 (capacity (validatedConfig settings)) "vault"
+
+valuesForProviderWorkerOnKind
+  :: String
+  -> Text.Text
+  -> ProviderIamIdentity
+  -> ResolvedCustomImage
+  -> Either String Value
+valuesForProviderWorkerOnKind vaultNamespace clusterId iamIdentity image = do
+  version <- case iamIdentity of
+    LegacyProviderIamIdentity -> Right 8
+    DeploymentProviderIamIdentity scope
+      | authorityScopeText scope == clusterId -> Right scopedProviderWorkerConfigVersion
+      | otherwise -> Left "provider-worker IAM identity belongs to a different Authority scope"
+  digest <-
+    maybe
+      (Left "provider-worker requires a recorded registry manifest digest")
+      Right
+      (resolvedCustomImageManifestDigest image)
+  let chart = "provider-worker"
+      section = Capacity.defaultCapacitySection
+      pinnedImage = image {resolvedCustomImageRolloutToken = Just digest}
+  values <-
+    valuesForProviderWorkerWithCapacity
+      version
+      section
+      vaultNamespace
+      clusterId
+      chart
+      chart
+      (Just pinnedImage)
+  resources <- chartResourcesValue (Capacity.resource_plan section) chart
+  mergeObjectValues
+    values
+    ( object
+        [ "resources" .= resources
+        , "image"
+            .= object
+              [ "repository" .= resolvedCustomImageRepository image
+              , "tag" .= resolvedCustomImageTag image
+              , "pullPolicy" .= ("IfNotPresent" :: String)
+              , "digest" .= digest
+              ]
+        , "vaultNetwork"
+            .= object
+              [ "namespace" .= vaultNamespace
+              , "podLabelKey" .= ("app" :: String)
+              , "podLabelValue" .= ("vault" :: String)
+              , "manageIngress" .= True
+              ]
+        ]
+    )
+
+vaultServiceAddress :: String -> Text.Text
+vaultServiceAddress namespace = "http://vault." <> Text.pack namespace <> ".svc.cluster.local:8200"
+
+valuesForProviderWorkerWithCapacity
+  :: Natural
+  -> Capacity.CapacitySection
+  -> String
+  -> Text.Text
+  -> String
+  -> String
+  -> Maybe ResolvedCustomImage
+  -> Either String Value
+valuesForProviderWorkerWithCapacity schemaVersion capacitySection vaultNamespace clusterId namespace rootChart maybeRuntimeImage = do
   runtimeMemoryPlan <-
-    Capacity.runtimeMemoryPlanForProfile (capacity (validatedConfig settings)) "provider-worker"
+    Capacity.runtimeMemoryPlanForProfile capacitySection "provider-worker"
   base <-
     valuesForControlPlaneRole
+      schemaVersion
       RpcBirthConfigLegacy
       clusterId
       ProviderWorkerRuntime
@@ -3261,6 +3453,7 @@ valuesForProviderWorker settings clusterId namespace rootChart maybeRuntimeImage
       (ProviderWorkerStatics.providerWorkerStaticVaultRole s)
       (ProviderWorkerStatics.providerWorkerStaticLivenessPath s)
       (ProviderWorkerStatics.providerWorkerStaticReadinessPath s)
+      (vaultServiceAddress vaultNamespace)
       roleStoreProviderWorkerDhall
       namespace
       rootChart
@@ -3307,6 +3500,7 @@ valuesForAuthorityBackupAt
 valuesForAuthorityBackupAt bucket region clusterId namespace rootChart maybeRuntimeImage = do
   let prefix = "authority-backup-store/" <> Text.strip clusterId
   valuesForControlPlaneRole
+    8
     RpcBirthConfigLegacy
     clusterId
     AuthorityBackupRuntime
@@ -3315,6 +3509,7 @@ valuesForAuthorityBackupAt bucket region clusterId namespace rootChart maybeRunt
     (AuthorityBackupStatics.authorityBackupStaticVaultRole s)
     (AuthorityBackupStatics.authorityBackupStaticLivenessPath s)
     (AuthorityBackupStatics.authorityBackupStaticReadinessPath s)
+    (vaultServiceAddress "vault")
     (roleStoreAuthorityBackupDhall (awsS3EndpointForRegion region) region bucket prefix)
     namespace
     rootChart
@@ -3342,6 +3537,7 @@ valuesForTlsRetention substrate settings clusterId namespace rootChart maybeRunt
       Right
       (Text.stripPrefix prefixStem prefix)
   valuesForControlPlaneRole
+    8
     RpcBirthConfigLegacy
     clusterId
     TlsRetentionRuntime
@@ -3350,6 +3546,7 @@ valuesForTlsRetention substrate settings clusterId namespace rootChart maybeRunt
     (TlsRetentionStatics.tlsRetentionStaticVaultRole s)
     (TlsRetentionStatics.tlsRetentionStaticLivenessPath s)
     (TlsRetentionStatics.tlsRetentionStaticReadinessPath s)
+    (vaultServiceAddress "vault")
     ( roleStoreTlsRetentionDhall
         (awsS3EndpointForRegion region)
         region
@@ -3368,6 +3565,7 @@ valuesForTargetSecretAgent
   :: Text.Text -> String -> String -> Maybe ResolvedCustomImage -> Either String Value
 valuesForTargetSecretAgent clusterId namespace rootChart maybeRuntimeImage =
   valuesForControlPlaneRole
+    8
     RpcBirthConfigLegacy
     clusterId
     TargetSecretAgentRuntime
@@ -3376,6 +3574,7 @@ valuesForTargetSecretAgent clusterId namespace rootChart maybeRuntimeImage =
     (TargetSecretAgentStatics.targetSecretAgentStaticVaultRole s)
     (TargetSecretAgentStatics.targetSecretAgentStaticLivenessPath s)
     (TargetSecretAgentStatics.targetSecretAgentStaticReadinessPath s)
+    (vaultServiceAddress "vault")
     roleStoreTargetSecretAgentDhall
     namespace
     rootChart
@@ -3643,13 +3842,6 @@ valuesForVscode namespace rootChart settings _chartSecrets storageClassName bind
   -- provider backchannel uses the in-cluster Keycloak Service so EKS never
   -- depends on public-NLB hairpin behavior. The Envoy `SecurityPolicy` client
   -- Secret is materialized from Vault by the vscode chart's hook Job.
-  let keycloakIssuer =
-        "https://" ++ sharedHostFqdn ++ authPathPrefix ++ "/realms/" ++ keycloakRealmName
-      keycloakOidcPath =
-        authPathPrefix ++ "/realms/" ++ keycloakRealmName ++ "/protocol/openid-connect"
-      keycloakInternalBase =
-        "http://keycloak." ++ namespace ++ ".svc.cluster.local:8080"
-      curlImage = ContainerImage.harborCurlImage
   pure
     ( object
         [ "replicaCount" .= (1 :: Int)
@@ -3669,21 +3861,7 @@ valuesForVscode namespace rootChart settings _chartSecrets storageClassName bind
               , "host" .= sharedHostFqdn
               , "pathPrefix" .= vscodePathPrefix
               ]
-        , "oidc"
-            .= object
-              [ "clientId" .= keycloakVscodeClientId
-              , "issuer" .= keycloakIssuer
-              , "authorizationEndpoint" .= (keycloakIssuer ++ "/protocol/openid-connect/auth")
-              , "tokenEndpoint" .= (keycloakInternalBase ++ keycloakOidcPath ++ "/token")
-              , "providerBackend"
-                  .= object
-                    [ "serviceName" .= ("keycloak" :: String)
-                    , "servicePort" .= (8080 :: Int)
-                    ]
-              , "redirectURL" .= ("https://" ++ sharedHostFqdn ++ vscodePathPrefix ++ "/oauth2/callback")
-              , "logoutPath" .= ("/logout" :: String)
-              , "securityPolicyName" .= publicEdgeVscodeSecurityPolicyName
-              ]
+        , "oidc" .= vscodeOidcValues namespace sharedHostFqdn
         , "vault"
             .= object
               [ "address" .= ("http://vault.vault.svc.cluster.local:8200" :: String)
@@ -3701,24 +3879,8 @@ valuesForVscode namespace rootChart settings _chartSecrets storageClassName bind
                     [ "oidcVscode" .= (namespace ++ "/oidc/vscode")
                     ]
               ]
-        , "secretMaterializer"
-            .= object
-              [ "image"
-                  .= object
-                    [ "repository"
-                        .= ( ContainerImage.imageRegistry curlImage
-                               ++ "/"
-                               ++ ContainerImage.imageRepository curlImage
-                           )
-                    , "tag" .= ContainerImage.imageTag curlImage
-                    , "pullPolicy" .= ("IfNotPresent" :: String)
-                    ]
-              ]
-        , "vscode"
-            .= object
-              [ "image" .= ContainerImage.renderImageRef ContainerImage.harborCodeServerImage
-              , "basePath" .= vscodePathPrefix
-              ]
+        , "secretMaterializer" .= vscodeMaterializerValues
+        , "vscode" .= vscodeWorkloadValues
         , -- Sprint 4.31: the `data` volumeClaimTemplate class + size. The
           -- StatefulSet adopts the prebound PVC the chart-storage reconciler
           -- creates at `.data/vscode/vscode/0`.
@@ -3729,6 +3891,84 @@ valuesForVscode namespace rootChart settings _chartSecrets storageClassName bind
               ]
         ]
     )
+
+valuesForLocalVscode
+  :: LocalApplicationEdge -> String -> String -> String -> Either String (String, Value)
+valuesForLocalVscode edge vaultNamespace storageClass volume = do
+  let plan = Capacity.resource_plan Capacity.defaultCapacitySection
+      publicHost = localApplicationPublicHost edge
+      keycloakNamespace = localApplicationKeycloakNamespace edge
+  size <- workloadStorageSize plan "vscode"
+  resources <- chartResourcesValue plan "vscode"
+  pure
+    ( size
+    , object
+        [ "global" .= object ["namespace" .= ("vscode" :: String), "rootChart" .= ("vscode" :: String)]
+        , "podAntiAffinity" .= object ["enabled" .= False]
+        , "local" .= object ["enabled" .= True, "vaultNamespace" .= vaultNamespace]
+        , "gateway"
+            .= object
+              [ "name" .= ("edge" :: String)
+              , "namespace" .= localApplicationGatewayNamespace edge
+              , "listenerName" .= ("https" :: String)
+              , "host" .= publicHost
+              , "pathPrefix" .= vscodePathPrefix
+              ]
+        , "oidc" .= vscodeOidcValues keycloakNamespace publicHost
+        , "vault"
+            .= object
+              [ "address" .= ("http://vault." ++ vaultNamespace ++ ".svc.cluster.local:8200")
+              , "role" .= ("local-vscode-oidc" :: String)
+              , "image" .= object ["pullPolicy" .= ("Never" :: String)]
+              , "paths" .= object ["oidcVscode" .= (keycloakNamespace ++ "/oidc/vscode")]
+              ]
+        , "secretMaterializer" .= vscodeMaterializerValues
+        , "vscode" .= vscodeWorkloadValues
+        , "storage" .= object ["className" .= storageClass, "size" .= size, "volumeName" .= volume]
+        , "resources" .= resources
+        , "resourceGuardrails" .= object ["enabled" .= False]
+        ]
+    )
+
+vscodeOidcValues :: String -> String -> Value
+vscodeOidcValues keycloakNamespace publicHost =
+  object
+    [ "clientId" .= keycloakVscodeClientId
+    , "issuer" .= issuer
+    , "authorizationEndpoint" .= (issuer ++ "/protocol/openid-connect/auth")
+    , "tokenEndpoint" .= (workloadKeycloakProtocols keycloakNamespace ++ "/token")
+    , "providerBackend"
+        .= object
+          [ "serviceName" .= ("keycloak" :: String)
+          , "servicePort" .= (8080 :: Int)
+          , "namespace" .= keycloakNamespace
+          ]
+    , "redirectURL" .= ("https://" ++ publicHost ++ vscodePathPrefix ++ "/oauth2/callback")
+    , "logoutPath" .= ("/logout" :: String)
+    , "securityPolicyName" .= publicEdgeVscodeSecurityPolicyName
+    ]
+ where
+  issuer = workloadIssuer publicHost
+
+vscodeMaterializerValues :: Value
+vscodeMaterializerValues =
+  object
+    [ "image"
+        .= object
+          [ "repository" .= (ContainerImage.imageRegistry image ++ "/" ++ ContainerImage.imageRepository image)
+          , "tag" .= ContainerImage.imageTag image
+          , "pullPolicy" .= ("IfNotPresent" :: String)
+          ]
+    ]
+ where
+  image = ContainerImage.harborCurlImage
+
+vscodeWorkloadValues :: Value
+vscodeWorkloadValues =
+  object
+    [ "image" .= ContainerImage.renderImageRef ContainerImage.harborCodeServerImage
+    , "basePath" .= vscodePathPrefix
+    ]
 
 valuesForRedis :: String -> String -> Either String Value
 valuesForRedis namespace rootChart =
@@ -3789,6 +4029,124 @@ valuesForPulsar namespace rootChart storageClassName binding =
         ]
     )
 
+data LocalApplicationEdge = LocalApplicationEdge
+  { localApplicationPublicHost :: !String
+  , localApplicationGatewayNamespace :: !String
+  , localApplicationKeycloakNamespace :: !String
+  }
+
+-- | The selected kind applications attach to the existing edge. The browser
+-- uses that edge's issuer and Envoy and the workload use Keycloak's local
+-- Service for their backchannel requests.
+valuesForLocalRuntime
+  :: Natural
+  -> Workload.WorkloadModeDhall
+  -> LocalApplicationEdge
+  -> String
+  -> String
+  -> String
+  -> Either String Value
+valuesForLocalRuntime replicas mode edge vaultNamespace redisNamespace image = do
+  resources <- chartResourcesValue (Capacity.resource_plan Capacity.defaultCapacitySection) name
+  pure $
+    object $
+      [ "replicaCount" .= replicas
+      , "podAntiAffinity" .= object ["enabled" .= False]
+      , "global" .= object ["namespace" .= name, "rootChart" .= name]
+      , "image" .= object ["reference" .= image]
+      , "local"
+          .= object
+            [ "enabled" .= True
+            , "keycloakNamespace" .= keycloakNamespace
+            , "redisNamespace" .= redisNamespace
+            , "vaultNamespace" .= vaultNamespace
+            ]
+      , "gateway"
+          .= object
+            [ "name" .= ("edge" :: String)
+            , "namespace" .= localApplicationGatewayNamespace edge
+            , "listenerName" .= ("https" :: String)
+            , "host" .= publicHost
+            , "pathPrefix" .= apiPathPrefix
+            , "oidcPathPrefix" .= websocketOidcPathPrefix
+            ]
+      , "jwt" .= workloadJwtValues mode keycloakNamespace publicHost
+      , "resources" .= resources
+      , "resourceGuardrails" .= object ["enabled" .= False]
+      ]
+        ++ modeValues
+ where
+  name = workloadChartName mode
+  publicHost = localApplicationPublicHost edge
+  keycloakNamespace = localApplicationKeycloakNamespace edge
+  modeValues = case mode of
+    Workload.Api -> ["api" .= object ["port" .= (8080 :: Int)]]
+    Workload.Websocket ->
+      [ "websocket" .= object ["port" .= (8080 :: Int), "path" .= websocketPathPrefix]
+      , "redis"
+          .= object ["host" .= ("redis." ++ redisNamespace ++ ".svc.cluster.local"), "port" .= (6379 :: Int)]
+      , "vault"
+          .= object
+            [ "address" .= ("http://vault." ++ vaultNamespace ++ ".svc.cluster.local:8200")
+            , "role" .= ("local-websocket-oidc" :: String)
+            ]
+      , "oidc"
+          .= object
+            [ "issuer" .= workloadIssuer publicHost
+            , "tokenEndpoint" .= (workloadKeycloakProtocols keycloakNamespace ++ "/token")
+            , "clientId" .= keycloakWebsocketClientId
+            , "clientSecretVaultRef"
+                .= object
+                  [ "mount" .= ("secret" :: String)
+                  , "path" .= (keycloakNamespace ++ "/oidc/" ++ keycloakWebsocketClientId)
+                  , "field" .= ("client_secret" :: String)
+                  ]
+            , "publicBaseUrl" .= ("https://" ++ publicHost ++ websocketPathPrefix)
+            ]
+      ]
+
+workloadChartName :: Workload.WorkloadModeDhall -> String
+workloadChartName mode = case mode of
+  Workload.Api -> "api"
+  Workload.Websocket -> "websocket"
+
+workloadIssuer :: String -> String
+workloadIssuer publicHost = "https://" ++ publicHost ++ authPathPrefix ++ "/realms/" ++ keycloakRealmName
+
+workloadKeycloakProtocols :: String -> String
+workloadKeycloakProtocols namespace =
+  "http://keycloak."
+    ++ namespace
+    ++ ".svc.cluster.local:8080"
+    ++ authPathPrefix
+    ++ "/realms/"
+    ++ keycloakRealmName
+    ++ "/protocol/openid-connect"
+
+workloadJwtValues :: Workload.WorkloadModeDhall -> String -> String -> Value
+workloadJwtValues mode keycloakNamespace publicHost =
+  object
+    [ "securityPolicyName" .= securityPolicy
+    , "providerName" .= ("keycloak" :: String)
+    , "issuer" .= workloadIssuer publicHost
+    , "audience" .= audience
+    , "jwksUri" .= (workloadKeycloakProtocols keycloakNamespace ++ "/certs")
+    , "jwksBackend"
+        .= object
+          [ "namespace" .= keycloakNamespace
+          , "serviceName" .= ("keycloak" :: String)
+          , "servicePort" .= (8080 :: Int)
+          , "referenceGrantName" .= (name ++ "-keycloak-jwks")
+          ]
+    , "routeClaimName" .= publicEdgeRouteClaimName
+    , "routeClaimValue" .= name
+    ]
+ where
+  name = workloadChartName mode
+  (securityPolicy, audience) = case mode of
+    Workload.Api -> (publicEdgeApiSecurityPolicyName, keycloakApiClientId)
+    Workload.Websocket -> (publicEdgeWebsocketSecurityPolicyName, keycloakWebsocketClientId)
+
 valuesForApi
   :: Substrate
   -> String
@@ -3804,10 +4162,6 @@ valuesForApi substrate namespace rootChart settings sharedHostFqdn maybeRuntimeI
       Nothing -> Left "api chart requires a resolved runtime image reference"
   let workloadRepository = resolvedCustomImageRepository resolvedWorkloadImage
       workloadTag = resolvedCustomImageTag resolvedWorkloadImage
-      keycloakIssuer =
-        "https://" ++ sharedHostFqdn ++ authPathPrefix ++ "/realms/" ++ keycloakRealmName
-      keycloakCertsPath =
-        authPathPrefix ++ "/realms/" ++ keycloakRealmName ++ "/protocol/openid-connect/certs"
   pure
     ( object
         [ "replicaCount"
@@ -3836,23 +4190,7 @@ valuesForApi substrate namespace rootChart settings sharedHostFqdn maybeRuntimeI
               , "host" .= sharedHostFqdn
               , "pathPrefix" .= apiPathPrefix
               ]
-        , "jwt"
-            .= object
-              [ "securityPolicyName" .= publicEdgeApiSecurityPolicyName
-              , "providerName" .= ("keycloak" :: String)
-              , "issuer" .= keycloakIssuer
-              , "audience" .= keycloakApiClientId
-              , "jwksUri" .= ("http://keycloak.vscode.svc.cluster.local:8080" ++ keycloakCertsPath)
-              , "jwksBackend"
-                  .= object
-                    [ "namespace" .= ("vscode" :: String)
-                    , "serviceName" .= ("keycloak" :: String)
-                    , "servicePort" .= (8080 :: Int)
-                    , "referenceGrantName" .= ("api-keycloak-jwks" :: String)
-                    ]
-              , "routeClaimName" .= publicEdgeRouteClaimName
-              , "routeClaimValue" .= ("api" :: String)
-              ]
+        , "jwt" .= workloadJwtValues Workload.Api "vscode" sharedHostFqdn
         , "api"
             .= object
               [ "port" .= (8080 :: Int)
@@ -3880,10 +4218,6 @@ valuesForWebsocket substrate namespace rootChart settings _chartSecrets sharedHo
   -- or renders the secret value.
   let workloadRepository = resolvedCustomImageRepository resolvedWorkloadImage
       workloadTag = resolvedCustomImageTag resolvedWorkloadImage
-      keycloakIssuer =
-        "https://" ++ sharedHostFqdn ++ authPathPrefix ++ "/realms/" ++ keycloakRealmName
-      keycloakOidcPath =
-        authPathPrefix ++ "/realms/" ++ keycloakRealmName ++ "/protocol/openid-connect"
   pure
     ( object
         [ "replicaCount"
@@ -3919,32 +4253,11 @@ valuesForWebsocket substrate namespace rootChart settings _chartSecrets sharedHo
               , "host" .= sharedHostFqdn
               , "oidcPathPrefix" .= websocketOidcPathPrefix
               ]
-        , "jwt"
-            .= object
-              [ "securityPolicyName" .= publicEdgeWebsocketSecurityPolicyName
-              , "providerName" .= ("keycloak" :: String)
-              , "issuer" .= keycloakIssuer
-              , "audience" .= keycloakWebsocketClientId
-              , "jwksUri" .= ("http://keycloak.vscode.svc.cluster.local:8080" ++ keycloakOidcPath ++ "/certs")
-              , "jwksBackend"
-                  .= object
-                    [ "namespace" .= ("vscode" :: String)
-                    , "serviceName" .= ("keycloak" :: String)
-                    , "servicePort" .= (8080 :: Int)
-                    , "referenceGrantName" .= ("websocket-keycloak-jwks" :: String)
-                    ]
-              , "routeClaimName" .= publicEdgeRouteClaimName
-              , "routeClaimValue" .= ("websocket" :: String)
-              ]
+        , "jwt" .= workloadJwtValues Workload.Websocket "vscode" sharedHostFqdn
         , "oidc"
             .= object
-              [ "issuer" .= keycloakIssuer
-              , "tokenEndpoint"
-                  .= ( "http://keycloak.vscode.svc.cluster.local:8080"
-                         ++ keycloakOidcPath
-                         ++ "/token"
-                         :: String
-                     )
+              [ "issuer" .= workloadIssuer sharedHostFqdn
+              , "tokenEndpoint" .= (workloadKeycloakProtocols "vscode" ++ "/token")
               , "clientId" .= keycloakWebsocketClientId
               , "clientSecretVaultRef"
                   .= object

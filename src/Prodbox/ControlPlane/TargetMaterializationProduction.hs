@@ -77,6 +77,7 @@ import Prodbox.ControlPlane.TargetSecretWorkerProduction
 import Prodbox.ControlPlane.TargetSecretWorkerRuntime
   ( TargetSecretWorkerRuntimeError (..)
   , renderTargetSecretWorkerRuntimeRefusal
+  , targetSecretWorkerRuntimeRefusalTokens
   , targetSecretWorkerTlsApplyRefusalTokens
   , targetSecretWorkerTlsHomeRewrapRefusalTokens
   )
@@ -637,40 +638,38 @@ classifyTargetWorkerAttachFailure detail = case detail of
   "Target worker terminal status is inconsistent" -> "terminal-status-inconsistent"
   _ -> "other"
 
--- | Admit only runtime-owned closed TLS-operation refusal tokens. The existing
--- generic rollout token retains its prior diagnostic, and arbitrary text is
--- collapsed before it reaches the protected Target log.
+-- | Keep only the runtime's closed vocabulary in the protected diagnostic.
+-- The generic token is decoded for workers from before the expanded vocabulary.
 classifyTargetWorkerMaterializationRefusal :: Text -> Text
 classifyTargetWorkerMaterializationRefusal detail
-  | detail == genericRefusal = "materialization-refused"
-  | detail `elem` tlsOperationRefusals = "materialization-refused/" <> detail
+  | detail == "target-worker-materialization-refused" = "materialization-refused"
+  | detail `elem` knownRefusals = "materialization-refused/" <> detail
   | otherwise = "materialization-refused/other"
  where
-  genericRefusal =
-    renderTargetSecretWorkerRuntimeRefusal TargetSecretWorkerOperationRefused
-  tlsOperationRefusals =
-    [ renderTargetSecretWorkerRuntimeRefusal
-        TargetSecretWorkerTlsRetainProductionBoundaryUnavailable
-    , renderTargetSecretWorkerRuntimeRefusal TargetSecretWorkerTlsRetainBadRequest
-    , "tls-retain/secret-unavailable"
-    , "tls-retain/secret-invalid"
-    , "tls-retain/secret-readback-mismatch"
-    , "tls-retain/dek-exchange-failed"
-    , "tls-retain/cipher-failed"
-    , "tls-retain/certificate-ciphertext-invalid"
-    , "tls-retain/certificate-ciphertext-too-large"
-    , "tls-retain/reference-mismatch"
-    , renderTargetSecretWorkerRuntimeRefusal
-        TargetSecretWorkerTlsRestoreProductionBoundaryUnavailable
-    , renderTargetSecretWorkerRuntimeRefusal TargetSecretWorkerTlsRestoreBadRequest
-    , "tls-restore/secret-unavailable"
-    , "tls-restore/secret-invalid"
-    , "tls-restore/secret-readback-mismatch"
-    , "tls-restore/dek-exchange-failed"
-    , "tls-restore/cipher-failed"
-    , "tls-restore/certificate-ciphertext-invalid"
-    , "tls-restore/certificate-ciphertext-too-large"
-    , "tls-restore/reference-mismatch"
-    ]
+  knownRefusals =
+    targetSecretWorkerRuntimeRefusalTokens
+      <> [ renderTargetSecretWorkerRuntimeRefusal
+             TargetSecretWorkerTlsRetainProductionBoundaryUnavailable
+         , renderTargetSecretWorkerRuntimeRefusal TargetSecretWorkerTlsRetainBadRequest
+         , "tls-retain/secret-unavailable"
+         , "tls-retain/secret-invalid"
+         , "tls-retain/secret-readback-mismatch"
+         , "tls-retain/dek-exchange-failed"
+         , "tls-retain/cipher-failed"
+         , "tls-retain/certificate-ciphertext-invalid"
+         , "tls-retain/certificate-ciphertext-too-large"
+         , "tls-retain/reference-mismatch"
+         , renderTargetSecretWorkerRuntimeRefusal
+             TargetSecretWorkerTlsRestoreProductionBoundaryUnavailable
+         , renderTargetSecretWorkerRuntimeRefusal TargetSecretWorkerTlsRestoreBadRequest
+         , "tls-restore/secret-unavailable"
+         , "tls-restore/secret-invalid"
+         , "tls-restore/secret-readback-mismatch"
+         , "tls-restore/dek-exchange-failed"
+         , "tls-restore/cipher-failed"
+         , "tls-restore/certificate-ciphertext-invalid"
+         , "tls-restore/certificate-ciphertext-too-large"
+         , "tls-restore/reference-mismatch"
+         ]
       <> targetSecretWorkerTlsHomeRewrapRefusalTokens
       <> targetSecretWorkerTlsApplyRefusalTokens

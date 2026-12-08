@@ -1,0 +1,15 @@
+.TH PRODBOX_reconcile 1
+.SH NAME
+prodbox-reconcile \- Reconcile the applications selected for the local deployment
+.SH SYNOPSIS
+.B prodbox reconcile
+.SH DESCRIPTION
+Requires an explicit selected configuration and a running local Lifecycle Authority. The Authority records the selected application operation before changes and confirms the scoped Kubernetes read-back.
+.SH OPTIONS
+.TP
+\fB--target\fR <local>
+Reconcile applications on the selected local kind deployment
+.SH EXAMPLES
+.TP
+\fBprodbox --config PATH reconcile --target local\fR
+Reconcile the applications in the selected deployment's configuration.

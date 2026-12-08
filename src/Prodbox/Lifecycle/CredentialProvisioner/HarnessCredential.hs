@@ -15,6 +15,10 @@ module Prodbox.Lifecycle.CredentialProvisioner.HarnessCredential
   , HarnessCredentialResolution (..)
   , HarnessCredentialResolutionError (..)
   , resolveHarnessCredentialSlot
+  , verifyHarnessCredentialInstallIdentity
+  , observeHarnessCredentialInstall
+  , observeHarnessCredentialInstallState
+  , observeCompletedHarnessCredentialInstall
   , resolveHarnessCredentialSubmission
   , resumePendingHarnessCredentialOperation
   , reconcileFirstReconcileProviderRecovery
@@ -195,6 +199,7 @@ data HarnessCredentialResolutionError
   | HarnessCredentialCompletedReceiptInvalid
   | HarnessCredentialCompletedReceiptKindMismatch
   | HarnessCredentialInstalledTargetMissing
+  | HarnessCredentialInstallUnsettled
   | HarnessCredentialRevokedTargetStillPresent
   | HarnessCredentialPendingRecoveryRequired
   | HarnessCredentialAuthorityClosed
@@ -423,6 +428,76 @@ compileHarnessCredentialCleanupChild parameters parent observed = do
         prepared
     )
 
+-- | Bind a scoped revoke to the stored IAM parameters of its own install.
+-- Metadata suffices for identity, including after the Target has been retired.
+verifyHarnessCredentialInstallIdentity
+  :: AwsAdminProvisionerClient IO
+  -> Text
+  -> CredentialIamParameters
+  -> HarnessCredentialLineage
+  -> IO (Either HarnessCredentialResolutionError ())
+verifyHarnessCredentialInstallIdentity client scope iam lineage =
+  fmap (>>= verify) (observeHarnessCredentialInstall client scope lineage)
+ where
+  verify Nothing = Left HarnessCredentialObservationUnavailable
+  verify (Just intent) =
+    unless
+      (awsAdminPermitIntentIamParameters intent == iam)
+      (Left HarnessCredentialIamParametersMismatch)
+
+-- | The exact lineage slot as recorded by the scope's authenticated Authority.
+-- An explicit operation-not-found response allows a new deployment identity
+-- to be selected. An unavailable observation licenses no selection.
+observeHarnessCredentialInstall
+  :: AwsAdminProvisionerClient IO
+  -> Text
+  -> HarnessCredentialLineage
+  -> IO (Either HarnessCredentialResolutionError (Maybe AwsAdminPermitIntent))
+observeHarnessCredentialInstall client scope lineage =
+  fmap (fmap (fmap fst)) (observeHarnessCredentialInstallState client scope lineage)
+
+-- | Read the exact scoped install's journal metadata without recovering or
+-- completing the outstanding operation.
+observeHarnessCredentialInstallState
+  :: AwsAdminProvisionerClient IO
+  -> Text
+  -> HarnessCredentialLineage
+  -> IO
+       (Either HarnessCredentialResolutionError (Maybe (AwsAdminPermitIntent, AwsAdminProvisionerPhase)))
+observeHarnessCredentialInstallState client scope lineage =
+  case harnessCredentialSlotOperationId lineage HarnessCredentialInstall of
+    Left _ -> pure (Left HarnessCredentialOperationInvalid)
+    Right operationId -> do
+      observed <- observeAwsAdminProvisioningMetadata client operationId
+      pure $ case observed of
+        Left (AwsAdminProvisionerClientRefused "operation-not-found") -> Right Nothing
+        Left _ -> Left HarnessCredentialObservationUnavailable
+        Right observation ->
+          Just . (,awsAdminObservedPhase observation)
+            <$> checkHarnessCredentialSlot scope HarnessCredentialInstall operationId observation
+
+-- | Release a credential consumer only after the authenticated Authority's
+-- settled install and an independent Target observation agree on the receipt.
+observeCompletedHarnessCredentialInstall
+  :: AwsAdminProvisionerClient IO
+  -> Text
+  -> HarnessCredentialLineage
+  -> Maybe TargetMaterialObservation
+  -> IO (Either HarnessCredentialResolutionError AwsAdminPermitIntent)
+observeCompletedHarnessCredentialInstall client scope lineage observed =
+  case harnessCredentialSlotOperationId lineage HarnessCredentialInstall of
+    Left _ -> pure (Left HarnessCredentialOperationInvalid)
+    Right operationId -> do
+      result <- observeAwsAdminProvisioning client operationId
+      pure $ do
+        observation <- first (const HarnessCredentialObservationUnavailable) result
+        intent <- checkHarnessCredentialSlot scope HarnessCredentialInstall operationId observation
+        unless
+          (awsAdminObservedPhase observation == AwsAdminProvisionerCompleted)
+          (Left HarnessCredentialInstallUnsettled)
+        _ <- resolveCompleted HarnessCredentialInstall observed observation intent
+        pure intent
+
 resolveHarnessCredentialSlot
   :: AwsAdminProvisionerClient IO
   -> GenesisAwsAdminIntentParameters
@@ -474,27 +549,13 @@ resolveHarnessCredentialSlot client parameters iam lineage slot observed now =
     ProviderCredentialRecoveryIdle -> fresh Nothing
   fresh generation = SubmitHarnessCredentialIntent <$> freshIntent parameters iam lineage slot observed generation
   resolveRetained operationId observation = do
-    let challenge = awsAdminObservedChallenge observation
     intent <-
-      first
-        (const HarnessCredentialRetainedIntentInvalid)
-        (decodeAwsAdminPermitIntent (awsAdminChallengeCanonicalIntent challenge))
-    unless
-      ( awsAdminChallengeOperationId challenge == operationId
-          && operatorMaterialOperationIdText (awsAdminPermitIntentOperationId intent) == operationId
-      )
-      (Left HarnessCredentialForeignOperation)
-    unless
-      ( awsAdminPermitIntentCredentialClass intent == LifecycleProviderCredential
-          && awsAdminPermitIntentTarget intent == operationalTarget
-      )
-      (Left HarnessCredentialClassMismatch)
-    unless
-      (actionBelongsToSlot slot (awsAdminPermitIntentAction intent))
-      (Left HarnessCredentialActionMismatch)
-    unless
-      (awsAdminPermitIntentIamParameters intent == iam)
-      (Left HarnessCredentialIamParametersMismatch)
+      checkHarnessCredentialIntent
+        (genesisIntentAuthorityScope parameters)
+        iam
+        slot
+        operationId
+        observation
     if awsAdminObservedPhase observation == AwsAdminProvisionerCompleted
       then resolveCompleted slot observed observation intent
       else do
@@ -511,6 +572,48 @@ resolveHarnessCredentialSlot client parameters iam lineage slot observed now =
                 (awsAdminPermitIntentAction intent)
                 (credentialGenerationValue (awsAdminPermitIntentGeneration intent))
         pure (SubmitHarnessCredentialIntent submitted)
+
+checkHarnessCredentialIntent
+  :: Text
+  -> CredentialIamParameters
+  -> HarnessCredentialSlot
+  -> Text
+  -> AwsAdminProvisionerObservation
+  -> Either HarnessCredentialResolutionError AwsAdminPermitIntent
+checkHarnessCredentialIntent scope iam slot operationId observation = do
+  intent <- checkHarnessCredentialSlot scope slot operationId observation
+  unless
+    (awsAdminPermitIntentIamParameters intent == iam)
+    (Left HarnessCredentialIamParametersMismatch)
+  pure intent
+
+checkHarnessCredentialSlot
+  :: Text
+  -> HarnessCredentialSlot
+  -> Text
+  -> AwsAdminProvisionerObservation
+  -> Either HarnessCredentialResolutionError AwsAdminPermitIntent
+checkHarnessCredentialSlot scope slot operationId observation = do
+  let challenge = awsAdminObservedChallenge observation
+  intent <-
+    first
+      (const HarnessCredentialRetainedIntentInvalid)
+      (decodeAwsAdminPermitIntent (awsAdminChallengeCanonicalIntent challenge))
+  unless
+    ( awsAdminChallengeOperationId challenge == operationId
+        && operatorMaterialOperationIdText (awsAdminPermitIntentOperationId intent) == operationId
+        && awsAdminPermitIntentAuthorityScope intent == scope
+    )
+    (Left HarnessCredentialForeignOperation)
+  unless
+    ( awsAdminPermitIntentCredentialClass intent == LifecycleProviderCredential
+        && awsAdminPermitIntentTarget intent == operationalTarget
+    )
+    (Left HarnessCredentialClassMismatch)
+  unless
+    (actionBelongsToSlot slot (awsAdminPermitIntentAction intent))
+    (Left HarnessCredentialActionMismatch)
+  pure intent
 
 actionBelongsToSlot :: HarnessCredentialSlot -> OperatorMaterialAction -> Bool
 actionBelongsToSlot slot action = case (slot, action) of

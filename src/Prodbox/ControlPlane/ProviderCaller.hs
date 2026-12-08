@@ -1,3 +1,4 @@
+{-# LANGUAGE DataKinds #-}
 {-# LANGUAGE DerivingStrategies #-}
 {-# LANGUAGE OverloadedStrings #-}
 
@@ -15,6 +16,7 @@ module Prodbox.ControlPlane.ProviderCaller
   , dispatchAuthenticatedProviderIntent
   , dispatchAuthenticatedProviderIntentFresh
   , dispatchAuthenticatedProviderIntentFreshWithOperation
+  , dispatchAuthenticatedProviderIntentAt
   , freshProviderSubmissionKey
   , admitAuthenticatedProviderIntentAt
   , executeAdmittedProviderIntentAt
@@ -24,6 +26,7 @@ where
 import Data.Text (Text)
 import Data.Text qualified as Text
 import Data.Time.Clock.POSIX (getPOSIXTime)
+import Prodbox.ControlPlane.AuthenticatedTransport (AuthenticatedClientTransport)
 import Prodbox.ControlPlane.AuthorityProviderEndpoint
   ( AuthorityProviderClientError
   , ProviderExecutionOutcome
@@ -42,6 +45,7 @@ import Prodbox.ControlPlane.LifecycleAuthorityAuthentication
   , withHostLifecycleAuthorityAuthentication
   , withLifecycleAuthorityAuthenticatedTransport
   , withLifecycleAuthorityProviderAuthenticatedTransport
+  , withLifecycleAuthorityProviderAuthenticatedTransportAt
   )
 import Prodbox.Lifecycle.Authority.Admission
   ( ProviderOperationCleanupOwner (ProviderOperationUnownedByCleanupRun)
@@ -52,6 +56,7 @@ import Prodbox.Lifecycle.Authority.ClientRegistry
   )
 import Prodbox.Lifecycle.Authority.Submission (OperationId)
 import Prodbox.Lifecycle.ProviderWorker.ProviderWork (ProviderIntent)
+import Prodbox.Runtime.Role (RuntimeRole (LifecycleAuthorityRuntime))
 
 data ProviderCallerError
   = ProviderCallerSubmissionKeyInvalid !ClientSubmissionKeyError
@@ -205,11 +210,41 @@ dispatchAuthenticatedProviderIntentFreshWithOperation
   -> IO (Either ProviderCallerError (OperationId, Text))
 dispatchAuthenticatedProviderIntentFreshWithOperation authentication prefix intent = do
   submissionKey <- freshProviderSubmissionKey prefix
+  dispatchProviderIntentUsing
+    (withLifecycleAuthorityProviderAuthenticatedTransport authentication)
+    submissionKey
+    intent
+
+-- | Reuse the caller's exact submission key when retrying a scoped operation.
+dispatchAuthenticatedProviderIntentAt
+  :: [(String, String)]
+  -> LifecycleAuthorityAuthentication
+  -> Text
+  -> ProviderIntent
+  -> IO (Either ProviderCallerError (OperationId, Text))
+dispatchAuthenticatedProviderIntentAt environment authentication =
+  dispatchProviderIntentUsing
+    (withLifecycleAuthorityProviderAuthenticatedTransportAt environment authentication)
+
+dispatchProviderIntentUsing
+  :: ( ( AuthenticatedClientTransport 'LifecycleAuthorityRuntime
+         -> IO (Either AuthorityProviderClientError (OperationId, Text))
+       )
+       -> IO
+            ( Either
+                LifecycleAuthorityAuthenticationError
+                (Either AuthorityProviderClientError (OperationId, Text))
+            )
+     )
+  -> Text
+  -> ProviderIntent
+  -> IO (Either ProviderCallerError (OperationId, Text))
+dispatchProviderIntentUsing connect submissionKey intent =
   case mkClientSubmissionKey submissionKey of
     Left err -> pure (Left (ProviderCallerSubmissionKeyInvalid err))
     Right validated -> do
       dispatched <-
-        withLifecycleAuthorityProviderAuthenticatedTransport authentication $ \transport ->
+        connect $ \transport ->
           dispatchAuthorityProviderIntentWithOperation transport validated intent
       pure $ case dispatched of
         Left err -> Left (ProviderCallerAuthenticationFailed err)

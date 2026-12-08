@@ -39,6 +39,7 @@ import Crypto.Hash.SHA1 qualified as SHA1
 import Data.Aeson
   ( Value (..)
   , eitherDecode
+  , eitherDecodeStrict
   , encode
   , object
   , (.=)
@@ -60,10 +61,13 @@ import Data.Map.Strict qualified as Map
 import Data.Maybe (fromMaybe)
 import Data.Scientific (toBoundedInteger)
 import Data.Text qualified as Text
+import Data.Text.Encoding qualified as TextEncoding
 import Data.Text.IO qualified as TextIO
 import Data.Time.Clock.POSIX (getPOSIXTime)
 import Data.Word (Word8)
 import GHC.Conc (threadWaitRead)
+import Network.HTTP.Types.Header (hContentType)
+import Network.HTTP.Types.URI (renderSimpleQuery, urlDecode)
 import Network.Socket
   ( AddrInfo (..)
   , AddrInfoFlag (AI_PASSIVE)
@@ -99,7 +103,11 @@ import Prodbox.Gateway.Logging
   , logStructuredAt
   , severityFromLogLevel
   )
-import Prodbox.Result (Result (..))
+import Prodbox.Http.Client
+  ( HttpConfig (httpRequestTimeoutMicros)
+  , defaultHttpConfig
+  , httpRequestRawBounded
+  )
 import Prodbox.Settings.SecretRef
   ( SecretRef
   , SecretRefError (..)
@@ -107,11 +115,6 @@ import Prodbox.Settings.SecretRef
   , renderSecretRefError
   , resolveSecretRef
   , resolveSecretRefFromVault
-  )
-import Prodbox.Subprocess
-  ( ProcessOutput (..)
-  , Subprocess (..)
-  , captureSubprocessResult
   )
 import Prodbox.Supervision (withSupervisedChild)
 import Prodbox.Vault.Client
@@ -856,9 +859,11 @@ handleOidcCallback runtime clientSocket request queryParams =
        , Map.lookup "state" queryParams
        , lookupCookie oidcStateCookieName request
        ) of
-    (Just authorizationCode, Just returnedState, Just expectedState)
-      | returnedState == expectedState -> do
-          exchangeResult <- exchangeAuthorizationCode runtime authorizationCode
+    (Just rawCode, Just rawState, Just expectedState)
+      | Right authorizationCode <- decodeParameter rawCode
+      , Right returnedState <- decodeParameter rawState
+      , returnedState == Text.pack expectedState -> do
+          exchangeResult <- exchangeAuthorizationCode runtime (Text.unpack authorizationCode)
           case exchangeResult of
             Left err -> sendPlainTextResponse clientSocket 500 [] err
             Right tokenResponse ->
@@ -883,7 +888,9 @@ handleOidcCallback runtime clientSocket request queryParams =
     (Nothing, _, _) -> sendPlainTextResponse clientSocket 400 [] "authorization code is required"
     (_, Nothing, _) -> sendPlainTextResponse clientSocket 400 [] "state is required"
     (_, _, Nothing) -> sendPlainTextResponse clientSocket 400 [] "missing oidc state cookie"
-    _ -> sendPlainTextResponse clientSocket 400 [] "oidc state did not match"
+    _ -> sendPlainTextResponse clientSocket 400 [] "invalid oidc code or state"
+ where
+  decodeParameter = TextEncoding.decodeUtf8' . urlDecode True . BS8.pack
 
 handleOidcSession :: WebsocketRuntime -> Socket -> HttpRequest -> IO ()
 handleOidcSession runtime clientSocket request =
@@ -1640,45 +1647,34 @@ exchangeAuthorizationCode :: WebsocketRuntime -> String -> IO (Either String Oid
 exchangeAuthorizationCode runtime authorizationCode = do
   config <- currentWebsocketOidcConfig runtime
   let callbackUrl = oidcPublicBaseUrl config ++ "/oidc/callback"
-      tokenUrl = oidcTokenEndpoint config
-  outputResult <-
-    captureSubprocessResult
-      Subprocess
-        { subprocessPath = "curl"
-        , subprocessArguments =
-            [ "-sS"
-            , "--fail-with-body"
-            , "-X"
-            , "POST"
-            , "--data-urlencode"
-            , "grant_type=authorization_code"
-            , "--data-urlencode"
-            , "client_id=" ++ oidcClientId config
-            , "--data-urlencode"
-            , "client_secret=" ++ oidcClientSecret config
-            , "--data-urlencode"
-            , "code=" ++ authorizationCode
-            , "--data-urlencode"
-            , "redirect_uri=" ++ callbackUrl
-            , tokenUrl
-            ]
-        , subprocessEnvironment = Nothing
-        , subprocessWorkingDirectory = Nothing
-        }
-  pure $
-    case outputResult of
-      Failure err -> Left ("failed to exchange authorization code with Keycloak: " ++ trim err)
-      Success output ->
-        case processExitCode output of
-          ExitFailure _ ->
-            Left
-              ( "failed to exchange authorization code with Keycloak: "
-                  ++ trim (processStdout output ++ " " ++ processStderr output)
-              )
-          ExitSuccess ->
-            case eitherDecode (BL8.pack (processStdout output)) of
-              Left _ -> Left "token exchange response was not valid JSON"
-              Right payload -> parseOidcTokenResponse payload
+      utf8 = TextEncoding.encodeUtf8 . Text.pack
+      body =
+        renderSimpleQuery
+          False
+          [ ("grant_type", "authorization_code")
+          , ("client_id", utf8 (oidcClientId config))
+          , ("client_secret", utf8 (oidcClientSecret config))
+          , ("code", utf8 authorizationCode)
+          , ("redirect_uri", utf8 callbackUrl)
+          ]
+  result <-
+    timeout (httpRequestTimeoutMicros defaultHttpConfig) $
+      httpRequestRawBounded
+        defaultHttpConfig
+        (1024 * 1024)
+        "POST"
+        [(hContentType, "application/x-www-form-urlencoded")]
+        (oidcTokenEndpoint config)
+        (Just (BL.fromStrict body))
+  pure $ case result of
+    Nothing -> Left "Keycloak token exchange timed out"
+    Just (Left _) -> Left "Keycloak token exchange did not return a bounded HTTP response"
+    Just (Right (status, _))
+      | status /= 200 ->
+          Left ("Keycloak token exchange returned HTTP " ++ show status)
+    Just (Right (_, response)) -> case eitherDecodeStrict response of
+      Left _ -> Left "token exchange response was not valid JSON"
+      Right payload -> parseOidcTokenResponse payload
 
 parseOidcTokenResponse :: Value -> Either String OidcTokenResponse
 parseOidcTokenResponse payload =

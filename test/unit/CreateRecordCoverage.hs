@@ -80,11 +80,9 @@ tableCases = do
     -- The lane decision and the tag decision are two fields with two reasons.
     sesDecisions `shouldBe` [(OffWriteAheadLane BarNoRegisteredKey, Just RunScopeTagWithheld)]
 
-  it "names the registered native IAM and test-canary creation boundaries" $
+  it "names the remaining native creator outside the registered stack manifest" $
     nativeCreatorModules
-      `shouldBe` [ "src/Prodbox/ControlPlane/ProviderProduction.hs"
-                 , "src/Prodbox/Lifecycle/CredentialProvisioner/ProductionIam.hs"
-                 ]
+      `shouldBe` ["src/Prodbox/Lifecycle/CredentialProvisioner/ProductionIam.hs"]
 
 programRuleCases :: SuiteBuilder ()
 programRuleCases = do

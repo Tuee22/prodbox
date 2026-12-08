@@ -6,6 +6,11 @@ metadata:
     {{- include "api.labels" . | nindent 4 }}
 spec:
   replicas: {{ .Values.replicaCount }}
+  {{- if .Values.local.enabled }}
+  strategy:
+    type: RollingUpdate
+    rollingUpdate: {maxSurge: 1, maxUnavailable: 0}
+  {{- end }}
   selector:
     matchLabels:
       app.kubernetes.io/name: api
@@ -32,8 +37,8 @@ spec:
       {{- end }}
       containers:
         - name: api
-          image: "{{ .Values.image.repository }}:{{ .Values.image.tag }}"
-          imagePullPolicy: Always
+          image: {{ default (printf "%s:%s" .Values.image.repository .Values.image.tag) .Values.image.reference | quote }}
+          imagePullPolicy: {{ if .Values.local.enabled }}IfNotPresent{{ else }}Always{{ end }}
           resources:
             {{- toYaml .Values.resources.api | nindent 12 }}
           args: ["workload", "start", "--config", "/etc/workload/config.dhall"]

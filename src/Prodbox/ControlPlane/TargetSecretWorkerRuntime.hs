@@ -15,6 +15,7 @@ module Prodbox.ControlPlane.TargetSecretWorkerRuntime
   , retainedTargetWorkerRewrapBoundary
   , TargetSecretWorkerRuntimeError (..)
   , renderTargetSecretWorkerRuntimeRefusal
+  , targetSecretWorkerRuntimeRefusalTokens
   , targetSecretWorkerTlsHomeRewrapRefusalTokens
   , targetSecretWorkerTlsApplyRefusalTokens
   , classifyTlsHomeRewrapWorkerResult
@@ -360,11 +361,28 @@ data TargetSecretWorkerRuntimeError
   | TargetSecretWorkerUnhandledException
   deriving stock (Eq, Show)
 
--- | Closed, value-free refusal carried by the authenticated provisional
--- frame. Existing non-TLS failures retain their rollout token; TLS operations
--- are refined only far enough to select their exact typed failure family.
+-- | The closed, value-free runtime refusal carried by the provisional frame.
 renderTargetSecretWorkerRuntimeRefusal :: TargetSecretWorkerRuntimeError -> Text
 renderTargetSecretWorkerRuntimeRefusal runtimeError = case runtimeError of
+  TargetSecretWorkerStdinReadFailed -> renderRuntimeRefusal StdinReadFailed
+  TargetSecretWorkerStdinTooLarge {} -> renderRuntimeRefusal StdinTooLarge
+  TargetSecretWorkerFrameRejected {} -> renderRuntimeRefusal FrameRejected
+  TargetSecretWorkerPodUidReadFailed -> renderRuntimeRefusal PodUidReadFailed
+  TargetSecretWorkerPodUidInvalid -> renderRuntimeRefusal PodUidInvalid
+  TargetSecretWorkerPodNameReadFailed -> renderRuntimeRefusal PodNameReadFailed
+  TargetSecretWorkerPodNameInvalid -> renderRuntimeRefusal PodNameInvalid
+  TargetSecretWorkerFrameBindingMismatch -> renderRuntimeRefusal FrameBindingMismatch
+  TargetSecretWorkerClockUnavailable -> renderRuntimeRefusal ClockUnavailable
+  TargetSecretWorkerVaultLoginUnavailable -> renderRuntimeRefusal VaultLoginUnavailable
+  TargetSecretWorkerCleanupAuthorizationUnavailable -> renderRuntimeRefusal CleanupAuthorizationUnavailable
+  TargetSecretWorkerVaultSessionCleanupUnavailable -> renderRuntimeRefusal VaultSessionCleanupUnavailable
+  TargetSecretWorkerTrustUnavailable -> renderRuntimeRefusal TrustUnavailable
+  TargetSecretWorkerIntentRejected -> renderRuntimeRefusal IntentRejected
+  TargetSecretWorkerExecutionPermitRejected {} -> renderRuntimeRefusal ExecutionPermitRejected
+  TargetSecretWorkerAttestationRejected -> renderRuntimeRefusal AttestationRejected
+  TargetSecretWorkerRewrapUnavailable -> renderRuntimeRefusal RewrapUnavailable
+  TargetSecretWorkerExecutionRefused {} -> renderRuntimeRefusal ExecutionRefused
+  TargetSecretWorkerOperationRefused -> renderRuntimeRefusal OperationRefused
   TargetSecretWorkerTlsRetainProductionBoundaryUnavailable ->
     "tls-retain/production-boundary-unavailable"
   TargetSecretWorkerTlsRetainFailed targetError ->
@@ -378,7 +396,57 @@ renderTargetSecretWorkerRuntimeRefusal runtimeError = case runtimeError of
   TargetSecretWorkerTlsRestoreFailed targetError ->
     "tls-restore/" <> renderTlsTargetAgentError targetError
   TargetSecretWorkerTlsRestoreBadRequest -> "tls-restore/bad-request"
-  _ -> "target-worker-materialization-refused"
+  TargetSecretWorkerUnhandledException -> renderRuntimeRefusal UnhandledException
+
+data TargetWorkerRuntimeRefusal
+  = StdinReadFailed
+  | StdinTooLarge
+  | FrameRejected
+  | PodUidReadFailed
+  | PodUidInvalid
+  | PodNameReadFailed
+  | PodNameInvalid
+  | FrameBindingMismatch
+  | ClockUnavailable
+  | VaultLoginUnavailable
+  | CleanupAuthorizationUnavailable
+  | VaultSessionCleanupUnavailable
+  | TrustUnavailable
+  | IntentRejected
+  | ExecutionPermitRejected
+  | AttestationRejected
+  | RewrapUnavailable
+  | ExecutionRefused
+  | OperationRefused
+  | UnhandledException
+  deriving stock (Bounded, Enum)
+
+targetSecretWorkerRuntimeRefusalTokens :: [Text]
+targetSecretWorkerRuntimeRefusalTokens = map renderRuntimeRefusal [minBound .. maxBound]
+
+renderRuntimeRefusal :: TargetWorkerRuntimeRefusal -> Text
+renderRuntimeRefusal refusal =
+  "runtime/" <> case refusal of
+    StdinReadFailed -> "stdin-read-failed"
+    StdinTooLarge -> "stdin-too-large"
+    FrameRejected -> "frame-rejected"
+    PodUidReadFailed -> "pod-uid-read-failed"
+    PodUidInvalid -> "pod-uid-invalid"
+    PodNameReadFailed -> "pod-name-read-failed"
+    PodNameInvalid -> "pod-name-invalid"
+    FrameBindingMismatch -> "frame-binding-mismatch"
+    ClockUnavailable -> "clock-unavailable"
+    VaultLoginUnavailable -> "vault-login-unavailable"
+    CleanupAuthorizationUnavailable -> "cleanup-authorization-unavailable"
+    VaultSessionCleanupUnavailable -> "vault-session-cleanup-unavailable"
+    TrustUnavailable -> "trust-unavailable"
+    IntentRejected -> "intent-rejected"
+    ExecutionPermitRejected -> "execution-permit-rejected"
+    AttestationRejected -> "attestation-rejected"
+    RewrapUnavailable -> "rewrap-unavailable"
+    ExecutionRefused -> "execution-refused"
+    OperationRefused -> "operation-refused"
+    UnhandledException -> "unhandled-exception"
 
 renderTlsHomeRewrapTargetError :: TlsTargetAgentError -> Text
 renderTlsHomeRewrapTargetError targetError = case targetError of

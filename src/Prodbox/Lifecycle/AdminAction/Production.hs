@@ -14,7 +14,8 @@ import Data.Text qualified as Text
 import Data.Text.Encoding qualified as TextEncoding
 import Numeric.Natural (Natural)
 import Prodbox.Aws.CredentialHandle
-  ( mkBaseCredentialHandle
+  ( baseCredentialHandleFromSettings
+  , mkBaseCredentialHandle
   )
 import Prodbox.Aws.Native.ServiceQuotas
   ( QuotaIncreaseRequest (..)
@@ -24,7 +25,11 @@ import Prodbox.Aws.Native.ServiceQuotas
   , ServiceQuotaValue (..)
   , ServiceQuotasClient (..)
   , newServiceQuotasClient
+  , storageCanaryQuotaCode
+  , storageCanaryQuotaRegion
+  , storageCanaryQuotaService
   )
+import Prodbox.Aws.Native.Sts qualified as Sts
 import Prodbox.Aws.Native.Wire
   ( AwsClientError (AwsAmbiguousOutcome)
   , httpSend
@@ -85,7 +90,8 @@ import Prodbox.Lifecycle.AdminAction.Execution
   , mkReconcileQuotaInterpreter
   )
 import Prodbox.Lifecycle.AdminAction.Protocol
-  ( AdminDestroyAwsSesPlan (..)
+  ( AdminActionPlan (AdminReconcileQuotaPlanAction)
+  , AdminDestroyAwsSesPlan (..)
   , AdminLegacyBackendPlan (..)
   , AdminLegacyMigrationReadBack
   , AdminQuotaItemReadBack
@@ -94,6 +100,8 @@ import Prodbox.Lifecycle.AdminAction.Protocol
   , AdminTargetGenerationReadBack
   , SignedAdminActionPermit
   , adminActionPermitAuthorityScope
+  , adminActionPermitOperationId
+  , adminActionPermitPlan
   , adminRetainedCustodyTargetId
   , adminTargetGenerationTargetId
   , signedAdminActionPermitCore
@@ -131,13 +139,14 @@ loadProductionAdminActionInterpreters
   -> SignedAdminActionPermit
   -> IO (Either Text (AdminActionInterpreters IO))
 loadProductionAdminActionInterpreters repoRoot credentials session permit = do
+  quotaScope <- verifyScopedQuotaCredentials credentials permit
   signerResult <-
     resolveTransitRequestSigningCapability
       session
       CallerAdminActionRunner
       (controlPlaneSigningKeyRefFor CallerAdminActionRunner)
-  smtpPrimitive <- awsSesSmtpIamDestroyPrimitive repoRoot credentials
   pure $ do
+    quotaScope
     signer <- signerResult
     bounds <-
       mapLeft
@@ -162,9 +171,14 @@ loadProductionAdminActionInterpreters repoRoot credentials session permit = do
           mkDestroyAwsSesInterpreter
             (\plan _ -> pure (AdminObservedAbsent (adminDestroyConsumerReceiptDigest plan)))
             (\plan _ -> pure (AdminObservedAbsent (adminDestroyProviderAbsenceReceiptDigest plan)))
-            ( \_ operationId -> residueObservation <$> observeAwsSesSmtpIamDestroyPrimitive smtpPrimitive operationId
+            ( \_ operationId -> do
+                primitive <- awsSesSmtpIamDestroyPrimitive repoRoot credentials
+                residueObservation <$> observeAwsSesSmtpIamDestroyPrimitive primitive operationId
             )
-            (\_ operationId -> applyAwsSesSmtpIamDestroyPrimitive smtpPrimitive operationId)
+            ( \_ operationId -> do
+                primitive <- awsSesSmtpIamDestroyPrimitive repoRoot credentials
+                applyAwsSesSmtpIamDestroyPrimitive primitive operationId
+            )
             (observeTargets bounds providersFor permit)
             (destroyTargets bounds providersFor permit)
             (observeCustody bounds providersFor permit)
@@ -178,6 +192,26 @@ loadProductionAdminActionInterpreters repoRoot credentials session permit = do
             (observeQuotaReconcile bounds authorityProviders permit)
             (applyQuotaReconcile credentials bounds authorityProviders permit)
     Right (mkAdminActionInterpreters destroy migration quota)
+
+verifyScopedQuotaCredentials :: Credentials -> SignedAdminActionPermit -> IO (Either Text ())
+verifyScopedQuotaCredentials credentials permit = case adminActionPermitPlan core of
+  AdminReconcileQuotaPlanAction [request]
+    | adminQuotaRequestServiceCode request == storageCanaryQuotaService
+    , adminQuotaRequestCode request == storageCanaryQuotaCode
+    , adminQuotaRequestRegion request == storageCanaryQuotaRegion
+    , [account, _] <-
+        maybe [] (Text.splitOn "-") (Text.stripPrefix "s3-quota-" (adminActionPermitOperationId core)) ->
+        case baseCredentialHandleFromSettings credentials of
+          Left _ -> pure (Left "the quota worker credential is invalid")
+          Right handle -> do
+            observed <- Sts.getCallerIdentity (Sts.newStsClient handle httpSend)
+            pure $ case observed of
+              Right identity | Sts.callerIdentityAccount identity == account -> Right ()
+              _ -> Left "the signed quota account could not be confirmed"
+  AdminReconcileQuotaPlanAction _ -> pure (Left "the signed plan does not name the delivered S3 quota")
+  _ -> pure (Right ())
+ where
+  core = signedAdminActionPermitCore permit
 
 adminPermitAuthorityScope :: SignedAdminActionPermit -> Either Text Text
 adminPermitAuthorityScope permit =

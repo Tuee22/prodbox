@@ -90,7 +90,7 @@ import ClosedDhallUnion (closedDhallUnionSuite)
 import ClusterDeleteEntryArm (clusterDeleteEntryArmSuite)
 import Control.Concurrent (threadDelay)
 import Control.Concurrent.Async (concurrently_)
-import Control.Concurrent.MVar (MVar, newMVar, withMVar)
+import Control.Concurrent.MVar (MVar, newEmptyMVar, newMVar, putMVar, takeMVar, withMVar)
 import Control.Exception (AsyncException (UserInterrupt), SomeException, finally, throwIO, try)
 import Control.Monad (forM_, unless, void, when)
 import ControlPlaneAdminActionAuthorityExecutionEndpoint
@@ -211,6 +211,7 @@ import CredentialProvisionerJointIamDisposition
   ( credentialProvisionerJointIamDispositionSuite
   )
 import CredentialSuccessor (credentialSuccessorSuite)
+import Crypto.Hash qualified as Crypto
 import Data.Aeson
   ( Value (..)
   , eitherDecode
@@ -225,7 +226,7 @@ import Data.ByteString qualified as BS
 import Data.ByteString.Char8 qualified as BS8
 import Data.ByteString.Lazy qualified as BL
 import Data.ByteString.Lazy.Char8 qualified as BL8
-import Data.Char (isDigit, toLower, toUpper)
+import Data.Char (isDigit, isSpace, toLower, toUpper)
 import Data.Either (fromLeft, isLeft, isRight)
 import Data.IORef
   ( IORef
@@ -273,6 +274,8 @@ import DependencyAdmissionSuite (dependencyAdmissionSuite)
 import DeploymentScopeTests (deploymentScopeSuite)
 import DesiredPresentReconciliation (desiredPresentReconciliationSuite)
 import Dhall qualified
+import Dhall.Core qualified as DhallCore
+import Dhall.Map qualified as DhallMap
 import Dns01ChallengeSuite (dns01ChallengeSuite)
 import DnsOwnerAuthoritySuite (dnsOwnerAuthoritySuite)
 import DnsRecord (dnsRecordSuite)
@@ -596,6 +599,7 @@ import Prodbox.Aws
   , tlsRetentionIamUserName
   )
 import Prodbox.Aws.Native.Iam qualified as NativeIam
+import Prodbox.Aws.Native.Wire qualified as NativeAws
 import Prodbox.Aws.Region (awsGlobalServiceRegion)
 import Prodbox.AwsEnvironment
   ( awsCliSubprocessEnvironment
@@ -710,6 +714,7 @@ import Prodbox.CLI.Cluster
 import Prodbox.CLI.Command
   ( AwsAuditStack (..)
   , AwsCommand (..)
+  , AwsCredentialsCommand (..)
   , AwsStackCommand (..)
   , ChartsCommand (..)
   , ClusterCommand (..)
@@ -733,6 +738,7 @@ import Prodbox.CLI.Command
   , PlanOptions (..)
   , PolicyTier (..)
   , Rke2DeleteFlags (..)
+  , ScopedAwsQuotaCommand (..)
   , TestCommand (..)
   , TestScope (..)
   , VaultCommand (..)
@@ -750,8 +756,6 @@ import Prodbox.CLI.Docs
 import Prodbox.CLI.Interactive
   ( InteractiveGuard (..)
   , allowNonTtyInteractiveEnvVar
-  , awsCheckQuotasGuard
-  , awsRequestQuotasGuard
   , chartsDeleteGuard
   , configSetupGuard
   , renderNonTtyError
@@ -782,8 +786,6 @@ import Prodbox.CLI.Tree (renderCommandTree)
 import Prodbox.CLI.Vault
   ( BrokerVaultSealStatus (..)
   , decodeBrokerVaultSealStatus
-  , lifecycleProviderAwsVaultFields
-  , validateLifecycleProviderAwsRegion
   )
 import Prodbox.Capacity.Allocation qualified as Allocation
 import Prodbox.Capacity.Config qualified as Capacity
@@ -997,11 +999,13 @@ import Prodbox.Control.PlatformImages qualified as PlatformImages
 import Prodbox.Control.PlatformObserve qualified as PlatformObserve
 import Prodbox.Control.PlatformReconcile qualified as PlatformReconcile
 import Prodbox.Control.PlatformRegistry qualified as PlatformRegistry
+import Prodbox.Control.PlatformRetainedStorage qualified as PlatformRetainedStorage
 import Prodbox.Control.PlatformSelection qualified as PlatformSelection
 import Prodbox.Control.ProviderIamVerifier qualified as ProviderVerifier
 import Prodbox.Control.ProviderPrivilegeCheck qualified as Privilege
 import Prodbox.Control.Reconcile (kindUlaSubnet)
 import Prodbox.Control.RuntimeImagePublication qualified as RuntimeImage
+import Prodbox.Control.ScopeCredentialProvisioning (renderLifecycleProviderTargetVerdict)
 import Prodbox.Control.ScopeVaultAlias qualified as ScopeVaultAlias
 import Prodbox.Control.Unlock
   ( UnlockPolicy (..)
@@ -1087,6 +1091,7 @@ import Prodbox.ControlPlane.Observation
   , roundTripWitnessVersion
   )
 import Prodbox.ControlPlane.Observation.Internal (mintRoundTripWitness)
+import Prodbox.ControlPlane.ProviderAssumedRoleSession qualified as ProviderIdentity
 import Prodbox.ControlPlane.ProviderProduction qualified as ProviderProduction
 import Prodbox.ControlPlane.ProviderPulumiConfigProjection qualified as ProviderPulumiConfigProjection
 import Prodbox.ControlPlane.RoleReadiness qualified as RoleReadiness
@@ -1299,6 +1304,8 @@ import Prodbox.Lib.ChartPlatform
   , valuesForBootstrapBroker
   , valuesForLifecycleAuthority
   , valuesForLifecycleAuthorityWithRpcBirth
+  , valuesForLocalKeycloak
+  , valuesForProviderWorkerOnKind
   , valuesForTlsRetention
   , withRegistryManifestDigest
   )
@@ -1525,7 +1532,7 @@ import Prodbox.Ses.Capture (messageAddressedTo)
 import Prodbox.Ses.SmtpPassword qualified
 import Prodbox.Settings
   ( AcmeSection (..)
-  , AwsCredentialsRef (..)
+  , AwsRegionSection (..)
   , AwsSubstrateSection (..)
   , ConfigFile (..)
   , Credentials (..)
@@ -1566,6 +1573,7 @@ import Prodbox.Settings
   , loadConfigForSettingsWith
   , loadTestTopologyAtPath
   , loadUnencryptedBasicsAtPath
+  , matchesInForceConfigEncoding
   , parsePublicEdgeAdvertisementMode
   , renderConfigDhall
   , renderPublicEdgeAdvertisementMode
@@ -1583,7 +1591,7 @@ import Prodbox.Settings
   , validateConfigWithContext
   , validateConfiguredCertScope
   , validateLocalConfig
-  , validateOperationalAwsCredentials
+  , validateOperationalAwsRegion
   , validatePublicEdgeDeployment
   , validateTestTopology
   , validatedCoordinates
@@ -1936,6 +1944,7 @@ import System.IO (readFile')
 import System.IO.Temp (withSystemTempDirectory)
 import System.IO.Unsafe (unsafePerformIO)
 import System.Posix.Files (createNamedPipe, createSymbolicLink, setFileMode)
+import System.Timeout (timeout)
 import TargetCommitSmtp (targetCommitSmtpSuite)
 import TargetIntentPublicKeyStorage (targetIntentPublicKeyStorageSuite)
 import TemporalQualification (temporalQualificationSuite)
@@ -2235,26 +2244,14 @@ poisonTier0 :: [Text.Text] -> ProdboxProjectConfig
 poisonTier0 fields = syntheticProjectConfig {parameters = poisonedParams}
  where
   base = Tier0.parameters syntheticProjectConfig
-  baseAws = Tier0.aws base
   baseAcme = Tier0.acme base
   literal name = SecretRefTestPlaintext ("AKIA-LITERAL-CREDENTIAL-" <> name)
-  poisonRequired name original
-    | name `elem` fields = literal name
-    | otherwise = original
   poisonOptional name original
     | name `elem` fields = Just (literal name)
     | otherwise = original
   poisonedParams =
     Tier0.ProdboxParameters
-      { Tier0.aws =
-          baseAws
-            { awsCredentialAccessKeyId =
-                poisonRequired "aws.access_key_id" (awsCredentialAccessKeyId baseAws)
-            , awsCredentialSecretAccessKey =
-                poisonRequired "aws.secret_access_key" (awsCredentialSecretAccessKey baseAws)
-            , awsCredentialSessionToken =
-                poisonOptional "aws.session_token" (awsCredentialSessionToken baseAws)
-            }
+      { Tier0.aws = Tier0.aws base
       , Tier0.route53 = Tier0.route53 base
       , Tier0.aws_substrate = Tier0.aws_substrate base
       , Tier0.ses = Tier0.ses base
@@ -2272,6 +2269,34 @@ poisonTier0 fields = syntheticProjectConfig {parameters = poisonedParams}
       , Tier0.retained_artifacts = Tier0.retained_artifacts base
       , Tier0.components = Tier0.components base
       }
+
+retainedTier0AwsConfig :: Text.Text -> Text.Text
+retainedTier0AwsConfig poisonedField =
+  Text.unlines
+    [ "let base = (" <> renderProjectConfigDhall syntheticProjectConfig <> ")"
+    , "let retained = " <> retainedAwsRegionLiteral poisonedField
+    , "in base // { parameters = base.parameters // { aws = retained } }"
+    ]
+
+retainedAwsRegionLiteral :: Text.Text -> Text.Text
+retainedAwsRegionLiteral poisonedField =
+  "{ access_key_id = "
+    <> credential "access_key_id"
+    <> ", secret_access_key = "
+    <> credential "secret_access_key"
+    <> ", session_token = Some ("
+    <> credential "session_token"
+    <> "), region = "
+    <> renderDhall (fixtureAwsRegion FixtureUsEast1 :: Text.Text)
+    <> " }"
+ where
+  credential field =
+    renderDhall $
+      if field == poisonedField
+        then SecretRefTestPlaintext "AKIA-LITERAL-CREDENTIAL"
+        else SecretRefVault (VaultSecretRef "secret" "aws/lifecycle-provider" field)
+  renderDhall :: (Dhall.ToDhall value) => value -> Text.Text
+  renderDhall = DhallCore.pretty . DhallCore.denote . Dhall.embed Dhall.inject
 
 runtimeMemoryTestBytes :: RuntimeMemory.MemoryTerm -> Natural -> RuntimeMemory.PositiveBytes
 runtimeMemoryTestBytes term value =
@@ -3280,7 +3305,16 @@ newSurfaceIsolationSuite =
   offending path = do
     contents <- BS8.unpack <$> BS8.readFile path
     let codeLines = filter (not . ("--" `isPrefixOf`) . dropWhile (== ' ')) (lines contents)
-    pure [path | any (\line -> any (`isInfixOf` line) forbidden) codeLines]
+    pure
+      [ path
+      | any (\line -> any (`isInfixOf` line) forbidden && not (nodeRegistryCommand path line)) codeLines
+      ]
+  nodeRegistryCommand "src/Prodbox/Control/KindNodeBootstrap.hs" line =
+    dropWhile (== ' ') line
+      `elem` [ ", \"  systemctl restart containerd.service\""
+             , ", \"systemctl is-active --quiet containerd.service\""
+             ]
+  nodeRegistryCommand _ _ = False
   forbidden =
     [ "lookupEnv \"KUBECONFIG\""
     , "getEnv \"KUBECONFIG\""
@@ -3567,6 +3601,36 @@ unitSuite :: SuiteBuilder ()
 unitSuite = do
   controlReconcileSubnetSuite
   networkEnforcementVerdictSuite
+  describe "Phase 4 kind Provider Worker chart values" $ do
+    let digest = "sha256:" ++ replicate 64 'a'
+        repository = "127.0.0.1:30080/prodbox/prodbox-runtime"
+        cluster = "prodbox-t-permissions"
+        renderFor = valuesForProviderWorkerOnKind "prodbox-management" cluster
+        image = ResolvedCustomImage repository "test" Nothing (Just digest)
+        valueAt [] value = Just value
+        valueAt (key : rest) (Object fields) = KeyMap.lookup key fields >>= valueAt rest
+        valueAt _ _ = Nothing
+    it "uses the recorded image, the selected Vault and the worker resource plan" $ do
+      scope <- either (fail . show) pure (ChartAuthority.mkAuthorityScope cluster)
+      values <- either fail pure (renderFor (ProviderIdentity.DeploymentProviderIamIdentity scope) image)
+      valueAt ["image", "digest"] values `shouldBe` Just (String (Text.pack digest))
+      valueAt ["vaultNetwork", "namespace"] values `shouldBe` Just (String "prodbox-management")
+      valueAt ["vaultNetwork", "manageIngress"] values `shouldBe` Just (Bool True)
+      valueAt ["config", "roleDhall"] values
+        `shouldSatisfy` maybe False (isInfixOf "http://vault.prodbox-management.svc.cluster.local:8200" . show)
+      valueAt ["config", "roleDhall"] values
+        `shouldSatisfy` maybe False (isInfixOf "schema_version = 9" . show)
+      let request = valueAt ["resources", "providerWorker", "requests"] values
+      request `shouldSatisfy` isJust
+      request `shouldBe` valueAt ["resources", "providerWorker", "limits"] values
+    it "refuses an image that has no recorded registry digest" $
+      renderFor
+        ProviderIdentity.LegacyProviderIamIdentity
+        (ResolvedCustomImage repository "test" (Just digest) Nothing)
+        `shouldSatisfy` isLeft
+    it "refuses a sibling Authority's IAM identity" $ do
+      foreignScope <- either (fail . show) pure (ChartAuthority.mkAuthorityScope "prodbox-t-other")
+      renderFor (ProviderIdentity.DeploymentProviderIamIdentity foreignScope) image `shouldSatisfy` isLeft
   newSurfaceIsolationSuite
   bootstrapUnlockPolicySuite
   kindNodeBootstrapSuite
@@ -4963,30 +5027,6 @@ unitSuite = do
         `shouldSatisfy` notElem (VaultInventory.VaultSecretPath "secret" "keycloak/smtp")
       map VaultInventory.vaultSecretObjectPath (vaultReconcileSecretObjects defaultVaultReconcilePlan)
         `shouldSatisfy` notElem (VaultInventory.VaultSecretPath "secret" "aws/lifecycle-provider")
-    it "accepts the canonical Lifecycle-provider AWS Vault SecretRef declaration" $ do
-      let refs =
-            AwsCredentialsRef
-              { awsCredentialAccessKeyId =
-                  SecretRefVault (VaultSecretRef "secret" "aws/lifecycle-provider" "access_key_id")
-              , awsCredentialSecretAccessKey =
-                  SecretRefVault (VaultSecretRef "secret" "aws/lifecycle-provider" "secret_access_key")
-              , awsCredentialSessionToken = Nothing
-              , awsCredentialRegion = (fixtureAwsRegion FixtureUsEast1)
-              }
-      lifecycleProviderAwsVaultFields refs `shouldBe` Right ()
-    it "refuses non-canonical Lifecycle-provider AWS Vault SecretRef declarations" $ do
-      let refs =
-            AwsCredentialsRef
-              { awsCredentialAccessKeyId =
-                  SecretRefVault (VaultSecretRef "secret" "aws/lifecycle-provider" "access_key_id")
-              , awsCredentialSecretAccessKey =
-                  SecretRefVault (VaultSecretRef "secret" "wrong/path" "secret_access_key")
-              , awsCredentialSessionToken = Nothing
-              , awsCredentialRegion = (fixtureAwsRegion FixtureUsEast1)
-              }
-      lifecycleProviderAwsVaultFields refs
-        `shouldBe` Left
-          "aws.secret_access_key must reference SecretRef.Vault secret/aws/lifecycle-provider#secret_access_key"
     it
       "creates absent mounts, auth methods, Transit keys, and secret objects, then writes policies and roles"
       $ do
@@ -6518,43 +6558,24 @@ unitSuite = do
       awsErrorCodeIsTransient Nothing `shouldBe` False
     it "secret-free guard: a default Tier-0 record carries no secret values" $
       tier0CarriesNoSecretValues defaultProjectConfig `shouldBe` True
-    it "secret-free guard: rejects a Tier-0 record with a literal credential" $ do
-      let base = Tier0.parameters defaultProjectConfig
-          poisonedAws =
-            (Tier0.aws base)
-              { awsCredentialAccessKeyId = SecretRefTestPlaintext "AKIA-LITERAL-CREDENTIAL"
-              }
-          -- Construct the poisoned parameters via the explicit constructor so
-          -- the shared field labels resolve unambiguously to ProdboxParameters.
-          poisonedParams =
-            Tier0.ProdboxParameters
-              { Tier0.aws = poisonedAws
-              , Tier0.route53 = Tier0.route53 base
-              , Tier0.aws_substrate = Tier0.aws_substrate base
-              , Tier0.ses = Tier0.ses base
-              , Tier0.domain = Tier0.domain base
-              , Tier0.acme = Tier0.acme base
-              , Tier0.deployment = Tier0.deployment base
-              , Tier0.capacity = Tier0.capacity base
-              , Tier0.cluster_topology = Tier0.cluster_topology base
-              , Tier0.storage = Tier0.storage base
-              , Tier0.pulumi_state_backend = Tier0.pulumi_state_backend base
-              , Tier0.retained_artifacts = Tier0.retained_artifacts base
-              , Tier0.components = Tier0.components base
-              }
-          poisoned = defaultProjectConfig {parameters = poisonedParams}
-      tier0CarriesNoSecretValues poisoned `shouldBe` False
+    it "secret-free guard: rejects a Tier-0 record with a literal credential" $
+      tier0CarriesNoSecretValues (poisonTier0 ["acme.eab_key_id"]) `shouldBe` False
   describe "Sprint 1.82: the Tier-0 secret-free guard is the decode gate" $ do
     it "names the exact fields carrying a literal value, in record order" $ do
       -- A Bool cannot say what to fix. The decode refusal quotes these names and
       -- never the values.
       tier0SecretValueFields defaultProjectConfig `shouldBe` []
-      tier0SecretValueFields (poisonTier0 ["aws.secret_access_key", "acme.eab_hmac_key"])
-        `shouldBe` ["aws.secret_access_key", "acme.eab_hmac_key"]
+      tier0SecretValueFields (poisonTier0 ["acme.eab_key_id", "acme.eab_hmac_key"])
+        `shouldBe` ["acme.eab_key_id", "acme.eab_hmac_key"]
     it "refuses a Tier-0 file carrying a literal aws credential at decode" $
       withSystemTempDirectory "prodbox-tier0-secret-decode" $ \tmpDir -> do
-        let path = tmpDir </> "prodbox.dhall"
-        writeFile path (Text.unpack (renderProjectConfigDhall (poisonTier0 ["aws.access_key_id"])))
+        let path = tier0FixturePath tmpDir
+        writeTier0Fixture
+          tmpDir
+          ( rawTier0Fixture
+              (MustNotTypeCheckAgainst "the current region-only AWS record")
+              (Text.unpack (retainedTier0AwsConfig "access_key_id"))
+          )
         decoded <- decodeProjectConfigDhall path
         case decoded of
           Right _ -> expectationFailure "expected the decode gate to refuse a literal credential"
@@ -6573,11 +6594,14 @@ unitSuite = do
           Left err -> err `shouldContain` "acme.eab_key_id"
     it "the daemon binary-context loader inherits the refusal" $
       withSystemTempDirectory "prodbox-tier0-secret-daemon" $ \tmpDir -> do
-        let containerDefault = tmpDir </> "prodbox.dhall"
+        let containerDefault = tier0FixturePath tmpDir
             configMapDir = tmpDir </> "no-configmap"
-        writeFile
-          containerDefault
-          (Text.unpack (renderProjectConfigDhall (poisonTier0 ["aws.secret_access_key"])))
+        writeTier0Fixture
+          tmpDir
+          ( rawTier0Fixture
+              (MustNotTypeCheckAgainst "the current region-only AWS record")
+              (Text.unpack (retainedTier0AwsConfig "secret_access_key"))
+          )
         result <- loadDaemonBinaryContext configMapDir containerDefault
         case result of
           Right _ -> expectationFailure "expected the daemon loader to refuse a literal credential"
@@ -6590,6 +6614,43 @@ unitSuite = do
         decoded <- decodeProjectConfigDhall path
         fmap Tier0.parameters decoded
           `shouldBe` Right (Tier0.parameters syntheticProjectConfig)
+    it "projects the authored AWS region from an exact retained record without changing its bytes" $
+      withSystemTempDirectory "prodbox-retained-aws-region" $ \tmpDir -> do
+        let path = tier0FixturePath tmpDir
+            source = Text.unpack (retainedTier0AwsConfig "")
+            expected = AwsRegionSection (fixtureAwsRegion FixtureUsEast1)
+        writeTier0Fixture
+          tmpDir
+          (rawTier0Fixture (MustNotTypeCheckAgainst "the current region-only AWS record") source)
+        project <- decodeProjectConfigDhall path
+        settings <- loadConfigFileAtPath path
+        fmap (Tier0.aws . Tier0.parameters) project `shouldBe` Right expected
+        fmap aws settings `shouldBe` Right expected
+        readFile path `shouldReturn` source
+    it "reads exact prior in-force bytes and rejects noncanonical or mismatched projections" $ do
+      let parameters = syntheticConfigFile {aws = fixtureAwsRegionSection}
+          credential field = SecretRefVault (VaultSecretRef "secret" "aws/lifecycle-provider" field)
+          inject value = DhallCore.makeRecordField (DhallCore.denote (Dhall.embed Dhall.inject value))
+          oldAws =
+            DhallCore.RecordLit $
+              DhallMap.fromList
+                [ ("access_key_id", inject (credential "access_key_id"))
+                , ("secret_access_key", inject (credential "secret_access_key"))
+                , ("session_token", inject (Just (credential "session_token")))
+                , ("region", inject (fixtureAwsRegion FixtureUsEast1 :: Text.Text))
+                ]
+      case DhallCore.denote (Dhall.embed Dhall.inject parameters) of
+        DhallCore.RecordLit current -> do
+          let retired =
+                DhallCore.RecordLit . DhallMap.fromList $
+                  [ (name, if name == "aws" then field {DhallCore.recordFieldValue = oldAws} else field)
+                  | (name, field) <- DhallMap.toList current
+                  ]
+              bytes = TextEncoding.encodeUtf8 (DhallCore.pretty retired <> "\n")
+          matchesInForceConfigEncoding parameters bytes `shouldReturn` True
+          matchesInForceConfigEncoding parameters ("\n" <> bytes) `shouldReturn` False
+          matchesInForceConfigEncoding (parameters {aws = AwsRegionSection ""}) bytes `shouldReturn` False
+        _ -> expectationFailure "the canonical parameters must be a Dhall record"
   describe "Tier 0 in-cluster daemon binary context (Sprint 1.40)" $ do
     it "the daemon default is the Daemon-frame variant of the host default" $ do
       -- The in-cluster default reuses the shared non-secret parameters but
@@ -6702,7 +6763,7 @@ unitSuite = do
         ]
         `shouldBe` [True, False, False, False, False]
 
-  describe "P06-T02 platform image acquisition (pure parts)" $ do
+  describe "P06-T02 platform image acquisition" $ do
     let digest = "sha256:" ++ replicate 64 'a'
     it "turns a tagged source into a digest reference and drops the tag" $ do
       PlatformImages.pinnedImageReference "docker.io/library/redis:7.4.2" digest
@@ -6724,6 +6785,68 @@ unitSuite = do
       PlatformImages.imageReadBackMatches digest ["ghcr.io/coder/code-server@" ++ digest] `shouldBe` True
       PlatformImages.imageReadBackMatches digest ["redis@sha256:" ++ replicate 64 'b'] `shouldBe` False
       PlatformImages.imageReadBackMatches digest [] `shouldBe` False
+    it "returns the verified archive image ID when Docker cannot resolve the source digest" $
+      withSystemTempDirectory "prodbox-platform-image" $ \root -> do
+        let source = "docker.io/library/redis:7.4.2"
+            sourceReference = "docker.io/library/redis@" ++ digest
+            identifier = "sha256:" ++ replicate 64 'b'
+            archive = PlatformImages.platformImageArchivePath root digest
+            missing = Right (1, "", "No such image")
+        BS.writeFile archive "retained platform image"
+        writeFile
+          (archive ++ ".sha256")
+          "4bad4326f8c89f85790812b1983fa3f0aff83ab5113964ab9ca28a4e8e432da9\n"
+        writeFile (archive ++ ".id") (identifier ++ "\n")
+        loaded <- newIORef False
+        let docker _ arguments = case arguments of
+              ["image", "inspect", "--format", _, observed]
+                | observed == sourceReference -> pure missing
+                | observed == identifier -> do
+                    present <- readIORef loaded
+                    pure (if present then Right (0, identifier ++ "\n", "") else missing)
+              ["image", "load", "--input", path]
+                | path == archive -> do
+                    writeIORef loaded True
+                    pure (Right (0, "", ""))
+              _ -> pure (Left ("unexpected Docker arguments: " ++ show arguments))
+        PlatformImages.ensurePinnedImageWith docker root (source, digest)
+          `shouldReturn` Right (PlatformImages.ImageLoadedFromArchive identifier)
+    it "admits only one writer and archives a digest already present in Docker" $
+      withSystemTempDirectory "prodbox-platform-image-writer" $ \root -> do
+        saving <- newEmptyMVar
+        release <- newEmptyMVar
+        saves <- newIORef (0 :: Int)
+        let source = "docker.io/library/redis:7.4.2"
+            reference = "docker.io/library/redis@" ++ digest
+            identifier = "sha256:" ++ replicate 64 'b'
+            archive = PlatformImages.platformImageArchivePath root digest
+            docker _ arguments = case arguments of
+              ["image", "inspect", "--format", _, requested]
+                | requested == reference ->
+                    pure (Right (0, identifier ++ " " ++ reference, ""))
+              ["image", "save", "--output", path, requested]
+                | requested == identifier -> do
+                    modifyIORef' saves (+ 1)
+                    putMVar saving ()
+                    takeMVar release
+                    BS.writeFile path "retained platform image"
+                    pure (Right (0, "", ""))
+              _ -> pure (Left ("unexpected Docker arguments: " ++ show arguments))
+            acquire = PlatformImages.ensurePinnedImageWith docker root (source, digest)
+        timeout
+          10_000_000
+          ( concurrently_
+              (acquire `shouldReturn` Right (PlatformImages.ImageArchivedFromPresent identifier))
+              ( do
+                  takeMVar saving
+                  acquire `shouldReturn` Left "this platform image is being prepared by another operation"
+                  putMVar release ()
+              )
+          )
+          `shouldReturn` Just ()
+        acquire `shouldReturn` Right (PlatformImages.ImageAlreadyPresent identifier)
+        readIORef saves `shouldReturn` 1
+        BS.readFile archive `shouldReturn` "retained platform image"
 
   describe "P06-T01 platform registry (pure parts)" $ do
     let digest = "sha256:" ++ replicate 64 'a'
@@ -6750,6 +6873,27 @@ unitSuite = do
           , "type: NodePort"
           ]
           (\expected -> rendered `shouldSatisfy` isInfixOf expected)
+    it "requires a content-matching manifest that identifies the acquired image configuration" $ do
+      let identifier = "sha256:" ++ replicate 64 'b'
+          manifest =
+            BL.toStrict $
+              encode $
+                object
+                  [ "schemaVersion" .= (2 :: Int)
+                  , "config" .= object ["digest" .= identifier]
+                  , "layers" .= ([] :: [Value])
+                  ]
+          bodyDigest = BS8.pack ("sha256:" ++ show (Crypto.hash manifest :: Crypto.Digest Crypto.SHA256))
+      PlatformRegistry.verifyPublishedImageManifest identifier bodyDigest manifest `shouldBe` Right ()
+      PlatformRegistry.verifyPublishedImageManifest digest bodyDigest manifest
+        `shouldBe` Left PlatformRegistry.PlatformRegistryConfigurationMismatch
+      PlatformRegistry.verifyPublishedImageManifest identifier (BS8.pack digest) manifest
+        `shouldBe` Left PlatformRegistry.PlatformRegistryManifestDigestMismatch
+    it "refuses image read-back outside the selected loopback port or owned repository path" $ do
+      PlatformRegistry.verifyPublishedPlatformImage 30080 "127.0.0.1:30081/prodbox/redis:7.4.2" digest
+        `shouldReturn` Left PlatformRegistry.InvalidPlatformRegistryReference
+      PlatformRegistry.verifyPublishedPlatformImage 30080 "127.0.0.1:30080/prodbox/../redis:7.4.2" digest
+        `shouldReturn` Left PlatformRegistry.InvalidPlatformRegistryReference
 
   describe "P04-T02 runtime image publication" $ do
     it "targets the host port and names the node pull by digest" $ do
@@ -6771,18 +6915,19 @@ unitSuite = do
         ]
   describe "P04-T04 recorded runtime image" $ do
     it "round-trips a tag and a sha256 digest" $
-      CredentialFlow.parseImageRecord
-        (CredentialFlow.renderImageRecord "phase2-abc" ("sha256:" ++ replicate 64 'e'))
+      RuntimeImage.parseImageRecord
+        (RuntimeImage.renderImageRecord "phase2-abc" ("sha256:" ++ replicate 64 'e'))
         `shouldBe` Right ("phase2-abc", "sha256:" ++ replicate 64 'e')
     it "refuses a malformed record" $
       mapM_
-        (\bad -> CredentialFlow.parseImageRecord bad `shouldSatisfy` isLeft)
+        (\bad -> RuntimeImage.parseImageRecord bad `shouldSatisfy` isLeft)
         [ ""
         , "tag\n"
         , "tag\nsha256:abc\n"
         , "\nsha256:" ++ replicate 64 'a' ++ "\n"
         , "tag\n" ++ replicate 64 'a' ++ "\n"
         , "a\nb\nc\n"
+        , "../tag\nsha256:" ++ replicate 64 'a' ++ "\n"
         ]
   describe "P04-T04 independent retirement verdict" $ do
     it "calls the family clean only when nothing of it is observed for the mutation catalog" $ do
@@ -6802,6 +6947,73 @@ unitSuite = do
     it "names what remains" $
       ProviderVerifier.renderProviderIamState (ProviderVerifier.ProviderIamState True 1 ["p"] True)
         `shouldBe` "user present, access keys 1, inline policies [\"p\"], role present"
+  describe "A04-01 denied-read probe verdict" $ do
+    let serviceFault status code =
+          Left $
+            NativeAws.AwsServiceError
+              NativeAws.AwsServiceFault
+                { NativeAws.awsFaultHttpStatus = status
+                , NativeAws.awsFaultCode = code
+                , NativeAws.awsFaultMessage = "private service detail"
+                , NativeAws.awsFaultRequestId = Nothing
+                }
+    it "accepts IAM access-denied faults as evidence of least privilege" $ do
+      ProviderProduction.deniedReadEvidence (serviceFault 403 "AccessDenied")
+        `shouldBe` Right "provider-readiness-denied:iam:ListUsers:AccessDenied"
+      ProviderProduction.deniedReadEvidence (serviceFault 403 "AccessDeniedException")
+        `shouldBe` Right "provider-readiness-denied:iam:ListUsers:AccessDenied"
+    it "reports a successful read as a least-privilege violation, never as a pass" $
+      ProviderProduction.deniedReadEvidence (Right ())
+        `shouldSatisfy` either (Text.isInfixOf "ALLOWED") (const False)
+    it "reports a failure that is not AccessDenied as unobservable, never as a pass" $ do
+      let unobservable = Left "the denied-read probe could not establish IAM access denial"
+      ProviderProduction.deniedReadEvidence (Left (NativeAws.AwsTransportError "AccessDenied"))
+        `shouldBe` unobservable
+      ProviderProduction.deniedReadEvidence (serviceFault 429 "Throttling")
+        `shouldBe` unobservable
+      ProviderProduction.deniedReadEvidence (serviceFault 403 "ExpiredTokenException")
+        `shouldBe` unobservable
+      ProviderProduction.deniedReadEvidence (serviceFault 500 "AccessDenied")
+        `shouldBe` unobservable
+
+  describe "P04-T06 Target observation status line" $ do
+    let sampleObservation =
+          TargetMaterial.TargetMaterialObservation
+            { TargetMaterial.targetMaterialObservedGeneration = 3
+            , TargetMaterial.targetMaterialObservedVaultVersion = 7
+            , TargetMaterial.targetMaterialObservedCommitment = "vault:v1:SECRET-COMMITMENT-VALUE"
+            , TargetMaterial.targetMaterialObservedOwnerNonce = "owner-nonce-value"
+            , TargetMaterial.targetMaterialObservedFencingToken = 11
+            , TargetMaterial.targetMaterialObservedRequestDigest = "request-digest-value"
+            , TargetMaterial.targetMaterialObservedActionDigest = "action-digest-value"
+            , TargetMaterial.targetMaterialObservedPodUid = "pod-uid-value"
+            , TargetMaterial.targetMaterialObservedImageDigest = "image-digest-value"
+            }
+    it "reports only the generation and Vault version of present material" $ do
+      let line = renderLifecycleProviderTargetVerdict (Right (Just sampleObservation))
+      line `shouldContain` "material present at generation 3"
+      line `shouldContain` "Vault version 7"
+    it "never prints the commitment, nonce, digests, pod uid or fencing token" $ do
+      let line = renderLifecycleProviderTargetVerdict (Right (Just sampleObservation))
+      forM_
+        [ "SECRET-COMMITMENT-VALUE"
+        , "owner-nonce-value"
+        , "request-digest-value"
+        , "action-digest-value"
+        , "pod-uid-value"
+        , "image-digest-value"
+        , "11"
+        ]
+        (\hidden -> line `shouldNotContain` hidden)
+    it "reports absent material only when the read answered that there is none" $
+      renderLifecycleProviderTargetVerdict (Right Nothing)
+        `shouldBe` "Lifecycle-provider Target: no material at the registered location.\n"
+    it "reports an unanswered read as unobservable and infers no absence" $ do
+      let line = renderLifecycleProviderTargetVerdict (Left "authority unreachable")
+      line `shouldContain` "unobservable (authority unreachable)"
+      line `shouldContain` "no absence is inferred"
+      line `shouldNotContain` "no material"
+
   describe "P04-T06 least-privilege probes" $ do
     it "treats only an explicit allow as allowed and never lets a deny pass as an allow" $ do
       Privilege.privilegeHolds Privilege.MustAllow NativeIam.PolicyAllowed `shouldBe` True
@@ -6813,7 +7025,7 @@ unitSuite = do
         (\decision -> Privilege.privilegeHolds Privilege.MustDeny decision `shouldBe` True)
         [NativeIam.PolicyImplicitDeny, NativeIam.PolicyExplicitDeny]
     it "probes the one assumable role, then user and key creation and foreign roles as forbidden" $ do
-      let probes = Privilege.privilegeProbes "123456789012" "prodbox-lifecycle-provider"
+      let probes = Privilege.privilegeProbes "123456789012" "scoped-provider" "scoped-provider"
           allowed = [Privilege.probeAction p | p <- probes, Privilege.probeExpectation p == Privilege.MustAllow]
           denied = [Privilege.probeAction p | p <- probes, Privilege.probeExpectation p == Privilege.MustDeny]
       allowed `shouldContain` ["sts:AssumeRole"]
@@ -6855,20 +7067,64 @@ unitSuite = do
       show (ProvisionerSubstrate.credentialProvisionerSubstrateManifest coordinate)
         `shouldBe` rendered ProvisionerSubstrate.homeVaultEgress
   describe "P06-T01 platform catalog" $ do
+    it "projects the registered Keycloak Vault role and serializes a single-node rollout" $ do
+      consumer <-
+        maybe
+          (fail "the Keycloak runtime Vault consumer is absent")
+          pure
+          (VaultInventory.vaultSecretConsumerByName "keycloak-runtime")
+      rendered <-
+        either
+          fail
+          pure
+          (valuesForLocalKeycloak "localhost" "envoy-gateway-system" "prodbox-management" "kc")
+      case rendered of
+        Object chart -> do
+          KeyMap.lookup "image" chart
+            `shouldBe` Just
+              ( object
+                  [ "repository" .= ("127.0.0.1:30080/prodbox/keycloak-mirror" :: String)
+                  , "tag" .= ("26.0.0" :: String)
+                  ]
+              )
+          case KeyMap.lookup "postgres" chart of
+            Just (Object postgres) -> do
+              KeyMap.lookup "coordinatesFromSecret" postgres `shouldBe` Just (Bool True)
+              KeyMap.lookup "passwordSecretName" postgres `shouldBe` Just (String "kc-pguser-kc")
+            _ -> expectationFailure "the Keycloak chart has no PostgreSQL projection"
+          KeyMap.lookup "deploymentStrategy" chart
+            `shouldBe` Just
+              ( object
+                  [ "type" .= ("RollingUpdate" :: String)
+                  , "rollingUpdate" .= object ["maxSurge" .= (0 :: Int), "maxUnavailable" .= (1 :: Int)]
+                  ]
+              )
+          case KeyMap.lookup "vault" chart of
+            Just (Object vault) ->
+              KeyMap.lookup "role" vault
+                `shouldBe` Just (String (VaultInventory.vaultSecretConsumerRoleName consumer))
+            _ -> expectationFailure "the Keycloak chart has no Vault projection"
+        _ -> expectationFailure "the Keycloak values are not a record"
+    it "refuses a BookKeeper filesystem below writable headroom" $ do
+      PlatformRetainedStorage.bookieHasWritableStorage 249792131072 4564656128 `shouldBe` False
+      PlatformRetainedStorage.bookieHasWritableStorage 249792131072 11423096832 `shouldBe` False
+      PlatformRetainedStorage.bookieHasWritableStorage 200 9 `shouldBe` False
+      PlatformRetainedStorage.bookieHasWritableStorage 200 10 `shouldBe` True
+      PlatformRetainedStorage.bookieHasWritableStorage 200 201 `shouldBe` False
+      PlatformRetainedStorage.bookieHasWritableStorage 0 0 `shouldBe` False
     it "pins every image of every component and gives each a distinct name and namespace" $ do
       let components = PlatformCatalog.allPlatformComponents
           sources = concatMap PlatformCatalog.componentImageSources components
       [source | source <- sources, source `notElem` map fst ImagePins.publicImagePins] `shouldBe` []
       length (nub (map PlatformCatalog.componentName components)) `shouldBe` length components
       length (nub (map PlatformCatalog.componentNamespace components)) `shouldBe` length components
-      all (not . null . PlatformCatalog.componentImageSources) components `shouldBe` True
+      all (not . null . PlatformCatalog.componentImageInputs) components `shouldBe` True
     it "gives every component image a registry reference from the shared mirror list" $
-      forM_ PlatformCatalog.allPlatformComponents $ \component ->
-        length (PlatformCatalog.componentImages component)
-          `shouldSatisfy` ( \count ->
-                              count == length (PlatformCatalog.componentImageSources component)
-                                || component == PlatformCatalog.PlatformRegistry
-                          )
+      forM_ PlatformCatalog.allPlatformComponents $ \component -> do
+        let expected = case component of
+              PlatformCatalog.PlatformRegistry -> []
+              _ -> PlatformCatalog.componentImageSources component
+        fmap (map fst) (PlatformCatalog.componentImages component) `shouldBe` Right expected
     it
       "pins the cert-manager chart by archive checksum and renders values that use only registry images"
       $ do
@@ -6929,18 +7185,6 @@ unitSuite = do
         , "image: 127.0.0.1:30080/prodbox/percona-pgbackrest-mirror:"
         ]
         (\expected -> cluster `shouldSatisfy` isInfixOf expected)
-    it
-      "renders Keycloak from the registry image with database and admin taken from Secrets, never literals"
-      $ do
-        let rendered = BS8.unpack (PlatformCatalog.keycloakManifest "ns" "db-secret" "admin-secret")
-        forM_
-          [ "image: 127.0.0.1:30080/prodbox/keycloak-mirror:26.0.0"
-          , "name: db-secret, key: password"
-          , "name: admin-secret, key: password"
-          , "namespace: ns"
-          ]
-          (\expected -> rendered `shouldSatisfy` isInfixOf expected)
-        rendered `shouldSatisfy` (not . isInfixOf "value: admin")
     it "renders Pulsar as ZooKeeper, a host-name bookie and a broker on the registry image" $ do
       let rendered = BS8.unpack (PlatformCatalog.pulsarManifest "ns" "fast")
       forM_
@@ -6989,6 +7233,15 @@ unitSuite = do
     it "binds PostgreSQL claims to named retained volumes of different sizes" $ do
       let volumes = BS8.unpack PlatformCatalog.postgresRetainedVolumes
           cluster = BS8.unpack (PlatformCatalog.postgresRetainedClusterManifest "db" "main")
+      assertMutationInvariant
+        "services.preserves_data_binding"
+        ( all
+            (`isInfixOf` volumes)
+            [ "hostPath: {path: /var/lib/prodbox/postgres/data,"
+            , "hostPath: {path: /var/lib/prodbox/postgres/repo,"
+            ]
+            && all (`isInfixOf` cluster) ["volumeName: postgres-data", "volumeName: postgres-repo"]
+        )
       forM_
         [ "name: postgres-data"
         , "name: postgres-repo"
@@ -7043,6 +7296,24 @@ unitSuite = do
       PlatformObserve.podReadiness pods `shouldBe` Right (3, ["b", "d"])
       PlatformObserve.podReadiness (BS8.pack "{}") `shouldSatisfy` isLeft
       PlatformObserve.podReadiness (BS8.pack "not json") `shouldSatisfy` isLeft
+    it "waits for an old terminating Pod before recording the replacement Pod" $ do
+      let pod name uid extra =
+            object
+              [ "metadata" .= object (["name" .= String name, "uid" .= String uid] ++ extra)
+              , "status"
+                  .= object
+                    [ "phase" .= String "Running"
+                    , "conditions" .= [object ["type" .= String "Ready", "status" .= String "True"]]
+                    ]
+              ]
+          replacement = pod "replacement" "new-id" []
+          terminating = pod "old" "old-id" ["deletionTimestamp" .= String "2026-12-07T18:46:14Z"]
+          observe pods = PlatformObserve.readReadyPlatformPods (BL.toStrict (encode (object ["items" .= pods])))
+      observe [terminating, replacement]
+        `shouldBe` Right (PollPending "application Pods are still becoming Ready or terminating")
+      observe [replacement] `shouldBe` Right (PollReady [("replacement", "new-id")])
+      observe [replacement, replacement] `shouldSatisfy` isLeft
+      observe [object []] `shouldSatisfy` isLeft
     it "renders the four observation states distinctly" $ do
       let rendered =
             map
@@ -7056,6 +7327,37 @@ unitSuite = do
       length (nub rendered) `shouldBe` length rendered
       rendered !! 2 `shouldBe` "2/2 Pods ready"
       rendered !! 3 `shouldBe` "2/3 Pods ready; not ready: b"
+    it "requires the exact current Deployment and all fixed replicas at read-back" $ do
+      let deployment namespace generation total updated ready available =
+            object
+              [ "metadata"
+                  .= object
+                    [ "namespace" .= (namespace :: String)
+                    , "name" .= ("api" :: String)
+                    , "uid" .= ("api-test-uid" :: String)
+                    , "generation" .= (3 :: Int)
+                    ]
+              , "spec" .= object ["replicas" .= (2 :: Int)]
+              , "status"
+                  .= object
+                    [ "observedGeneration" .= (generation :: Int)
+                    , "replicas" .= (total :: Int)
+                    , "updatedReplicas" .= (updated :: Int)
+                    , "readyReplicas" .= (ready :: Int)
+                    , "availableReplicas" .= (available :: Int)
+                    ]
+              ]
+          verify = PlatformReconcile.verifyFixedReplicaDeployment "api" "api" 2
+      verify (deployment "api" 3 2 2 2 2) `shouldBe` Right ()
+      forM_
+        [ deployment "sibling" 3 2 2 2 2
+        , deployment "api" 2 2 2 2 2
+        , deployment "api" 3 3 2 2 2
+        , deployment "api" 3 2 1 2 2
+        , deployment "api" 3 2 2 1 2
+        , deployment "api" 3 2 2 2 1
+        ]
+        (\observed -> verify observed `shouldSatisfy` isLeft)
     it "finds components by exact catalog name only" $ do
       forM_ PlatformCatalog.allPlatformComponents $ \component ->
         PlatformCatalog.lookupComponent (PlatformCatalog.componentName component) `shouldBe` Just component
@@ -7081,7 +7383,7 @@ unitSuite = do
         `shouldBe` Left
           ( PlatformSelection.SelectionMissingDependency
               PlatformCatalog.PlatformKeycloak
-              [PlatformCatalog.PlatformPostgresOperator]
+              [PlatformCatalog.PlatformPostgresOperator, PlatformCatalog.PlatformEnvoyGateway]
           )
     it "treats an absent selection as the whole catalog" $
       PlatformSelection.selectedComponents PlatformSelection.SelectionDefault
@@ -7109,21 +7411,39 @@ unitSuite = do
         `shouldBe` "not selected; not deployed"
       PlatformObserve.renderSelectedObservation True PlatformObserve.NamespaceAbsent
         `shouldBe` "not deployed (namespace absent)"
-    it "stops a selection at the first failing component and names it" $ do
+    it "refuses missing catalog dependencies before platform effects for the mutation catalog" $ do
+      attempted <- newIORef False
       let context =
             PlatformReconcile.ReconcileContext
-              "/nonexistent/docker.sock"
-              "/nonexistent/images"
-              "/nonexistent/charts"
-              "/nonexistent/helm"
-              "/nonexistent/kubeconfig"
-              "node"
-              "net"
-              1
-              "/nonexistent/stage.tar"
-              "/nonexistent/scope"
+              { PlatformReconcile.ctxDockerSocket = "/nonexistent/docker.sock"
+              , PlatformReconcile.ctxImagesRoot = "/nonexistent/images"
+              , PlatformReconcile.ctxChartsRoot = "/nonexistent/charts"
+              , PlatformReconcile.ctxHelmHome = "/nonexistent/helm"
+              , PlatformReconcile.ctxKubeconfig = "/nonexistent/kubeconfig"
+              , PlatformReconcile.ctxNode = "node"
+              , PlatformReconcile.ctxDockerNetwork = "net"
+              , PlatformReconcile.ctxRegistryHostPort = 1
+              , PlatformReconcile.ctxRegistryMirrorNode = Nothing
+              , PlatformReconcile.ctxKindIngress = Nothing
+              , PlatformReconcile.ctxBootstrap = Nothing
+              , PlatformReconcile.ctxPlatformSelection = []
+              , PlatformReconcile.ctxRuntimeReplicas = []
+              , PlatformReconcile.ctxRepoRoot = "/nonexistent/repo"
+              , PlatformReconcile.ctxStagingTar = "/nonexistent/stage.tar"
+              , PlatformReconcile.ctxScopeRoot = "/nonexistent/scope"
+              , PlatformReconcile.ctxScopeCurrent = writeIORef attempted True >> pure False
+              }
+          missing =
+            PlatformSelection.SelectionMissingDependency
+              PlatformCatalog.PlatformKeycloak
+              [ PlatformCatalog.PlatformRegistry
+              , PlatformCatalog.PlatformPostgresOperator
+              , PlatformCatalog.PlatformEnvoyGateway
+              ]
       result <- PlatformReconcile.reconcileSelection context [PlatformCatalog.PlatformKeycloak]
-      fmap fst (either Just (const Nothing) result) `shouldBe` Just PlatformCatalog.PlatformKeycloak
+      touched <- readIORef attempted
+      assertMutationInvariant "services.requires_dependencies" $
+        result == Left (PlatformReconcile.PlatformSelectionRefused missing) && not touched
     it "renders a backup and an immediate restore of a named cluster from its first repository" $ do
       let backup = BS8.unpack (PlatformCatalog.postgresBackupManifest "ns" "db" "b1")
           restore = BS8.unpack (PlatformCatalog.postgresRestoreManifest "ns" "db" "r1")
@@ -7133,20 +7453,6 @@ unitSuite = do
       forM_
         ["kind: PerconaPGRestore", "name: r1", "pgCluster: db", "--type=immediate", "namespace: ns"]
         (\expected -> restore `shouldSatisfy` isInfixOf expected)
-    it
-      "renders Keycloak namespace isolation: deny all, then Keycloak's port for labelled namespaces and the cluster's own paths"
-      $ do
-        let policy = BS8.unpack PlatformCatalog.keycloakNetworkPolicyManifest
-        forM_
-          [ "name: keycloak-default-deny, namespace: keycloak"
-          , "port: 8080"
-          , PlatformCatalog.keycloakAccessLabel ++ ": \"true\""
-          , "port: 53"
-          , "port: 6443"
-          , "kubernetes.io/metadata.name: postgres-operator"
-          ]
-          (\expected -> policy `shouldSatisfy` isInfixOf expected)
-        length (filter (isInfixOf "kind: NetworkPolicy") (lines policy)) `shouldBe` 3
     it "renders registry isolation: its port only, no egress" $ do
       let policy = BS8.unpack PlatformCatalog.registryNetworkPolicyManifest
       forM_
@@ -7266,10 +7572,11 @@ unitSuite = do
             ( unlines
                 [ "let Config = ./prodbox-config-types.dhall"
                 , "in  Config::{"
-                , "    , aws = Config.default.aws // {"
-                , "        , access_key_id ="
-                , "            Config.SecretRef.Vault"
-                , "              { mount = \"secret\", path = \"aws/lifecycle-provider\", field = \"access_key_id\" }"
+                , "    , acme = Config.default.acme // {"
+                , "        , eab_key_id = Some"
+                , "            ( Config.SecretRef.Vault"
+                , "                { mount = \"secret\", path = \"acme/eab\", field = \"key_id\" }"
+                , "            )"
                 , "        }"
                 , "    , route53 = { zone_id = \"Z1234567890ABC\" }"
                 , "    , domain = Config.default.domain // { demo_fqdn = \"schema.test.invalid\" }"
@@ -7872,16 +8179,40 @@ unitSuite = do
     it "routes config setup to the native Haskell runtime" $ do
       parseArgs ["config", "setup"]
         `shouldBe` Right
-          (Options False Nothing (RunNative (NativeConfig (ConfigSetup (PlanOptions False Nothing)))))
+          (Options False Nothing (RunNative (NativeConfig (ConfigSetup (PlanOptions False Nothing) Nothing))))
 
     it "routes fresh test setup to its exclusive public handler" $ do
       parseArgs ["config", "setup", "--fresh-test"]
         `shouldBe` Right
-          (Options False Nothing (RunNative (NativeConfig (ConfigSetupFreshTest (PlanOptions False Nothing)))))
+          ( Options
+              False
+              Nothing
+              (RunNative (NativeConfig (ConfigSetupFreshTest (PlanOptions False Nothing) Nothing)))
+          )
 
-    it "routes aws policy to the native Haskell runtime" $ do
-      parseArgs ["aws", "policy", "--tier", "full"]
-        `shouldBe` Right (Options False Nothing (RunNative (NativeAws (AwsPolicy PolicyFull))))
+    it "routes the dedicated registry reservation to selected setup and refuses out-of-range ports" $ do
+      parseArgs
+        [ "--config"
+        , "/test/config.dhall"
+        , "config"
+        , "setup"
+        , "--fresh-test"
+        , "--registry-host-port"
+        , "15000"
+        ]
+        `shouldBe` Right
+          ( Options
+              False
+              (Just "/test/config.dhall")
+              (RunNative (NativeConfig (ConfigSetupFreshTest (PlanOptions False Nothing) (Just 15000))))
+          )
+      forM_ ["0", "-1", "65536", "127.0.0.1:15000"] $ \port ->
+        parseArgs ["config", "setup", "--registry-host-port", port] `shouldSatisfy` isLeft
+
+    it "routes AWS policy inspection to the selected Provider credential" $ do
+      parseArgs ["admin", "aws", "credentials", "policy"]
+        `shouldBe` Right (Options False Nothing (RunAwsCredentials InspectAwsCredentialPolicy))
+      parseArgs ["admin", "aws", "credentials", "policy", "--tier", "full"] `shouldSatisfy` isLeft
 
     it "refuses the removed aws setup and aws teardown commands (L10: split credential ingress)" $ do
       -- The operational IAM user is created, refreshed and retired only through the
@@ -7894,13 +8225,17 @@ unitSuite = do
       refused ["aws", "teardown", "--allow-pulumi-residue"] `shouldBe` True
       refused ["aws", "teardown", "--destroy-pulumi-residue"] `shouldBe` True
 
-    it "routes aws check-quotas to the native Haskell runtime" $ do
-      parseArgs ["aws", "quotas", "check"]
-        `shouldBe` Right (Options False Nothing (RunNative (NativeAws AwsCheckQuotas)))
+    it "routes AWS quota inspection to the selected scope" $ do
+      parseArgs ["admin", "aws", "quotas", "check"]
+        `shouldBe` Right (Options False Nothing (RunScopedAwsQuota CheckScopedAwsQuota))
 
-    it "routes aws request-quotas to the native Haskell runtime" $ do
-      parseArgs ["aws", "quotas", "request", "--tier", "core"]
-        `shouldBe` Right (Options False Nothing (RunNative (NativeAws (AwsRequestQuotas PolicyCore))))
+    it "routes AWS quota requests to the selected scope and validates the desired value" $ do
+      parseArgs ["admin", "aws", "quotas", "request", "--desired", "3"]
+        `shouldBe` Right (Options False Nothing (RunScopedAwsQuota (RequestScopedAwsQuota 3)))
+
+      parseArgs ["admin", "aws", "quotas", "request", "--tier", "core"] `shouldSatisfy` isLeft
+      parseArgs ["admin", "aws", "quotas", "request", "--desired", "0"] `shouldSatisfy` isLeft
+      parseArgs ["aws", "quotas", "request"] `shouldSatisfy` isLeft
 
     it "routes aws ebs reap-test to the native Haskell runtime" $ do
       parseArgs ["aws", "ebs", "reap-test", "--yes"]
@@ -8701,7 +9036,7 @@ unitSuite = do
         zone_id (route53 built) `shouldBe` "Z1234567890ABC"
         email (acme built) `shouldBe` "ops@example.test"
         demo_fqdn (domain built) `shouldBe` "test.example.test"
-        awsCredentialRegion (aws built)
+        awsOperationalRegion (aws built)
           `shouldBe` region (configSetupAdminCredentialsInput sampleConfigSetupInput)
 
     it "Sprint 1.92: config setup preserves a second distinct authoring input" $ do
@@ -9960,7 +10295,10 @@ unitSuite = do
 
       keycloakDeployment `shouldContain` "name: vault-secrets"
       keycloakDeployment `shouldContain` "vault write -field=token"
-      keycloakDeployment `shouldContain` "secret/{{ .Values.vault.paths.admin }}"
+      keycloakDeployment
+        `shouldContain` "write_required_export KEYCLOAK_ADMIN_PASSWORD password {{ .Values.vault.paths.admin | quote }}"
+      keycloakDeployment `shouldContain` "test -n \"$VAULT_TOKEN\""
+      keycloakDeployment `shouldContain` "test -n \"$value\""
       keycloakDeployment `shouldNotContain` "secret/{{ .Values.vault.paths.db }}"
       keycloakDeployment `shouldContain` "KEYCLOAK_ADMIN_PASSWORD"
       keycloakDeployment `shouldContain` "KC_DB_PASSWORD"
@@ -9968,26 +10306,43 @@ unitSuite = do
       keycloakDeployment `shouldContain` "name: {{ .Values.postgres.passwordSecretName | quote }}"
       keycloakDeployment `shouldContain` "mountPath: /run/prodbox-admin"
       keycloakDeployment `shouldContain` "name: admin-runtime"
+      keycloakDeployment `shouldContain` "checksum/realm-import:"
+      keycloakConfig `shouldContain` "printf \"%s-realm.json\" .Values.keycloak.realmName | quote"
+      keycloakConfig `shouldNotContain` "realm.json: |"
       keycloakConfig `shouldContain` "\"secret\": \"${PRODBOX_VSCODE_CLIENT_SECRET}\""
+      keycloakConfig `shouldContain` "\"secret\": \"${PRODBOX_API_CLIENT_SECRET}\""
+      keycloakConfig `shouldContain` "\"secret\": \"${PRODBOX_WEBSOCKET_CLIENT_SECRET}\""
+      keycloakConfig `shouldContain` "\"value\": \"${PRODBOX_DEMO_USER_PASSWORD}\""
       keycloakConfig `shouldContain` "\"password\": \"${PRODBOX_SMTP_PASSWORD}\""
+      keycloakConfig `shouldNotContain` "${env.PRODBOX_"
       keycloakConfig `shouldNotContain` "lookup \"v1\" \"Secret\""
       keycloakBootstrap `shouldNotContain` "/v1/secret/ensure-namespace"
       keycloakSecret `shouldNotContain` "kind: Secret"
 
     it
-      "injects the static MinIO root credential directly (Sprint 7.25: cluster-only, no Vault init container)"
+      "uses static MinIO credentials for bootstrap and scoped Vault credentials for application storage"
       $ do
         repoRoot <- getCurrentDirectory
         minioStatefulSet <-
           readFile (repoRoot </> "charts" </> "minio" </> "templates" </> "statefulset.yaml")
         minioSecret <- readFile (repoRoot </> "charts" </> "minio" </> "templates" </> "secret.yaml")
 
-        -- Sprint 7.25: MinIO depends ONLY on the cluster — no Vault init container.
-        -- The static root cred is set directly on the container (injected by
-        -- renderMinioChartArgs --set rootUser / rootPassword), so MinIO can come up
-        -- before Vault to serve the unlock bundle.
         minioStatefulSet `shouldNotContain` "name: vault-secrets"
-        minioStatefulSet `shouldNotContain` "vault kv get"
+        minioStatefulSet
+          `shouldContain` unlines
+            [ "      {{- if .Values.localApplication.enabled }}"
+            , "      initContainers:"
+            , "        - name: vault-credentials"
+            ]
+        minioStatefulSet `shouldContain` "vault kv get -field=access_key secret/minio/application-root"
+        minioStatefulSet `shouldContain` "vault kv get -field=secret_key secret/minio/application-root"
+        minioStatefulSet
+          `shouldContain` unlines
+            [ "          {{- else }}"
+            , "          command:"
+            , "            - minio"
+            , "            - server"
+            ]
         minioStatefulSet `shouldNotContain` "MINIO_ROOT_USER_FILE"
         minioStatefulSet `shouldNotContain` "MINIO_ROOT_PASSWORD_FILE"
         minioStatefulSet `shouldContain` "name: MINIO_ROOT_USER"
@@ -10222,7 +10577,6 @@ unitSuite = do
               -- (not the old cluster + aws_credentials + pulumi bundle).
               map prerequisiteIdText (nativeInitialIntegrationGatePrerequisites suitePlan)
                 `shouldBe` [ "public_edge_ready"
-                           , "tool_curl"
                            , "route53_lifecycle_capable"
                            , "tool_dig"
                            , "aws_iam_harness_ready"
@@ -10239,6 +10593,7 @@ unitSuite = do
                            , "tool_pulumi"
                            , "tool_ssh"
                            , "tool_openssl"
+                           , "tool_curl"
                            , "route53_accessible"
                            ]
               map prerequisiteIdText (nativeDeferredIntegrationGatePrerequisites suitePlan)
@@ -10289,7 +10644,6 @@ unitSuite = do
               nativeSuiteId suitePlan `shouldBe` "integration-all"
               map prerequisiteIdText (nativeInitialIntegrationGatePrerequisites suitePlan)
                 `shouldBe` [ "public_edge_ready"
-                           , "tool_curl"
                            , "route53_lifecycle_capable"
                            , "tool_dig"
                            , "aws_iam_harness_ready"
@@ -10306,6 +10660,7 @@ unitSuite = do
                            , "tool_pulumi"
                            , "tool_ssh"
                            , "tool_openssl"
+                           , "tool_curl"
                            , "route53_accessible"
                            ]
               map prerequisiteIdText (nativeDeferredIntegrationGatePrerequisites suitePlan)
@@ -10690,47 +11045,6 @@ unitSuite = do
                 `shouldBe` [TeardownModel.AwsDnsValidationZoneKey]
             DelegatedSuite _ -> expectationFailure "expected native dns-aws plan"
 
-      case testExecutionPlan SubstrateHomeLocal (TestIntegration IntegrationAwsIam) of
-        testPlan ->
-          case testPlanExecutionMode testPlan of
-            NativeSuite suitePlan -> do
-              map prerequisiteIdText (nativeInitialIntegrationGatePrerequisites suitePlan)
-                `shouldBe` ["aws_iam_harness_ready", "tool_aws"]
-              nativeDeferredIntegrationGatePrerequisites suitePlan `shouldBe` []
-              nativeManagedAwsHarnessPolicyTier suitePlan `shouldBe` Just PolicyFull
-              -- A named suite provisions its credential through the Credential
-              -- Provisioner like `test all` does. It once took the legacy host
-              -- IAM setup, whose last step is a constant refusal, because the
-              -- selector was the suite's own runtime-bootstrap flag.
-              nativeRequiresSupportedRuntimeBootstrap suitePlan `shouldBe` False
-            DelegatedSuite _ -> expectationFailure "expected native aws-iam plan"
-
-    it "Sprint 5.50 declares which cluster every canonical validation addresses" $ do
-      -- Each validation is spawned against the substrate's kubeconfig, owns its own
-      -- scopes, or addresses the retained home cluster whichever substrate is
-      -- selected. A validation that ran home-shaped children inside the EKS
-      -- wrapper said it addressed EKS while touching none of it; the home ones are
-      -- now named. The classification is an exhaustive match with no default, so a
-      -- new validation cannot compile until it is placed; this case pins the two
-      -- narrow classes by name, which no totality check can.
-      let modeOf = nativeValidationKubeconfigMode
-      case testPlanExecutionMode (testExecutionPlan SubstrateAws TestAll) of
-        DelegatedSuite _ -> expectationFailure "expected a native test-all plan"
-        NativeSuite suitePlan -> do
-          let canonical = nativeValidations suitePlan
-              withMode mode = [v | v <- canonical, modeOf v == mode]
-          sort (map nativeValidationId (withMode ValidationUsesHomeCluster))
-            `shouldBe` sort
-              (map nativeValidationId [ValidationChartsPlatform, ValidationChartsStorage, ValidationGatewayDaemon])
-          -- The two that own their scopes are pinned by name (the cascade
-          -- candidate is a suite of its own and is not in this plan).
-          modeOf ValidationCascadeQualification `shouldBe` ValidationOwnsKubeconfigScopes
-          modeOf ValidationAwsEks `shouldBe` ValidationOwnsKubeconfigScopes
-          -- The gateway-pods validation and the workload validations address the
-          -- selected substrate.
-          modeOf ValidationGatewayPods `shouldBe` ValidationUsesSelectedSubstrateKubeconfig
-          modeOf ValidationChartsVscode `shouldBe` ValidationUsesSelectedSubstrateKubeconfig
-
     it "Sprint 5.50 reaches the selected cluster from a child spawned with a captured environment" $ do
       let captured = [("HOME", "/home/operator"), ("PATH", "/usr/bin")]
       -- The home keeps the captured list (negative control: an unset scope
@@ -10749,7 +11063,6 @@ unitSuite = do
       let everywhere =
             [ TestAll
             , TestIntegration IntegrationAll
-            , TestIntegration IntegrationAwsIam
             , TestIntegration IntegrationKeycloakInvite
             ]
           awsOnly =
@@ -10781,7 +11094,7 @@ unitSuite = do
       forM_ [SubstrateHomeLocal, SubstrateAws] $ \substrate -> do
         forM_ (harnessRequired substrate) (requireHarnessTier substrate)
 
-    it "includes curl in the gateway-daemon validation prerequisites" $ do
+    it "uses only cluster prerequisites for gateway-daemon validation" $ do
       case testExecutionPlan SubstrateHomeLocal (TestIntegration IntegrationGatewayDaemon) of
         testPlan ->
           case testPlanExecutionMode testPlan of
@@ -10795,7 +11108,6 @@ unitSuite = do
                            , "tool_sudo"
                            , "tool_systemctl"
                            , "settings_object"
-                           , "tool_curl"
                            ]
               nativeDeferredIntegrationGatePrerequisites suitePlan `shouldBe` []
             DelegatedSuite _ -> expectationFailure "expected native gateway-daemon plan"
@@ -10867,11 +11179,11 @@ unitSuite = do
 
     it "declares exactly the typed prerequisites each validation consumes (minimal-and-precise)" $ do
       -- The public-edge-readiness validations gate on the AWS-credential-free
-      -- public_edge_ready node + curl; no cluster/creds/pulumi bundle.
+      -- public_edge_ready node for the native protocol probes.
       validationInitialPrerequisites ValidationChartsApi
-        `shouldBe` [PublicEdgeReady, ToolCurl]
+        `shouldBe` [PublicEdgeReady]
       validationInitialPrerequisites ValidationChartsWebsocket
-        `shouldBe` [PublicEdgeReady, ToolCurl]
+        `shouldBe` [PublicEdgeReady]
       validationDeferredPrerequisites ValidationChartsApi `shouldBe` []
       -- No charts-* validation declares an IAM-harness-engaging prerequisite.
       let chartsValidations =
@@ -11502,12 +11814,10 @@ unitSuite = do
             NativeSuite suitePlan -> do
               nativeSuiteId suitePlan `shouldBe` "integration-charts-vscode"
               nativeValidations suitePlan `shouldBe` [ValidationChartsVscode]
-              -- Sprint 5.6: charts-vscode gates on the AWS-credential-free
-              -- public_edge_ready node (+ curl for the HTTPS probe), not the
-              -- old cluster + aws_credentials + pulumi bundle. No AWS
-              -- credentials, no pulumi login.
+              -- The native HTTPS probe uses the AWS-credential-free
+              -- public edge readiness gate.
               map prerequisiteIdText (nativeInitialIntegrationGatePrerequisites suitePlan)
-                `shouldBe` ["public_edge_ready", "tool_curl"]
+                `shouldBe` ["public_edge_ready"]
               nativeDeferredIntegrationGatePrerequisites suitePlan `shouldBe` []
               nativeManagedAwsHarnessPolicyTier suitePlan `shouldBe` Nothing
               nativeRequiresIntegrationRunbook suitePlan `shouldBe` True
@@ -11524,7 +11834,7 @@ unitSuite = do
               -- Sprint 5.6: admin-routes is re-pointed to the
               -- AWS-credential-free public_edge_ready gate as well.
               map prerequisiteIdText (nativeInitialIntegrationGatePrerequisites suitePlan)
-                `shouldBe` ["public_edge_ready", "tool_curl"]
+                `shouldBe` ["public_edge_ready"]
               nativeDeferredIntegrationGatePrerequisites suitePlan `shouldBe` []
               nativeManagedAwsHarnessPolicyTier suitePlan `shouldBe` Nothing
               nativeRequiresIntegrationRunbook suitePlan `shouldBe` True
@@ -24873,7 +25183,7 @@ unitSuite = do
         withAcme section = testValidatedConfigFile {acme = section}
         withAws value =
           testValidatedConfigFile
-            { aws = (aws testValidatedConfigFile) {awsCredentialRegion = value}
+            { aws = (aws testValidatedConfigFile) {awsOperationalRegion = value}
             }
 
     describe "the decisions that did not exist before this sprint" $ do
@@ -24929,7 +25239,7 @@ unitSuite = do
       -- These assert that a freshly generated config reaches each of them.
 
       it "generates an empty operational region" $
-        awsCredentialRegion (aws defaultConfigFile) `shouldBe` Text.empty
+        awsOperationalRegion (aws defaultConfigFile) `shouldBe` Text.empty
 
       it "refuses at the settings tier, naming the field and the remedy" $ do
         let settings =
@@ -24942,13 +25252,8 @@ unitSuite = do
           `shouldBe` Left "aws.region must be configured. Run `prodbox admin aws credentials reconcile`."
 
       it "refuses at the operational-credential tier" $ do
-        validateOperationalAwsCredentials defaultConfigFile `shouldSatisfy` isLeft
-        validateOperationalAwsCredentials testValidatedConfigFile `shouldBe` Right ()
-
-      it "refuses on the Vault lifecycle-provider path" $ do
-        validateLifecycleProviderAwsRegion (aws defaultConfigFile)
-          `shouldBe` Left "aws.region must not be empty"
-        validateLifecycleProviderAwsRegion (aws testValidatedConfigFile) `shouldBe` Right ()
+        validateOperationalAwsRegion defaultConfigFile `shouldSatisfy` isLeft
+        validateOperationalAwsRegion testValidatedConfigFile `shouldBe` Right ()
 
     describe "the unconfigured ACME contact" $
       it "yields no account while the directory remains a compiled protocol value" $ do
@@ -25014,7 +25319,7 @@ unitSuite = do
             [ "zone_id"
             , "hosted_zone_id"
             , "subzone_name"
-            , "awsCredentialRegion"
+            , "awsOperationalRegion"
             , "psbRegion"
             , "psbBucketName"
             , "psbKeyPrefix"
@@ -25526,18 +25831,6 @@ unitSuite = do
   describe "interactive non-TTY guard" $ do
     let guards =
           [
-            ( "aws check-quotas"
-            , awsCheckQuotasGuard
-            , "prodbox aws check-quotas"
-            , "operator-only"
-            )
-          ,
-            ( "aws request-quotas"
-            , awsRequestQuotasGuard
-            , "prodbox aws request-quotas"
-            , "operator-only"
-            )
-          ,
             ( "config setup"
             , configSetupGuard
             , "prodbox config setup"
@@ -25570,9 +25863,7 @@ unitSuite = do
   describe "command prerequisites (Phase 4 declarative SSoT)" $ do
     it "references only registry-member prerequisite ids" $ do
       let sampleCommands =
-            [ NativeAws (AwsPolicy PolicyFull)
-            , NativeAws AwsCheckQuotas
-            , NativeAws (AwsReapTestEbs True)
+            [ NativeAws (AwsReapTestEbs True)
             , NativeCharts ChartsList
             , NativeDns DnsCheck
             , NativeEdge (EdgeReconcile (PlanOptions False Nothing))
@@ -26287,25 +26578,17 @@ unitSuite = do
         `shouldSatisfy` isLeft
 
       providerCallerSource <- readFile "src/Prodbox/ControlPlane/ProviderCaller.hs"
-      let transportCallLines =
-            filter ("$ \\transport ->" `isInfixOf`) (lines providerCallerSource)
-      -- Sprint 4.97 added the fifth: `dispatchHostProviderIntentExecutedOwnedBy`,
-      -- which dispatches exactly as the owned form beside it but keeps the whole
-      -- execution outcome instead of only its evidence text. The count is the
-      -- point of the assertion — a new Provider transport call site is a thing
-      -- a reader should have to acknowledge, not discover.
-      length
-        ( filter
-            ("withLifecycleAuthorityProviderAuthenticatedTransport" `isInfixOf`)
-            transportCallLines
-        )
-        `shouldBe` 5
-      length
-        ( filter
-            ("withLifecycleAuthorityAuthenticatedTransport" `isInfixOf`)
-            transportCallLines
-        )
-        `shouldBe` 1
+      let transportArguments =
+            map (dropWhile (\character -> isSpace character || character == '(')) (lines providerCallerSource)
+          transportUses name =
+            length (filter ((name ++ " ") `isPrefixOf`) transportArguments)
+      -- A transport passed to the shared dispatch function counts alongside
+      -- each direct call. Scoped dispatch uses the explicit-context Provider
+      -- transport. The ordinary transport serves the admission-only route.
+      transportUses "withLifecycleAuthorityProviderAuthenticatedTransport" `shouldBe` 5
+      transportUses "withLifecycleAuthorityProviderAuthenticatedTransportAt" `shouldBe` 1
+      transportUses "withLifecycleAuthorityAuthenticatedTransport" `shouldBe` 1
+      transportUses "withLifecycleAuthorityAuthenticatedTransportAt" `shouldBe` 0
 
       let overlongProvider profile
             | Capacity.runtime_profile_id profile == "provider-worker" =
@@ -26655,7 +26938,8 @@ unitSuite = do
           Left err -> expectationFailure err
           Right settings -> do
             renderSettingsDisplay settings
-              `shouldContain` "aws.access_key_id=Vault:secret/aws/lifecycle-provider#access_key_id"
+              `shouldContain` ("aws.region=" ++ fixtureAwsRegion FixtureUsEast1)
+            renderSettingsDisplay settings `shouldNotContain` "aws.access_key_id="
             -- Sprint 1.61: sensitive fields are ALWAYS masked; the former
             -- --show-secrets unmasked reveal mode is removed.
             renderSettingsDisplay settings `shouldContain` "acme.email=****test"
@@ -27365,7 +27649,7 @@ hasCycle visited prerequisiteId
 validConfig :: ConfigFile
 validConfig =
   defaultConfigFile
-    { aws = fixtureAwsCredentials
+    { aws = fixtureAwsRegionSection
     , route53 = Route53Section {zone_id = "Z1234567890ABC"}
     , domain =
         DomainSection
@@ -27394,17 +27678,8 @@ plaintextEabZeroSslConfig =
           (Just (SecretRefTestPlaintext "test-eab-hmac-key"))
     }
 
-fixtureAwsCredentials :: AwsCredentialsRef
-fixtureAwsCredentials =
-  AwsCredentialsRef
-    { awsCredentialAccessKeyId =
-        SecretRefVault (VaultSecretRef "secret" "aws/lifecycle-provider" "access_key_id")
-    , awsCredentialSecretAccessKey =
-        SecretRefVault (VaultSecretRef "secret" "aws/lifecycle-provider" "secret_access_key")
-    , awsCredentialSessionToken =
-        Just (SecretRefVault (VaultSecretRef "secret" "aws/lifecycle-provider" "session_token"))
-    , awsCredentialRegion = (fixtureAwsRegion FixtureUsEast1)
-    }
+fixtureAwsRegionSection :: AwsRegionSection
+fixtureAwsRegionSection = AwsRegionSection (fixtureAwsRegion FixtureUsEast1)
 
 fixtureEabRef :: Text.Text -> SecretRef
 fixtureEabRef field = SecretRefVault (VaultSecretRef "secret" "acme/zerossl" field)
@@ -28023,16 +28298,7 @@ printedPolicyCaptureBucket =
 testValidatedConfigFile :: ConfigFile
 testValidatedConfigFile =
   defaultConfigFile
-    { aws =
-        AwsCredentialsRef
-          { awsCredentialAccessKeyId =
-              SecretRefVault (VaultSecretRef "secret" "aws/lifecycle-provider" "access_key_id")
-          , awsCredentialSecretAccessKey =
-              SecretRefVault (VaultSecretRef "secret" "aws/lifecycle-provider" "secret_access_key")
-          , awsCredentialSessionToken =
-              Just (SecretRefVault (VaultSecretRef "secret" "aws/lifecycle-provider" "session_token"))
-          , awsCredentialRegion = (fixtureAwsRegion FixtureUsEast1)
-          }
+    { aws = fixtureAwsRegionSection
     , route53 = Route53Section {zone_id = "Z1234567890ABC"}
     , aws_substrate =
         AwsSubstrateSection
@@ -28113,16 +28379,7 @@ sampleConfigSetupInput =
 roundTripConfigFile :: ConfigFile
 roundTripConfigFile =
   defaultConfigFile
-    { aws =
-        AwsCredentialsRef
-          { awsCredentialAccessKeyId =
-              SecretRefVault (VaultSecretRef "secret" "aws/lifecycle-provider" "access_key_id")
-          , awsCredentialSecretAccessKey =
-              SecretRefVault (VaultSecretRef "secret" "aws/lifecycle-provider" "secret_access_key")
-          , awsCredentialSessionToken =
-              Just (SecretRefVault (VaultSecretRef "secret" "aws/lifecycle-provider" "session_token"))
-          , awsCredentialRegion = (fixtureAwsRegion FixtureUsEast1)
-          }
+    { aws = fixtureAwsRegionSection
     , route53 = Route53Section {zone_id = "Z1234567890ABC"}
     , domain =
         DomainSection

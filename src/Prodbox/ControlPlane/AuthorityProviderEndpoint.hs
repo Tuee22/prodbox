@@ -76,7 +76,7 @@ import Prodbox.ControlPlane.Codec
   , encodeControlPlaneRequest
   , encodeControlPlaneResponse
   )
-import Prodbox.ControlPlane.Coordinate (AuthorityEpoch (AuthorityEpoch))
+import Prodbox.ControlPlane.Coordinate (AuthorityEpoch (AuthorityEpoch), AuthorityScope)
 import Prodbox.ControlPlane.ProviderWorkerExecution
   ( ProviderCommittedIntentSpec (..)
   , ProviderExecutionKind (..)
@@ -104,7 +104,7 @@ import Prodbox.Lifecycle.Authority.Admission
   , AuthorityProviderSubmissionDecision (..)
   , ProviderOperationCleanupOwner (..)
   , stepRegisteredProviderSettlement
-  , stepRegisteredProviderSubmission
+  , stepRegisteredProviderSubmissionAtScope
   )
 import Prodbox.Lifecycle.Authority.ClientRegistry
   ( ClientSubmissionKey
@@ -126,10 +126,11 @@ import Prodbox.Lifecycle.Lease
   , mkOwnerNonce
   )
 import Prodbox.Lifecycle.ProviderWorker.ProviderWork
-  ( ProviderIntent
+  ( ProviderIntent (StorageCanaryIntent)
   , ProviderIntentCoordinate
   , ProviderRevision
   )
+import Prodbox.Lifecycle.StorageCanary qualified as StorageCanary
 import Prodbox.Lifecycle.TargetCommitIntent (sha256TargetValueDigest)
 import Prodbox.Runtime.Role (RuntimeRole (LifecycleAuthorityRuntime))
 
@@ -232,6 +233,7 @@ data ProviderDispatchResponse
 
 data AuthorityProviderDispatchBoundary m revision = AuthorityProviderDispatchBoundary
   { authorityProviderAdmissionRepository :: !(AuthorityAdmissionRepository m revision)
+  , authorityProviderDispatchScope :: !AuthorityScope
   , authorityProviderSigningCapability :: !(RequestSigningCapability m)
   , authorityProviderNow :: m (Either Text AuthorityTime)
   , authorityProviderIntentLifetime :: !AuthorityDuration
@@ -310,11 +312,13 @@ runProviderDispatch boundary caller payload =
             Left detail -> pure (ProviderDispatchUnavailable detail)
             Right (AuthorityProviderSubmissionRefused refusal) ->
               pure (ProviderDispatchRefused (Text.pack (show refusal)))
+            Right (AuthorityProviderStorageCanaryRefused refusal) ->
+              pure (ProviderDispatchRefused (Text.pack (show refusal)))
             -- The operation was already in hand here and was discarded; a
             -- replay names the same operation the first attempt admitted,
             -- which is exactly what makes the submitting lane idempotent.
             Right (AuthorityProviderSubmissionDuplicateCompleted operation evidence) ->
-              pure (ProviderDispatchAlreadyCompleted operation evidence)
+              pure (replayProviderEvidence (providerDispatchIntent payload) operation evidence)
             -- Sprint 7.36: the admit-only lane stops here.  Nothing is signed,
             -- nothing reaches the Provider Worker, and the caller is handed the
             -- operation the aggregate now holds Pending.
@@ -340,7 +344,14 @@ runProviderDispatch boundary caller payload =
                     Right bytes -> do
                       executed <- authorityProviderWorkerDispatch boundary bytes
                       case executed of
-                        Left detail -> pure (ProviderDispatchUnavailable detail)
+                        Left detail ->
+                          settleProviderObservationRefusal
+                            boundary
+                            caller
+                            generation
+                            operation
+                            (providerDispatchIntent payload)
+                            detail
                         Right result -> do
                           let outcome = providerExecutionOutcome result
                               evidence = providerExecutionOutcomeEvidence outcome
@@ -357,9 +368,41 @@ runProviderDispatch boundary caller payload =
                             Right AuthorityProviderSettlementCompleted ->
                               ProviderDispatchExecuted operation outcome
                             Right (AuthorityProviderSettlementAlreadyCompleted retained) ->
-                              ProviderDispatchAlreadyCompleted operation retained
+                              replayProviderEvidence (providerDispatchIntent payload) operation retained
                             Right (AuthorityProviderSettlementRefused detail) ->
                               ProviderDispatchRefused detail
+
+replayProviderEvidence :: ProviderIntent -> OperationId -> Text -> ProviderDispatchResponse
+replayProviderEvidence (StorageCanaryIntent StorageCanary.CanaryStatus _) _ evidence
+  | evidence == StorageCanary.storageCanaryObservationUnavailable =
+      ProviderDispatchUnavailable evidence
+replayProviderEvidence _ operation evidence = ProviderDispatchAlreadyCompleted operation evidence
+
+settleProviderObservationRefusal
+  :: (Monad m)
+  => AuthorityProviderDispatchBoundary m revision
+  -> VerifiedCallerSlot
+  -> RegisteredClientGeneration
+  -> OperationId
+  -> ProviderIntent
+  -> Text
+  -> m ProviderDispatchResponse
+settleProviderObservationRefusal boundary caller generation operation intent detail = case intent of
+  StorageCanaryIntent StorageCanary.CanaryStatus _ -> do
+    settled <-
+      settleProviderOperation
+        boundary
+        caller
+        generation
+        operation
+        intent
+        StorageCanary.storageCanaryObservationUnavailable
+    pure $ case settled of
+      Right AuthorityProviderSettlementCompleted -> ProviderDispatchUnavailable detail
+      Right (AuthorityProviderSettlementAlreadyCompleted _) -> ProviderDispatchUnavailable detail
+      Right (AuthorityProviderSettlementRefused refusal) -> ProviderDispatchUnavailable refusal
+      Left failure -> ProviderDispatchUnavailable failure
+  _ -> pure (ProviderDispatchUnavailable detail)
 
 providerResponseStatus :: ProviderDispatchResponse -> ReplyStatus
 providerResponseStatus response = case response of
@@ -376,6 +419,7 @@ submissionOperation decision = case decision of
   AuthorityProviderSubmissionDuplicatePending operation -> Just operation
   AuthorityProviderSubmissionDuplicateCompleted operation _ -> Just operation
   AuthorityProviderSubmissionRefused _ -> Nothing
+  AuthorityProviderStorageCanaryRefused _ -> Nothing
 
 admitProviderOperation
   :: (Monad m)
@@ -412,7 +456,8 @@ admitProviderOperation boundary caller generation submissionKey payload = do
   repository = authorityProviderAdmissionRepository boundary
   digest = providerDispatchRequestDigest payload
   transition aggregate =
-    stepRegisteredProviderSubmission
+    stepRegisteredProviderSubmissionAtScope
+      (authorityProviderDispatchScope boundary)
       aggregate
       (verifiedCallerSlotPrincipal caller)
       generation

@@ -18,7 +18,7 @@ module Prodbox.Lifecycle.AdminAction.Runner
 where
 
 import Control.Concurrent (threadDelay)
-import Control.Exception (IOException, displayException, try)
+import Control.Exception (IOException, SomeException, displayException, try)
 import Crypto.Hash.SHA256 qualified as SHA256
 import Data.Bifunctor (first)
 import Data.ByteString (ByteString)
@@ -30,9 +30,11 @@ import Data.Text (Text)
 import Data.Text qualified as Text
 import Data.Text.IO qualified as TextIO
 import Data.Time.Clock.POSIX (POSIXTime, getPOSIXTime)
+import Dhall qualified
 import Numeric (showHex)
 import Numeric.Natural (Natural)
 import Prodbox.CLI.Output (writeDiagnosticLine)
+import Prodbox.Control.ManagementPolicy (managementNamespace)
 import Prodbox.ControlPlane.AdminActionAuthorityExecutionClient
   ( callCommitAdminActionCompletion
   )
@@ -110,7 +112,7 @@ import Prodbox.Lifecycle.AdminAction.WorkerProtocol
   , adminActionWorkerIngressMaximumBytes
   , withAdminActionWorkerIngress
   )
-import Prodbox.Lifecycle.Authority.AdminAction (AdminAction)
+import Prodbox.Lifecycle.Authority.AdminAction (AdminAction (ReconcileQuota))
 import Prodbox.Lifecycle.Decommission.AuthorityExport
   ( AuthorityManifestSigner (readAuthorityManifestPublicKey)
   , vaultAuthorityManifestSigner
@@ -185,7 +187,10 @@ runAdminActionRunnerWith
   -> AdminActionRunnerOptions
   -> IO ExitCode
 runAdminActionRunnerWith loadInterpreters options = do
-  result <- runWorker loadInterpreters options
+  configured <- runnerVaultAddress (adminActionRunnerExpectedAction options)
+  result <- case configured of
+    Left err -> pure (Left err)
+    Right vaultAddress -> runWorker vaultAddress loadInterpreters options
   case result of
     Left err -> do
       -- The error algebra contains no credential, token, stdin, AWS response,
@@ -197,14 +202,15 @@ runAdminActionRunnerWith loadInterpreters options = do
       pure ExitSuccess
 
 runWorker
-  :: ( Credentials
+  :: VaultAddress
+  -> ( Credentials
        -> VaultSession
        -> SignedAdminActionPermit
        -> IO (Either Text (AdminActionInterpreters IO))
      )
   -> AdminActionRunnerOptions
   -> IO (Either AdminActionRunnerError AdminActionReceipt)
-runWorker loadInterpreters options = do
+runWorker vaultAddress loadInterpreters options = do
   stdinResult <- readHandleBounded adminActionWorkerIngressMaximumBytes stdin
   podNameResult <- readPodIdentity (adminActionRunnerPodNameFile options)
   podUidResult <- readPodIdentity (adminActionRunnerPodUidFile options)
@@ -241,6 +247,7 @@ runWorker loadInterpreters options = do
           Left err -> pure (Left err)
           Right now -> do
             withRunnerVaultSession
+              vaultAddress
               options
               binding
               actualPodName
@@ -322,14 +329,15 @@ data RunnerVaultLogin = RunnerVaultLogin
   }
 
 withRunnerVaultSession
-  :: AdminActionRunnerOptions
+  :: VaultAddress
+  -> AdminActionRunnerOptions
   -> AdminActionJobBinding
   -> Text
   -> Text
   -> SignedAdminActionPermit
   -> (VaultSession -> IO (Either AdminActionRunnerError AdminActionReceipt))
   -> IO (Either AdminActionRunnerError AdminActionReceipt)
-withRunnerVaultSession options binding actualPodName actualPodUid permit action = do
+withRunnerVaultSession vaultAddress options binding actualPodName actualPodUid permit action = do
   jwtResult <- readProjectedToken (adminActionRunnerServiceAccountTokenFile options)
   case jwtResult of
     Left _ -> pure (Left AdminActionRunnerVaultLoginUnavailable)
@@ -347,13 +355,13 @@ withRunnerVaultSession options binding actualPodName actualPodUid permit action 
             ) ->
             pure (Left AdminActionRunnerProjectedIdentityMismatch)
         | otherwise -> do
-            auditorResult <- newRunnerAuditor jwt
+            auditorResult <- newRunnerAuditor vaultAddress jwt
             case auditorResult of
               Left err -> pure (Left err)
               Right auditor -> do
                 let repository =
                       vaultServiceSessionJournalRepository
-                        runnerVaultAddress
+                        vaultAddress
                         (vaultLoginToken auditor)
                         adminActionRunnerVaultRole
                 allocated <-
@@ -369,14 +377,14 @@ withRunnerVaultSession options binding actualPodName actualPodUid permit action 
                     result <-
                       withFencedServiceSession
                         repository
-                        (runnerAccessorAuditOps auditor)
+                        (runnerAccessorAuditOps vaultAddress auditor)
                         (runnerSessionSubjects binding)
                         sessionBinding
-                        (runnerLoginBoundary jwt)
+                        (runnerLoginBoundary vaultAddress jwt)
                         (runAction actionError)
                     case result of
                       Right receipt ->
-                        commitRunnerCompletion jwt permit receipt
+                        commitRunnerCompletion vaultAddress jwt permit receipt
                       Left lifecycleError -> do
                         original <- readIORef actionError
                         pure (Left (mapLifecycleError original lifecycleError))
@@ -390,11 +398,11 @@ withRunnerVaultSession options binding actualPodName actualPodUid permit action 
       Right value -> pure (Right value)
 
 newRunnerVaultSession
-  :: Text -> IO (Either AdminActionRunnerError RunnerVaultLogin)
-newRunnerVaultSession jwt = do
+  :: VaultAddress -> Text -> IO (Either AdminActionRunnerError RunnerVaultLogin)
+newRunnerVaultSession vaultAddress jwt = do
   result <-
     vaultKubernetesLoginWithLease
-      runnerVaultAddress
+      vaultAddress
       runnerVaultAuthPath
       adminActionRunnerVaultRole
       jwt
@@ -402,7 +410,7 @@ newRunnerVaultSession jwt = do
     Left _ -> pure (Left AdminActionRunnerVaultLoginUnavailable)
     Right login
       | not (validRunnerLogin login) -> do
-          _ <- vaultRevokeSelf runnerVaultAddress (vaultLoginToken login)
+          _ <- vaultRevokeSelf vaultAddress (vaultLoginToken login)
           pure (Left AdminActionRunnerVaultLoginUnavailable)
       | otherwise -> do
           let lease =
@@ -413,7 +421,7 @@ newRunnerVaultSession jwt = do
                   }
           session <-
             newVaultSession
-              runnerVaultAddress
+              vaultAddress
               realSessionClock
               (pure (Right lease))
           pure
@@ -433,8 +441,8 @@ validRunnerLogin login =
     && vaultLoginLeaseSeconds login <= runnerMaximumLeaseSeconds
 
 newRunnerAuditor
-  :: Text -> IO (Either AdminActionRunnerError VaultKubernetesLoginResult)
-newRunnerAuditor jwt = do
+  :: VaultAddress -> Text -> IO (Either AdminActionRunnerError VaultKubernetesLoginResult)
+newRunnerAuditor vaultAddress jwt = do
   acquired <-
     acquireAdminActionAuditorWith
       runnerAuditorRecoveryAttempts
@@ -442,7 +450,7 @@ newRunnerAuditor jwt = do
         { acquireAdminActionAuditorLogin =
             first (const "Admin Action auditor login unavailable")
               <$> vaultKubernetesLoginWithLease
-                runnerVaultAddress
+                vaultAddress
                 runnerVaultAuthPath
                 adminActionRunnerAuditorVaultRole
                 jwt
@@ -454,9 +462,10 @@ newRunnerAuditor jwt = do
         , adminActionAuditorLoginAccessor = vaultLoginAccessor
         , revokeAdminActionAuditorLogin = \login ->
             first (const "Admin Action invalid auditor revoke unavailable")
-              <$> vaultRevokeSelf runnerVaultAddress (vaultLoginToken login)
+              <$> vaultRevokeSelf vaultAddress (vaultLoginToken login)
         , closeAdminActionAuditorRole = \auditor accessors ->
             closeRunnerRoleAccessors
+              vaultAddress
               auditor
               adminActionRunnerAuditorVaultRole
               accessors
@@ -535,14 +544,15 @@ canonicalRunnerAccessor raw
 -- it can only sign this bounded terminal control-plane handoff and then
 -- expires without a revocation obligation.
 commitRunnerCompletion
-  :: Text
+  :: VaultAddress
+  -> Text
   -> SignedAdminActionPermit
   -> AdminActionReceipt
   -> IO (Either AdminActionRunnerError AdminActionReceipt)
-commitRunnerCompletion jwt permit receipt = do
+commitRunnerCompletion vaultAddress jwt permit receipt = do
   loggedIn <-
     vaultKubernetesLoginWithLease
-      runnerVaultAddress
+      vaultAddress
       runnerVaultAuthPath
       adminActionRunnerCompletionVaultRole
       jwt
@@ -555,6 +565,7 @@ commitRunnerCompletion jwt permit receipt = do
               completionLogin
           ) ->
           cleanupInvalidRunnerRoleLogin
+            vaultAddress
             jwt
             adminActionRunnerCompletionVaultRole
             completionLogin
@@ -568,7 +579,7 @@ commitRunnerCompletion jwt permit receipt = do
                   }
           completionSession <-
             newVaultSession
-              runnerVaultAddress
+              vaultAddress
               realSessionClock
               (pure (Right lease))
           signerResult <-
@@ -618,33 +629,33 @@ commitRunnerCompletion jwt permit receipt = do
                   | confirmed == receipt -> Right confirmed
                 _ -> Left AdminActionRunnerCompletionUnavailable
 
-runnerLoginBoundary :: Text -> ServiceSessionLoginBoundary RunnerVaultLogin
-runnerLoginBoundary jwt =
+runnerLoginBoundary :: VaultAddress -> Text -> ServiceSessionLoginBoundary RunnerVaultLogin
+runnerLoginBoundary vaultAddress jwt =
   ServiceSessionLoginBoundary
     { attemptServiceSessionLogin =
-        first (Text.pack . show) <$> newRunnerVaultSession jwt
+        first (Text.pack . show) <$> newRunnerVaultSession vaultAddress jwt
     , serviceSessionLoginAccessor = runnerLoginAccessor
     , revokeServiceSessionLogin = \login ->
         first (Text.pack . show) <$> revokeRunnerSession (runnerLoginSession login)
     }
 
 runnerAccessorAuditOps
-  :: VaultKubernetesLoginResult -> VaultAccessorAuditOps IO
-runnerAccessorAuditOps auditor =
+  :: VaultAddress -> VaultKubernetesLoginResult -> VaultAccessorAuditOps IO
+runnerAccessorAuditOps vaultAddress auditor =
   VaultAccessorAuditOps
     { auditListAccessors =
         first (const "accessor inventory unavailable")
           . fmap tokenAccessorKeys
-          <$> vaultListTokenAccessors runnerVaultAddress token
+          <$> vaultListTokenAccessors vaultAddress token
     , auditLookupAccessor = \accessor ->
         classifyVaultAccessorLookupResponse
-          <$> vaultLookupTokenAccessorInfo runnerVaultAddress token accessor
+          <$> vaultLookupTokenAccessorInfo vaultAddress token accessor
     , auditRevokeAccessor = \accessor ->
         first (const "accessor revocation unavailable")
-          <$> vaultRevokeTokenAccessor runnerVaultAddress token accessor
+          <$> vaultRevokeTokenAccessor vaultAddress token accessor
     , auditObserveAccessorAbsent = \accessor ->
         first (const "accessor absence unavailable")
-          <$> vaultTokenAccessorAbsent runnerVaultAddress token accessor
+          <$> vaultTokenAccessorAbsent vaultAddress token accessor
     , auditWaitVisibilityGrace =
         threadDelay runnerAccessorVisibilityGraceMicros >> pure (Right ())
     }
@@ -656,30 +667,33 @@ runnerAccessorAuditOps auditor =
 -- separately validated batch auditor proves the whole role empty. Cleanup is
 -- deliberately fail-closed; callers never treat a failed proof as success.
 cleanupInvalidRunnerRoleLogin
-  :: Text
+  :: VaultAddress
+  -> Text
   -> Text
   -> VaultKubernetesLoginResult
   -> IO (Either Text ())
-cleanupInvalidRunnerRoleLogin jwt role login = do
-  _ <- vaultRevokeSelf runnerVaultAddress (vaultLoginToken login)
-  auditorResult <- newRunnerAuditor jwt
+cleanupInvalidRunnerRoleLogin vaultAddress jwt role login = do
+  _ <- vaultRevokeSelf vaultAddress (vaultLoginToken login)
+  auditorResult <- newRunnerAuditor vaultAddress jwt
   case auditorResult of
     Left err -> pure (Left (Text.pack (show err)))
     Right auditor ->
       closeRunnerRoleAccessors
+        vaultAddress
         auditor
         role
         (maybe [] pure (canonicalRunnerAccessor (vaultLoginAccessor login)))
 
 closeRunnerRoleAccessors
-  :: VaultKubernetesLoginResult
+  :: VaultAddress
+  -> VaultKubernetesLoginResult
   -> Text
   -> [Text]
   -> IO (Either Text ())
-closeRunnerRoleAccessors auditor role knownAccessors =
+closeRunnerRoleAccessors vaultAddress auditor role knownAccessors =
   proveKnown knownAccessors
  where
-  ops = runnerAccessorAuditOps auditor
+  ops = runnerAccessorAuditOps vaultAddress auditor
   subject = runnerRoleAccessorSubject role
 
   proveKnown [] =
@@ -762,8 +776,15 @@ sha256Text = Text.pack . concatMap byteHex . ByteString.unpack . SHA256.hash
     [digit] -> ['0', digit]
     digits -> digits
 
-runnerVaultAddress :: VaultAddress
-runnerVaultAddress = VaultAddress "http://vault.vault.svc.cluster.local:8200"
+runnerVaultAddress :: AdminAction -> IO (Either AdminActionRunnerError VaultAddress)
+runnerVaultAddress ReconcileQuota = do
+  let expected = "http://vault." <> Text.pack managementNamespace <> ".svc.cluster.local:8200"
+  loaded <- try (Dhall.inputFile Dhall.strictText "/etc/prodbox-admin-action/vault.dhall")
+  pure $ case loaded of
+    Right observed | observed == expected -> Right (VaultAddress observed)
+    Left (_ :: SomeException) -> Left AdminActionRunnerVaultLoginUnavailable
+    _ -> Left AdminActionRunnerVaultLoginUnavailable
+runnerVaultAddress _ = pure (Right (VaultAddress "http://vault.vault.svc.cluster.local:8200"))
 
 runnerVaultAuthPath :: Text
 runnerVaultAuthPath = "kubernetes"

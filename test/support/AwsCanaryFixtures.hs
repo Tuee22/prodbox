@@ -6,12 +6,14 @@ module AwsCanaryFixtures
   , fixtureCanaryReference
   , fixtureCanaryTranscript
   , fixtureCanaryEvidence
+  , fixtureStorageCanaryScope
   ) where
 
 import Data.Text (Text)
 import Prodbox.Lifecycle.AwsProviderRecording
 import Prodbox.Lifecycle.AwsTestCanary
 import Prodbox.Lifecycle.ProviderWorker.ProviderWork
+import Prodbox.Lifecycle.StorageCanary qualified as StorageCanary
 import TestSupport (FixtureAwsRegion (FixtureUsEast1), fixtureAwsRegion)
 
 fixtureCanaryRequest :: TestVpcCanaryRequest
@@ -23,6 +25,15 @@ fixtureCanaryReference :: ProviderNativeStackFamilyRef
 fixtureCanaryReference = must $ do
   stack <- mkProviderStackRef "aws-test"
   mkProviderNativeStackFamilyRef stack "123456789012" (fixtureAwsRegion FixtureUsEast1) Nothing
+
+fixtureStorageCanaryScope :: StorageCanary.StorageCanaryScope
+fixtureStorageCanaryScope =
+  must
+    ( StorageCanary.parseStorageCanaryScopeWire
+        ( "prodbox-t-run-owned:01234567890123456789012345678901:123456789012:"
+            <> fixtureAwsRegion FixtureUsEast1
+        )
+    )
 
 fixtureCanaryTranscript :: ProviderTranscript
 fixtureCanaryTranscript =

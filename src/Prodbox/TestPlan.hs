@@ -69,7 +69,6 @@ data NativeValidation
   | ValidationKeycloakInvite
   | ValidationSealedVault
   | ValidationAwsLifecycle
-  | ValidationAwsLifecycleCanary
   deriving (Eq, Show)
 
 data HarnessPreparationStep = HarnessAcmeEabIngress | HarnessSesSmtpIngress
@@ -89,7 +88,7 @@ harnessRuntimeProfileForValidations validations
 lifecycleOnlyValidations :: [NativeValidation] -> Bool
 lifecycleOnlyValidations validations =
   not (null validations)
-    && all (`elem` [ValidationAwsLifecycle, ValidationAwsLifecycleCanary]) validations
+    && all (== ValidationAwsLifecycle) validations
 
 data NativeSuitePlan = NativeSuitePlan
   { nativeSuiteId :: String
@@ -289,12 +288,6 @@ testExecutionPlan substrate scope =
                 True
             )
         IntegrationCli -> frontendIntegrationPlan "integration cli" "integration-cli"
-        IntegrationAwsIam ->
-          nativeNamedSuite
-            "integration aws-iam"
-            "integration-aws-iam"
-            [ValidationAwsIam]
-            False
         IntegrationDnsAws ->
           nativeNamedSuite
             "integration dns-aws"
@@ -306,12 +299,6 @@ testExecutionPlan substrate scope =
             "integration aws-lifecycle"
             "integration-aws-lifecycle"
             [ValidationAwsLifecycle]
-            False
-        IntegrationAwsLifecycleCanary ->
-          nativeNamedSuite
-            "integration aws-lifecycle-canary"
-            "integration-aws-lifecycle-canary"
-            [ValidationAwsLifecycleCanary]
             False
         IntegrationAwsEks ->
           nativeNamedSuite
@@ -600,14 +587,12 @@ canonicalNativeValidations =
 validationInitialPrerequisites :: NativeValidation -> [PrerequisiteId]
 validationInitialPrerequisites validation =
   case validation of
-    -- The public-edge-readiness validations gate on the declared
-    -- AWS-credential-free 'PublicEdgeReady' node (Sprint 5.6 split out of
-    -- 'infra_ready'), plus 'tool_curl' for their real HTTPS / WebSocket
-    -- probes. They no longer inherit cluster + AWS-credential bundles.
-    ValidationChartsVscode -> [PublicEdgeReady, ToolCurl]
-    ValidationChartsApi -> [PublicEdgeReady, ToolCurl]
-    ValidationChartsWebsocket -> [PublicEdgeReady, ToolCurl]
-    ValidationAdminRoutes -> [PublicEdgeReady, ToolCurl]
+    -- HTTPS and WebSocket validation uses the native clients after the
+    -- AWS-credential-free public edge readiness check.
+    ValidationChartsVscode -> [PublicEdgeReady]
+    ValidationChartsApi -> [PublicEdgeReady]
+    ValidationChartsWebsocket -> [PublicEdgeReady]
+    ValidationAdminRoutes -> [PublicEdgeReady]
     -- public-dns proves NS delegation + FQDN resolution: Route 53
     -- lifecycle capability + dig.
     ValidationPublicDns -> [Route53LifecycleCapable, ToolDig]
@@ -623,19 +608,16 @@ validationInitialPrerequisites validation =
     -- The existing independent encrypted-output reader runs read-only
     -- Pulumi against a scratch file backend. Mutations remain Provider-owned.
     ValidationAwsLifecycle -> clusterPrerequisites ++ [ToolPulumi]
-    ValidationAwsLifecycleCanary -> clusterPrerequisites ++ [ToolPulumi]
     ValidationAwsEks -> pulumiSubstratePrerequisites
     ValidationPulumi -> pulumiSubstratePrerequisites
     ValidationHaRke2Aws -> pulumiSubstratePrerequisites ++ [ToolSsh]
-    -- gateway-daemon runs the daemon locally and probes /healthz: cluster
-    -- + curl.
-    ValidationGatewayDaemon -> clusterPrerequisites ++ [ToolCurl]
+    ValidationGatewayDaemon -> clusterPrerequisites
     -- gateway-pods inspects in-cluster pods: cluster only.
     ValidationGatewayPods -> clusterPrerequisites
     ValidationControlPlaneCounterexample -> []
     ValidationTeardownRecovery -> []
     ValidationCreateInterrupted -> []
-    ValidationCertificateScope -> [PublicEdgeReady, ToolCurl, ToolOpenSsl]
+    ValidationCertificateScope -> [PublicEdgeReady, ToolOpenSsl]
     ValidationCleanRoomHandoff -> []
     ValidationCascadeQualification -> pulumiSubstratePrerequisites
     ValidationCascadeQualificationReceipt -> []
@@ -671,7 +653,6 @@ validationDeferredPrerequisites validation =
     ValidationDnsAws -> []
     ValidationAwsIam -> []
     ValidationAwsLifecycle -> []
-    ValidationAwsLifecycleCanary -> []
     ValidationAwsEks -> [PulumiLoggedIn]
     ValidationPulumi -> [PulumiLoggedIn]
     ValidationHaRke2Aws -> [PulumiLoggedIn]
@@ -726,7 +707,6 @@ derivedTier substrate validations
     case validation of
       ValidationAwsIam -> True
       ValidationAwsLifecycle -> True
-      ValidationAwsLifecycleCanary -> True
       ValidationCascadeQualification -> True
       ValidationKeycloakInvite -> True
       _ -> False
@@ -798,7 +778,6 @@ nativeValidationId validation =
     ValidationDnsAws -> "dns-aws"
     ValidationAwsIam -> "aws-iam"
     ValidationAwsLifecycle -> "aws-lifecycle"
-    ValidationAwsLifecycleCanary -> "aws-lifecycle-canary"
     ValidationAwsEks -> "aws-eks"
     ValidationPulumi -> "pulumi"
     ValidationHaRke2Aws -> "ha-rke2-aws"

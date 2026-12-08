@@ -235,6 +235,7 @@ import Prodbox.Lifecycle.ProviderWorker.Evidence
   , renderProviderEvidenceRefusal
   )
 import Prodbox.Lifecycle.ProviderWorker.Evidence.Internal (ProviderEvidenceBound (..))
+import Prodbox.Lifecycle.StorageCanary qualified as Canary
 import Prodbox.Lifecycle.Teardown.ResourceScopeBindings
 import Prodbox.Settings.AwsSubstrateProfile
   ( AwsSubstrateProfile
@@ -818,6 +819,9 @@ mkProviderSpotPriceQuery instanceType productDescription = do
 data ProviderReadinessProbe
   = ProviderReadinessStsIdentity
   | ProviderReadinessRoute53Zone !Text
+  | -- | A004-01: one read the provider role must be refused. IAM @ListUsers@ is a
+    -- read, so a policy defect that allowed it would be reported, never acted on.
+    ProviderReadinessDeniedIamRead
   deriving stock (Eq, Show, Generic)
   deriving anyclass (Serialise)
 
@@ -999,6 +1003,7 @@ isProviderResourceRegistered key (RegisteredProviderResources keys) =
 productionRegisteredProviderResources :: [Text]
 productionRegisteredProviderResources =
   [ "stack:aws-eks"
+  , "s3:storage-canary"
   , "stack:aws-eks-subzone"
   , "stack:aws-test"
   , "stack-diff:aws-eks"
@@ -1027,6 +1032,7 @@ productionRegisteredProviderResources =
   , "operational-identity"
   , "readiness:sts"
   , "readiness:route53"
+  , providerIntentResourceKey (ObserveProviderReadiness ProviderReadinessDeniedIamRead)
   , "public-edge:a"
   , "eks-client-auth"
   ]
@@ -1224,6 +1230,7 @@ data ProviderIntent
   | ReapSesInviteMailResidue !InviteMailScope
   | ObserveGlobalOwnedResourceTags !ProviderOwnedTagQuery
   | PlantTestVpcCanary !ProviderNativeStackFamilyRef !TestVpcCanaryRequest
+  | StorageCanaryIntent !Canary.StorageCanaryAction !Canary.StorageCanaryScope
   deriving stock (Eq, Show, Generic)
   deriving anyclass (Serialise)
 
@@ -1295,6 +1302,7 @@ providerIntentEvidenceMaximumCharacters intent = case intent of
   ObserveOwnedResourceTags {} -> shared
   ObserveGlobalOwnedResourceTags {} -> shared
   PlantTestVpcCanary {} -> maximumCanaryPlantEvidenceCharacters
+  StorageCanaryIntent {} -> shared
   ObserveNativeStackFamily {} -> shared
   ReapNativeStackFamily {} -> shared
   EnsureValidationHostedZone {} -> shared
@@ -1319,6 +1327,12 @@ validateProviderIntentEvidence :: ProviderIntent -> Text -> Either Text Text
 validateProviderIntentEvidence intent evidence = do
   case intent of
     PlantTestVpcCanary {} -> void (canaryPlantRecordingFromEvidence evidence)
+    StorageCanaryIntent action _ -> case action of
+      Canary.CanaryStatus -> Right ()
+      Canary.CanaryReconcile -> checkCanaryEvidence Canary.storageCanaryPresentEvidence
+      Canary.CanaryReconcileLostCreateReply -> checkCanaryEvidence Canary.storageCanaryPresentEvidence
+      Canary.CanaryDelete -> checkCanaryEvidence Canary.storageCanaryAbsentEvidence
+      Canary.CanaryRetainTestVersion -> checkCanaryEvidence Canary.storageCanaryResidueEvidence
     RetiredSesInviteMailObservation {}
       | evidence == retiredInviteMailEvidence -> Right ()
       | otherwise -> Left "plaintext invite evidence is retired"
@@ -1335,6 +1349,10 @@ validateProviderIntentEvidence intent evidence = do
     renderProviderEvidenceRefusal
     providerEvidenceText
     (providerEvidenceFromWire (providerIntentEvidenceBound intent) evidence)
+ where
+  checkCanaryEvidence expected
+    | evidence == expected = Right ()
+    | otherwise = Left "the storage-canary mutation did not return its verified provider evidence"
 
 -- | The bound for one intent, as the value a codec is handed rather than a
 -- number it can read.  Sprint @4.99@.
@@ -1481,6 +1499,7 @@ providerIntentResourceKey intent = case intent of
   ObserveProviderReadiness probe -> case probe of
     ProviderReadinessStsIdentity -> "readiness:sts"
     ProviderReadinessRoute53Zone zoneId -> "readiness:route53:" <> zoneId
+    ProviderReadinessDeniedIamRead -> "readiness:iam-denied-read"
   IssueEksClientAuth _ -> "eks-client-auth"
   ObserveTestEbsVolumes clusterName -> "ebs-reaper:test-scoped:" <> clusterName
   ObserveValidationHostedZones purpose -> "route53:validation-zone:" <> purpose
@@ -1500,6 +1519,7 @@ providerIntentResourceKey intent = case intent of
   ObserveEksClusterIdentity request ->
     "stack:" <> providerStackRefText (eksClusterIdentityRequestStackRef request)
   PlantTestVpcCanary {} -> networkFamilyProviderResourceKey TestCanarySecurityGroups
+  StorageCanaryIntent {} -> "s3:storage-canary"
   ObserveGlobalOwnedResourceTags query -> "owned-resource-tags:" <> providerOwnedTagQueryKey query
   ObserveOwnedResourceTags query ->
     "owned-resource-tags:" <> providerOwnedTagQueryKey query
@@ -1603,6 +1623,7 @@ providerIntentCoordinate intent = ProviderIntentCoordinate $ case intent of
   ObserveProviderReadiness probe -> case probe of
     ProviderReadinessStsIdentity -> "observe-readiness:sts"
     ProviderReadinessRoute53Zone zoneId -> "observe-readiness:route53:" <> zoneId
+    ProviderReadinessDeniedIamRead -> "observe-readiness:iam-denied-read"
   IssueEksClientAuth request ->
     "issue-eks-client-auth:"
       <> eksClientAuthRequestAccountId request
@@ -1651,6 +1672,11 @@ providerIntentCoordinate intent = ProviderIntentCoordinate $ case intent of
       <> nativeStackFamilyCoordinate ref
       <> ":"
       <> publicKeyDigest (TextEncoding.encodeUtf8 (testVpcCanaryRequestWireText request))
+  StorageCanaryIntent action scope ->
+    "storage-canary:"
+      <> Canary.storageCanaryActionText action
+      <> ":"
+      <> Canary.storageCanaryScopeWire scope
   ObserveGlobalOwnedResourceTags query -> "observe-global-owned-resource-tags:" <> providerOwnedTagQueryKey query
   ObserveOwnedResourceTags query ->
     "observe-owned-resource-tags:" <> providerOwnedTagQueryKey query

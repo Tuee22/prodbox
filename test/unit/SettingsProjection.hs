@@ -36,7 +36,7 @@ validCases =
   ,
     ( "populated"
     , syntheticConfigFile
-        { S.aws = (S.aws syntheticConfigFile) {S.awsCredentialRegion = fixtureAwsRegion FixtureUsEast1}
+        { S.aws = (S.aws syntheticConfigFile) {S.awsOperationalRegion = fixtureAwsRegion FixtureUsEast1}
         , S.route53 = S.Route53Section "ZHOME123"
         , S.aws_substrate =
             (S.aws_substrate syntheticConfigFile)
@@ -59,7 +59,7 @@ validCases =
     , syntheticConfigFile
         { S.aws =
             (S.aws syntheticConfigFile)
-              { S.awsCredentialRegion = "  " <> fixtureAwsRegion FixtureUsEast1 <> "  "
+              { S.awsOperationalRegion = "  " <> fixtureAwsRegion FixtureUsEast1 <> "  "
               }
         , S.route53 = S.Route53Section "  ZHOME123  "
         , S.ses = S.SesSection "  mail.synthetic.test.invalid  " " inbound " " synthetic-capture-bucket "
@@ -71,7 +71,7 @@ faults :: [(String, S.ConfigFile -> S.ConfigFile)]
 faults =
   [ ("served-host", \cfg -> cfg {S.domain = (S.domain cfg) {S.demo_fqdn = ""}})
   , ("ttl", \cfg -> cfg {S.domain = (S.domain cfg) {S.demo_ttl = 0}})
-  , ("aws-region", \cfg -> cfg {S.aws = (S.aws cfg) {S.awsCredentialRegion = "bad region!"}})
+  , ("aws-region", \cfg -> cfg {S.aws = (S.aws cfg) {S.awsOperationalRegion = "bad region!"}})
   ,
     ( "substrate-zone"
     , \cfg -> cfg {S.aws_substrate = (S.aws_substrate cfg) {S.hosted_zone_id = "bad zone!"}}

@@ -7,10 +7,28 @@ prodbox
         reconcile
         revoke
         privileges
+        policy
+      quotas
+        check
+        request
+        status
+      stack
+        storage-canary
+          status
+          reconcile
+          delete
+      recovery
+        plan
+          storage-canary
+        apply
+          storage-canary
     services
       list
       status
       logs
+      reconcile
+      delete
+      restart
     vault
       status
       rotate-unlock-bundle
@@ -22,10 +40,6 @@ prodbox
   admin-action
     run
   aws
-    policy
-    quotas
-      check
-      request
     audit
     ebs
       reap-test
@@ -118,6 +132,7 @@ prodbox
     inspect-node-archive
     inspect-image-attempt
   delete
+  reconcile
   status
   plan
     reconcile
@@ -135,6 +150,8 @@ prodbox
     generate
   dev
     check
+    config
+      gateway
     lint
       all
       files
@@ -167,6 +184,10 @@ prodbox
   internal-kind-family-controller
   internal-rpc-birth-controller
   nuke
+  services
+    list
+    status
+    logs
   test
     list
     status
@@ -179,7 +200,6 @@ prodbox
     integration
       all
       cli
-      aws-iam
       dns-aws
       aws-eks
       env
@@ -187,14 +207,12 @@ prodbox
       gateway-pods
       control-plane-counterexample
       teardown-recovery
-      create-interrupted
       certificate-scope
       clean-room-handoff
       cascade-qualification
       cascade-qualification-receipt
       aws-lifecycle-receipt
       aws-lifecycle
-      aws-lifecycle-canary
       ha-rke2-aws
       lifecycle
       pulumi

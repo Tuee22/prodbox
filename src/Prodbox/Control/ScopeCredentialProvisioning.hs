@@ -12,19 +12,24 @@
 -- Job's stdin, and never stored.
 module Prodbox.Control.ScopeCredentialProvisioning
   ( provisionLifecycleProvider
+  , provisionLifecycleProviderWithFault
+  , ScopeProviderInstallFault (..)
+  , observeProvisioningAwsAccount
+  , observeScopeLifecycleProviderInstall
+  , observeScopeLifecycleProviderInstallState
+  , observeScopeCompletedLifecycleProviderInstall
   , observeLifecycleProviderTarget
   , renderLifecycleProviderTargetVerdict
   ) where
 
 import Control.Monad (void)
 import Control.Monad.IO.Class (liftIO)
-import Control.Monad.Trans.Except (ExceptT (..), except, runExceptT)
+import Control.Monad.Trans.Except (ExceptT (..), except, runExceptT, throwE)
 import Data.Bifunctor (first)
 import Data.Text (Text)
 import Data.Text qualified as Text
 import Data.Time.Clock.POSIX (getPOSIXTime)
 import Numeric.Natural (Natural)
-import Prodbox.Aws.AdminCredentials (acquireAdminAwsCredentials, validateAdminAwsRegion)
 import Prodbox.Aws.CredentialHandle (baseCredentialHandleFromSettings)
 import Prodbox.Aws.Native.Sts qualified as NativeSts
 import Prodbox.Aws.Native.Wire (httpSend)
@@ -39,7 +44,12 @@ import Prodbox.Control.ScopeVaultTransport
 import Prodbox.ControlPlane.AuthorityBackupReconcileProduction
   ( GenesisAwsAdminIntentParameters (..)
   )
-import Prodbox.ControlPlane.AwsAdminProvisionerClient (awsAdminProvisionerClient)
+import Prodbox.ControlPlane.AwsAdminProvisionerClient
+  ( AwsAdminProvisionerClient
+  , awsAdminProvisionerClient
+  )
+import Prodbox.ControlPlane.AwsAdminProvisionerEndpoint (AwsAdminProvisionerPhase)
+import Prodbox.ControlPlane.Coordinate (mkAuthorityScope)
 import Prodbox.ControlPlane.LifecycleAuthorityAuthentication
   ( ExternalLifecycleAuthorityCaller (LifecycleAuthorityOperator)
   , LifecycleAuthorityAuthentication
@@ -67,25 +77,40 @@ import Prodbox.Lib.ChartPlatform
   , readKubernetesApiEgressCoordinateAt
   , resolvedCustomImageTargetAgentIdentity
   )
-import Prodbox.Lifecycle.CredentialProvisioner.AwsAdminCoordinator (coordinateAwsAdminProvisioning)
+import Prodbox.Lifecycle.CredentialProvisioner.AwsAdminCoordinator
+  ( AwsAdminKubernetesBoundary (attachAwsAdminWorker)
+  , coordinateAwsAdminProvisioning
+  )
 import Prodbox.Lifecycle.CredentialProvisioner.AwsAdminExecution
   ( AwsAdminWorkerReceiptKind (AwsAdminInstalled, AwsAdminRevoked)
   , awsAdminWorkerReceiptKind
   , awsAdminWorkerReceiptTarget
+  , decodeAwsAdminWorkerReceipt
+  , validateAwsAdminWorkerReceiptForPermit
   )
 import Prodbox.Lifecycle.CredentialProvisioner.AwsAdminKubernetes
-  ( oneShotAwsAdminJobResources
-  , productionAwsAdminKubernetesBoundary
+  ( AwsAdminJobExecution (..)
+  , oneShotAwsAdminJobResources
+  , productionAwsAdminKubernetesBoundaryWith
   )
 import Prodbox.Lifecycle.CredentialProvisioner.AwsAdminPermit
-  ( mkScopedLifecycleProviderIamParameters
+  ( AwsAdminPermitIntent
+  , CredentialIamParameters
+  , awsAdminPermitIntentIamParameters
+  , mkDeploymentLifecycleProviderIamParameters
+  , mkScopedLifecycleProviderIamParameters
+  , signedAwsAdminPermitIntent
   )
 import Prodbox.Lifecycle.CredentialProvisioner.HarnessCredential
   ( HarnessCredentialConfirmation
   , HarnessCredentialLineage
   , HarnessCredentialResolution (..)
+  , HarnessCredentialResolutionError
   , HarnessCredentialSlot (HarnessCredentialInstall, HarnessCredentialRevoke)
   , confirmHarnessCredentialOutcome
+  , observeCompletedHarnessCredentialInstall
+  , observeHarnessCredentialInstall
+  , observeHarnessCredentialInstallState
   , resolveHarnessCredentialSlot
   , resumePendingHarnessCredentialOperation
   )
@@ -98,9 +123,7 @@ import Prodbox.Lifecycle.CredentialProvisioner.Substrate
   , reconcileCredentialProvisionerSubstrateWith
   )
 import Prodbox.Lifecycle.Lease (authorityTimeFromMicros)
-import Prodbox.Settings (Credentials)
-import Prodbox.Settings.Coordinate (mkAwsRegion)
-import Prodbox.Vault.Host (TestSecrets (..), loadTestSecrets)
+import Prodbox.Settings (Credentials (region))
 
 -- | Install or revoke the credential in the given slot. Returns the confirmed Target
 -- generation read back independently of the Job's receipt.
@@ -110,23 +133,43 @@ provisionLifecycleProvider
   -> ResolvedCustomImage
   -> HarnessCredentialLineage
   -> HarnessCredentialSlot
-  -> IO (Either String HarnessCredentialConfirmation)
-provisionLifecycleProvider projection repoRoot image lineage slot = runExceptT $ do
-  secrets <- ExceptT (maybe (Left "no test-secrets.dhall fixture") id <$> loadTestSecrets repoRoot)
-  admin <- ExceptT (acquireAdminAwsCredentials repoRoot)
-  backendRegion <-
-    except (first show (mkAwsRegion (Text.strip (pulumi_state_backend_region secrets))))
-  checked <- except (validateAdminAwsRegion (Just backendRegion) admin)
-  accountId <- ExceptT (accountOf checked)
-  iam <-
+  -> Credentials
+  -> Text
+  -> IO (Either String (HarnessCredentialConfirmation, CredentialIamParameters))
+provisionLifecycleProvider = provisionLifecycleProviderWithFault Nothing
+
+data ScopeProviderInstallFault
+  = CancelProviderBeforeTarget
+  | WithholdProviderInstallReply !(AwsAdminPermitIntent -> IO ())
+
+-- | These faults interrupt the real Provisioner Job or its host receipt.
+-- They use the same retained Authority, Vault and AWS interpreters.
+provisionLifecycleProviderWithFault
+  :: Maybe ScopeProviderInstallFault
+  -> BootstrapProjection
+  -> FilePath
+  -> ResolvedCustomImage
+  -> HarnessCredentialLineage
+  -> HarnessCredentialSlot
+  -> Credentials
+  -> Text
+  -> IO (Either String (HarnessCredentialConfirmation, CredentialIamParameters))
+provisionLifecycleProviderWithFault fault projection repoRoot image lineage slot elevated captureBucket = runExceptT $ do
+  accountId <- ExceptT (observeProvisioningAwsAccount elevated)
+  authority <- except (first show (mkAuthorityScope cluster))
+  let bucket = nonEmptyText captureBucket
+  newIam <-
+    except
+      (first show (mkDeploymentLifecycleProviderIamParameters authority (region elevated) accountId bucket))
+  legacyIam <-
     except
       ( first
           show
           ( mkScopedLifecycleProviderIamParameters
-              (Text.strip (pulumi_state_backend_region secrets))
+              (region elevated)
               accountId
               lifecycleProviderRoleName
-              (nonEmptyText (ses_capture_bucket secrets))
+              bucket
           )
       )
   digest <-
@@ -140,19 +183,19 @@ provisionLifecycleProvider projection repoRoot image lineage slot = runExceptT $
   now <- liftIO currentMicros
   let parameters =
         GenesisAwsAdminIntentParameters
-          { genesisIntentIamParameters = iam
+          { genesisIntentIamParameters = newIam
           , genesisIntentImageDigest = Text.pack digest
           , genesisIntentAuthorityScope = cluster
           , genesisIntentAuthorityEndpoint =
               Text.pack ("http://lifecycle-authority.lifecycle-authority.svc:" ++ show controlPlaneListenPort)
           , genesisIntentSelectedAgent = agent
-          , genesisIntentDeadline = authorityTimeFromMicros (now + 30 * 60 * 1000000)
+          , genesisIntentDeadline = authorityTimeFromMicros (now + attemptDurationMicros)
           }
   ExceptT
     ( flatten
         <$> withScopeVault
           projection
-          (inScope parameters iam checked now)
+          (inScope parameters legacyIam elevated now)
     )
  where
   cluster = Text.pack (scopeKindName (bootstrapScope projection))
@@ -161,8 +204,14 @@ provisionLifecycleProvider projection repoRoot image lineage slot = runExceptT $
     HarnessCredentialInstall -> AwsAdminInstalled
     HarnessCredentialRevoke -> AwsAdminRevoked
   imageReference = Text.pack (resolvedCustomImageRepository image ++ ":" ++ resolvedCustomImageTag image)
+  invocation = case (slot, fault) of
+    (HarnessCredentialInstall, Just CancelProviderBeforeTarget) -> InterruptProviderBeforeTarget
+    _ -> RunAwsAdminJob
+  attemptDurationMicros = case invocation of
+    InterruptProviderBeforeTarget -> 3 * 60 * 1000000
+    RunAwsAdminJob -> 30 * 60 * 1000000
 
-  inScope parameters iam admin now sv = do
+  inScope parameters legacyIam admin now sv = do
     let environment = scopeVaultKubectlEnvironment sv
     authenticated <-
       withLifecycleAuthorityAuthenticationAtVault
@@ -171,10 +220,10 @@ provisionLifecycleProvider projection repoRoot image lineage slot = runExceptT $
         cluster
         (scopeVaultAddress sv)
         environment
-        (\authentication -> runWith authentication environment parameters iam admin now)
+        (\authentication -> runWith authentication environment parameters legacyIam admin now)
     pure (first renderLifecycleAuthorityAuthenticationError authenticated >>= id)
 
-  runWith authentication environment parameters iam admin now = runExceptT $ do
+  runWith authentication environment parameters legacyIam admin now = runExceptT $ do
     ExceptT (applyScopeVaultAlias environment)
     coordinate <- ExceptT (readKubernetesApiEgressCoordinateAt environment)
     _ <-
@@ -193,13 +242,31 @@ provisionLifecycleProvider projection repoRoot image lineage slot = runExceptT $
             , credentialProvisionerJobControllerSubject =
                 Just (externalCallerKubernetesSubject LifecycleAuthorityOperator)
             }
-        kubernetes =
-          productionAwsAdminKubernetesBoundary
+        liveKubernetes =
+          productionAwsAdminKubernetesBoundaryWith
+            invocation
             connection
             imageReference
             oneShotAwsAdminJobResources
             (Right . fromIntegral <$> currentMicros)
-    receipt <-
+        kubernetes = case fault of
+          Just (WithholdProviderInstallReply withhold)
+            | slot == HarnessCredentialInstall ->
+                liveKubernetes
+                  { attachAwsAdminWorker = \permit ingress -> do
+                      received <- attachAwsAdminWorker liveKubernetes permit ingress
+                      case received of
+                        Right bytes
+                          | Right receipt <- decodeAwsAdminWorkerReceipt bytes
+                          , Right () <- validateAwsAdminWorkerReceiptForPermit permit receipt
+                          , awsAdminWorkerReceiptKind receipt == AwsAdminInstalled
+                          , awsAdminWorkerReceiptTarget receipt == target -> do
+                              withhold (signedAwsAdminPermitIntent permit)
+                              pure (Left "phase 4 scenario withheld the validated Provider install reply")
+                        _ -> pure received
+                  }
+          _ -> liveKubernetes
+    (receipt, verifiedIam) <-
       ExceptT $
         flattenAuth
           <$> withLifecycleAuthorityAuthenticatedTransportAt
@@ -207,12 +274,28 @@ provisionLifecycleProvider projection repoRoot image lineage slot = runExceptT $
             authentication
             ( \transport -> runExceptT $ do
                 let client = awsAdminProvisionerClient transport
+                    newIam = genesisIntentIamParameters parameters
+                retainedInstall <-
+                  ExceptT
+                    ( first (("observe the recorded Lifecycle-provider install: " ++) . show)
+                        <$> observeHarnessCredentialInstall client cluster lineage
+                    )
+                iam <- case retainedInstall of
+                  Nothing
+                    | slot == HarnessCredentialInstall -> pure newIam
+                    | otherwise -> throwE "the selected Authority has no recorded Lifecycle-provider install"
+                  Just intent
+                    | let retainedIam = awsAdminPermitIntentIamParameters intent
+                    , retainedIam == newIam || retainedIam == legacyIam ->
+                        pure retainedIam
+                    | otherwise -> throwE "the recorded Lifecycle-provider install names different IAM parameters"
+                let effective = parameters {genesisIntentIamParameters = iam}
                 -- A reserved Lifecycle-provider operation from an interrupted run is
                 -- finished first, exactly as the home flow does, and the Target is
                 -- observed again before a new slot is resolved.
                 recovered <-
                   ExceptT
-                    ( resumePendingHarnessCredentialOperation client parameters iam observedBefore now $ \retained ->
+                    ( resumePendingHarnessCredentialOperation client effective iam observedBefore now $ \retained ->
                         fmap
                           (first (("resume reserved operation: " ++) . show) . void)
                           (coordinateAwsAdminProvisioning client kubernetes admin retained)
@@ -224,9 +307,9 @@ provisionLifecycleProvider projection repoRoot image lineage slot = runExceptT $
                 resolved <-
                   ExceptT
                     ( first (("resolve: " ++) . show)
-                        <$> resolveHarnessCredentialSlot client parameters iam lineage slot observedNow now
+                        <$> resolveHarnessCredentialSlot client effective iam lineage slot observedNow now
                     )
-                case resolved of
+                result <- case resolved of
                   HarnessCredentialRevocationAlreadyProven proven -> pure proven
                   RepairHarnessCredentialTarget _ ->
                     ExceptT (pure (Left "the slot resolved to a repair, not an ordinary invocation"))
@@ -240,10 +323,13 @@ provisionLifecycleProvider projection repoRoot image lineage slot = runExceptT $
                       && awsAdminWorkerReceiptTarget coordinated == target
                       then pure coordinated
                       else ExceptT (pure (Left "the Provisioner returned a receipt for a different operation"))
+                pure (result, iam)
             )
     readBack <- ExceptT (observeTarget authentication environment)
-    ExceptT
-      (pure (first (("read-back refused: " ++) . show) (confirmHarnessCredentialOutcome receipt readBack)))
+    confirmation <-
+      except
+        (first (("read-back refused: " ++) . show) (confirmHarnessCredentialOutcome receipt readBack))
+    pure (confirmation, verifiedIam)
 
   observeTarget
     :: LifecycleAuthorityAuthentication
@@ -264,8 +350,64 @@ provisionLifecycleProvider projection repoRoot image lineage slot = runExceptT $
   flatten (Left failure) = Left (renderScopeVaultTransportError failure)
   flatten (Right inner) = inner
 
-accountOf :: Credentials -> IO (Either String Text)
-accountOf credentials =
+observeScopeLifecycleProviderInstall
+  :: BootstrapProjection
+  -> FilePath
+  -> HarnessCredentialLineage
+  -> IO (Either String (Maybe AwsAdminPermitIntent))
+observeScopeLifecycleProviderInstall projection repoRoot lineage =
+  observeScopeProviderInstallWith projection repoRoot $ \client cluster ->
+    observeHarnessCredentialInstall client cluster lineage
+
+observeScopeLifecycleProviderInstallState
+  :: BootstrapProjection
+  -> FilePath
+  -> HarnessCredentialLineage
+  -> IO (Either String (Maybe (AwsAdminPermitIntent, AwsAdminProvisionerPhase)))
+observeScopeLifecycleProviderInstallState projection repoRoot lineage =
+  observeScopeProviderInstallWith projection repoRoot $ \client cluster ->
+    observeHarnessCredentialInstallState client cluster lineage
+
+observeScopeCompletedLifecycleProviderInstall
+  :: BootstrapProjection
+  -> FilePath
+  -> HarnessCredentialLineage
+  -> Maybe TargetMaterialObservation
+  -> IO (Either String AwsAdminPermitIntent)
+observeScopeCompletedLifecycleProviderInstall projection repoRoot lineage target =
+  observeScopeProviderInstallWith projection repoRoot $ \client cluster ->
+    observeCompletedHarnessCredentialInstall client cluster lineage target
+
+observeScopeProviderInstallWith
+  :: BootstrapProjection
+  -> FilePath
+  -> (AwsAdminProvisionerClient IO -> Text -> IO (Either HarnessCredentialResolutionError a))
+  -> IO (Either String a)
+observeScopeProviderInstallWith projection repoRoot observe = do
+  observed <- withScopeVault projection $ \sv -> do
+    let environment = scopeVaultKubectlEnvironment sv
+    authenticated <-
+      withLifecycleAuthorityAuthenticationAtVault
+        LifecycleAuthorityOperator
+        repoRoot
+        cluster
+        (scopeVaultAddress sv)
+        environment
+        ( \authentication ->
+            withLifecycleAuthorityAuthenticatedTransportAt environment authentication $ \transport ->
+              first show <$> observe (awsAdminProvisionerClient transport) cluster
+        )
+    pure
+      ( first renderLifecycleAuthorityAuthenticationError authenticated
+          >>= first renderLifecycleAuthorityAuthenticationError
+          >>= id
+      )
+  pure (first renderScopeVaultTransportError observed >>= id)
+ where
+  cluster = Text.pack (scopeKindName (bootstrapScope projection))
+
+observeProvisioningAwsAccount :: Credentials -> IO (Either String Text)
+observeProvisioningAwsAccount credentials =
   case baseCredentialHandleFromSettings credentials of
     Left failure -> pure (Left ("elevated credential refused: " ++ show failure))
     Right handle -> do

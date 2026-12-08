@@ -43,6 +43,8 @@ S3 deletion includes all owned versions/delete markers and incomplete multipart 
 
 A service-specific inventory over the predeclared field, answered queries and required positive controls proves that field only. Tag sweeps detect escapees but do not prove exact stack absence. Access denial, wrong account/region, throttling and a blind observer remain unobservable, never clean.
 
+On the current test-kind path, the Authority backup uses a deployment-owned versioned prefix in the declared shared bucket. Ordinary delete settles the exact writer, empties that prefix and independently observes its absence before retiring the backup IAM identity and Vault generation. The shared bucket remains in its owner's custody. [Backup retirement evidence](../../DEVELOPMENT_PLAN/phase_04_ephemeral_credentials.md#resource-scope-and-cleanup)
+
 ## SES and receiving isolation
 
 Production and each test campaign use separate sender/receive identities, SMTP principals/material, capture buckets/data prefixes, DNS records and exact receipt rules. They may share the external parent account/domain only under explicit scopes. Campaign cases may reuse campaign-owned email resources; campaign delete removes them. There is no implicit production SES reuse or ordinary-delete exemption.
@@ -54,5 +56,13 @@ Verification/DNS propagation and bucket reuse costs justify campaign reuse, not 
 ## Quotas, spend and operational evidence
 
 Validate required regional quotas, explicit instance/storage shapes and cost budgets before creation. Operator quota requests use registered bounded admin operations. Ration real AWS attempts under the development standards; bank each failure as an offline regression and a real canary, not an excuse to repeat until green.
+
+`admin aws quotas check`, `request` and `status` use the selected Authority's
+recorded Provider account. The S3 general-purpose bucket quota is managed
+from `us-east-1` in commercial AWS. `request --desired BUCKETS` uses the
+retained Authority's attested Admin Action runner, signs the exact S3 quota
+request and verifies the resulting status or the already-sufficient applied
+quota. Request history remains distinct from infrastructure absence.
+[S3 bucket quotas](https://docs.aws.amazon.com/AmazonS3/latest/userguide/BucketRestrictions.html).
 
 Manual authorized recovery is recorded as a hand action and cannot qualify a lifecycle run. A prior account inventory or manual clean slate does not establish the replacement's create/delete correctness. [Testing](testing.md) owns evidence, negative controls and mutation gates.

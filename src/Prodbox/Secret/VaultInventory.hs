@@ -229,6 +229,15 @@ chartVaultSecretConsumers =
       , vaultSecretConsumerTtl = "1h"
       }
   , VaultSecretConsumer
+      { vaultSecretConsumerName = "local-vscode-oidc"
+      , vaultSecretConsumerPolicyName = "local-vscode-oidc"
+      , vaultSecretConsumerRoleName = "local-vscode-oidc"
+      , vaultSecretConsumerNamespaces = ["vscode"]
+      , vaultSecretConsumerServiceAccounts = ["vscode-oidc-secret-materializer"]
+      , vaultSecretConsumerKvPaths = [VaultSecretPath "secret" "keycloak/oidc/vscode"]
+      , vaultSecretConsumerTtl = "15m"
+      }
+  , VaultSecretConsumer
       { vaultSecretConsumerName = "minio-admin-oidc"
       , vaultSecretConsumerPolicyName = "minio-admin-oidc"
       , vaultSecretConsumerRoleName = "minio-admin-oidc"
@@ -259,6 +268,16 @@ chartVaultSecretConsumers =
       , vaultSecretConsumerTtl = "1h"
       }
   , VaultSecretConsumer
+      { vaultSecretConsumerName = "local-websocket-oidc"
+      , vaultSecretConsumerPolicyName = "local-websocket-oidc"
+      , vaultSecretConsumerRoleName = "local-websocket-oidc"
+      , vaultSecretConsumerNamespaces = ["websocket"]
+      , vaultSecretConsumerServiceAccounts = ["websocket"]
+      , vaultSecretConsumerKvPaths =
+          [VaultSecretPath "secret" "keycloak/oidc/prodbox-websocket"]
+      , vaultSecretConsumerTtl = "15m"
+      }
+  , VaultSecretConsumer
       { vaultSecretConsumerName = "keycloak-smtp"
       , vaultSecretConsumerPolicyName = "keycloak-smtp"
       , vaultSecretConsumerRoleName = "keycloak-smtp"
@@ -281,6 +300,40 @@ chartVaultSecretConsumers =
           , VaultSecretPath "secret" "gateway/gateway/minio"
           ]
       , vaultSecretConsumerTtl = "1h"
+      }
+  , VaultSecretConsumer
+      { vaultSecretConsumerName = "local-gateway-event-keys"
+      , vaultSecretConsumerPolicyName = "local-gateway"
+      , vaultSecretConsumerRoleName = "local-gateway"
+      , vaultSecretConsumerNamespaces = ["gateway"]
+      , vaultSecretConsumerServiceAccounts = ["prodbox-local-gateway"]
+      , vaultSecretConsumerKvPaths =
+          [ VaultSecretPath "secret" "gateway/gateway/node-a/event-key"
+          , VaultSecretPath "secret" "gateway/gateway/minio"
+          , VaultSecretPath "secret" "object-store/hmac"
+          ]
+      , vaultSecretConsumerTtl = "1h"
+      }
+  , VaultSecretConsumer
+      { vaultSecretConsumerName = "application-minio-root"
+      , vaultSecretConsumerPolicyName = "application-minio"
+      , vaultSecretConsumerRoleName = "application-minio"
+      , vaultSecretConsumerNamespaces = ["platform-minio"]
+      , vaultSecretConsumerServiceAccounts = ["minio"]
+      , vaultSecretConsumerKvPaths = [VaultSecretPath "secret" "minio/application-root"]
+      , vaultSecretConsumerTtl = "15m"
+      }
+  , VaultSecretConsumer
+      { vaultSecretConsumerName = "application-minio-gateway-bootstrap"
+      , vaultSecretConsumerPolicyName = "application-minio-gateway-bootstrap"
+      , vaultSecretConsumerRoleName = "application-minio-gateway-bootstrap"
+      , vaultSecretConsumerNamespaces = ["platform-minio"]
+      , vaultSecretConsumerServiceAccounts = ["application-minio-gateway-bootstrap"]
+      , vaultSecretConsumerKvPaths =
+          [ VaultSecretPath "secret" "minio/application-root"
+          , VaultSecretPath "secret" "gateway/gateway/minio"
+          ]
+      , vaultSecretConsumerTtl = "15m"
       }
   , VaultSecretConsumer
       { vaultSecretConsumerName = "gateway-minio-bootstrap"
@@ -409,6 +462,12 @@ chartVaultSecretObjects =
           "minio/lifecycle-authority"
           [ staticField "minio_access_key" "prodbox-lifecycle-authority"
           , generatedField "minio_secret_key" "lifecycle-authority-minio-secret-key"
+          ]
+      , kvObject
+          "secret"
+          "minio/application-root"
+          [ staticField "access_key" "prodbox-application-minio"
+          , generatedField "secret_key" "application-minio-root-secret-key"
           ]
       , kvObject
           "secret"

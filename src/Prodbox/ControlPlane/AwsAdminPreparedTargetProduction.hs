@@ -55,8 +55,14 @@ import Prodbox.Lifecycle.Authority.Admission
   ( AuthorityAdmissionAggregate
   , authorityAggregateAdmission
   , authorityAggregateAllowsProviderCredentialRetirementInstall
+  , authorityAggregateAuthenticationEpoch
+  , authorityAggregateBackupRetirement
   , authorityAggregatePendingCredentialArchive
   , authorityAggregateProviderCredentialRecoveryView
+  )
+import Prodbox.Lifecycle.Authority.BackupRetirement
+  ( backupRetirementBinding
+  , backupRetirementWriterIsSettled
   )
 import Prodbox.Lifecycle.Authority.Genesis
   ( AuthorityAdmissionState (..)
@@ -120,6 +126,7 @@ import Prodbox.Lifecycle.CredentialProvisioner.AwsAdminPermit
   , backupRepairFrozenAuthorityEpoch
   , backupRepairFrozenPlanDigest
   , bindAwsAdminPermitIntentPreparedTarget
+  , isAwsAdminGenesisBackupKind
   , signedAwsAdminPermitIntent
   )
 import Prodbox.Lifecycle.CredentialProvisioner.FirstReconcileJournal
@@ -199,7 +206,8 @@ data AwsAdminPreparedTargetLifecycle m = AwsAdminPreparedTargetLifecycle
                AwsAdminAuthorizedRecoveryProof
            )
   , observeAwsAdminCompletedWorkerReceipt
-      :: SignedAwsAdminPermit -> m (Either Text (Maybe AwsAdminWorkerReceipt))
+      :: SignedAwsAdminPermit
+      -> m (Either Text (Maybe AwsAdminWorkerReceipt))
   , proveAwsAdminAttestedAttemptRecovery
       :: AuthorityTime
       -> AwsAdminPermitIntent
@@ -538,8 +546,34 @@ contextForIntent
   -> IO (Either AwsAdminPreparedTargetPrepareError PreparedAuthorityContext)
 contextForIntent adapter coordinate aggregate intent =
   case (authorityAggregateAdmission aggregate, awsAdminPermitIntentKind intent) of
+    (_, BackupRetirementKind binding)
+      | Just progress <- authorityAggregateBackupRetirement aggregate
+      , backupRetirementBinding progress == binding
+      , backupRetirementWriterIsSettled progress ->
+          pure
+            ( Right
+                PreparedAuthorityContext
+                  { preparedContextFence = authorityEpochValue (authorityAggregateAuthenticationEpoch aggregate)
+                  , preparedContextPlanBinding = Nothing
+                  , preparedContextDeadline = awsAdminPermitIntentDeadline intent
+                  , preparedContextGenesis = Nothing
+                  }
+            )
+    (_, _)
+      | Just _ <- authorityAggregateBackupRetirement aggregate
+      , not
+          ( awsAdminPermitIntentCredentialClass intent == LifecycleProviderCredential
+              && awsAdminPermitIntentAction intent == RevokeOperatorMaterial
+          ) ->
+          pure
+            ( Left
+                ( prepareFailure
+                    AwsAdminPreparedTargetAdmissionStateRejected
+                    "backup retirement has fenced fresh credentials"
+                )
+            )
     (EstablishingBackup progress, genesisKind)
-      | isGenesisBackupKind genesisKind -> do
+      | isAwsAdminGenesisBackupKind genesisKind -> do
           journalResult <-
             ensureGenesisFirstReconcileJournal
               adapter
@@ -735,12 +769,6 @@ isNormalOperatorMaterialKind :: AwsAdminPermitKind -> Bool
 isNormalOperatorMaterialKind kind = case kind of
   NormalOperatorMaterialKind -> True
   CleanupRecoveryKind NormalOperatorMaterialCleanupProgram _ -> True
-  _ -> False
-
-isGenesisBackupKind :: AwsAdminPermitKind -> Bool
-isGenesisBackupKind kind = case kind of
-  GenesisBackupKind _ -> True
-  CleanupRecoveryKind (GenesisBackupCleanupProgram _) _ -> True
   _ -> False
 
 backupRepairBindingForKind

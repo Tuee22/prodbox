@@ -5,6 +5,12 @@
 -- Provider effect runs under the one registered role selected here.
 module Prodbox.ControlPlane.ProviderAssumedRoleSession
   ( ProviderRole (..)
+  , ProviderIamIdentity (..)
+  , providerIamPrincipal
+  , providerIamRoleArn
+  , providerIamBaseUserArn
+  , providerIamSessionArn
+  , scopedProviderWorkerConfigVersion
   , ProviderAssumedRoleCounterexample (..)
   , ProviderAssumedRoleDisposition (..)
   , ProviderAssumedRoleClosure (..)
@@ -25,8 +31,11 @@ module Prodbox.ControlPlane.ProviderAssumedRoleSession
 where
 
 import Data.Text (Text)
+import Data.Text qualified as Text
+import Data.Text.Encoding qualified as TextEncoding
 import Numeric.Natural (Natural)
 import Prodbox.Aws.Native.Sts (AssumeRoleRequest (..))
+import Prodbox.Aws.SigV4 (hexSha256)
 import Prodbox.Capacity.ProviderWorkerBudget
   ( ProviderWorkerCounterexampleBackgroundLoad (OneRegisteredStackReconcile)
   , ProviderWorkerCounterexampleFaultSchedule (NoInjectedProviderFault)
@@ -34,6 +43,7 @@ import Prodbox.Capacity.ProviderWorkerBudget
   , ProviderWorkerEphemeralCausalProfile (..)
   , ProviderWorkerResourceEnvelope (..)
   )
+import Prodbox.ControlPlane.Coordinate (AuthorityScope, authorityScopeText)
 import Prodbox.ControlPlane.OperationBudget (sessionMinimumSeconds)
 import Prodbox.Lifecycle.DnsRecord (AwsAccountId, awsAccountIdText)
 import Prodbox.Lifecycle.ProviderWorker.ProviderWork (ProviderIntent (..))
@@ -41,6 +51,28 @@ import Prodbox.Lifecycle.ProviderWorker.ProviderWork (ProviderIntent (..))
 -- | The closed authorization role available to normal Provider work.
 data ProviderRole = LifecycleProviderRole
   deriving (Eq, Show)
+
+data ProviderIamIdentity
+  = LegacyProviderIamIdentity
+  | DeploymentProviderIamIdentity !AuthorityScope
+  deriving (Eq, Show)
+
+-- Version 9 keeps the role-store wire shape and selects the IAM name derived
+-- from the mounted Authority scope. Version 8 retains the original contract.
+scopedProviderWorkerConfigVersion :: Natural
+scopedProviderWorkerConfigVersion = 9
+
+-- | AWS IAM user and role namespaces are separate. Both use the same name,
+-- with a 128-bit deployment suffix that fits the IAM role length limit.
+providerIamPrincipal :: ProviderIamIdentity -> Text
+providerIamPrincipal identity = case identity of
+  LegacyProviderIamIdentity -> lifecycleProviderRoleName
+  DeploymentProviderIamIdentity scope ->
+    lifecycleProviderRoleName
+      <> "-"
+      <> Text.take
+        32
+        (TextEncoding.decodeUtf8 (hexSha256 (TextEncoding.encodeUtf8 (authorityScopeText scope))))
 
 data ProviderAssumedRoleCounterexample = ProviderAssumedRoleCounterexample
   { providerAssumedRoleIdentity :: !Text
@@ -135,6 +167,7 @@ providerRoleForIntent intent = case intent of
   ObserveOwnedResourceTags _ -> LifecycleProviderRole
   ObserveGlobalOwnedResourceTags _ -> LifecycleProviderRole
   PlantTestVpcCanary {} -> LifecycleProviderRole
+  StorageCanaryIntent {} -> LifecycleProviderRole
   ObserveNativeStackFamily _ _ -> LifecycleProviderRole
   ReapNativeStackFamily {} -> LifecycleProviderRole
   EnsureValidationHostedZone {} -> LifecycleProviderRole
@@ -152,53 +185,55 @@ providerRoleForIntent intent = case intent of
 -- operation with 'providerAssumeRoleRequestFor'.
 providerAssumeRoleRequest :: ProviderIntent -> AwsAccountId -> AssumeRoleRequest
 providerAssumeRoleRequest intent =
-  assumeRoleRequestFor (providerRoleForIntent intent)
+  assumeRoleRequestFor LegacyProviderIamIdentity (providerRoleForIntent intent)
 
 -- | The request for one operation, with the lifetime its deadline calls for.
 providerAssumeRoleRequestFor
-  :: Natural -> ProviderIntent -> AwsAccountId -> AssumeRoleRequest
-providerAssumeRoleRequestFor durationSeconds intent account =
-  (providerAssumeRoleRequest intent account)
+  :: ProviderIamIdentity -> Natural -> ProviderIntent -> AwsAccountId -> AssumeRoleRequest
+providerAssumeRoleRequestFor identity durationSeconds intent account =
+  (assumeRoleRequestFor identity (providerRoleForIntent intent) account)
     { assumeRoleDurationSeconds = durationSeconds
     }
 
-lifecycleProviderAssumeRoleRequest :: AwsAccountId -> AssumeRoleRequest
-lifecycleProviderAssumeRoleRequest = assumeRoleRequestFor LifecycleProviderRole
+lifecycleProviderAssumeRoleRequest :: ProviderIamIdentity -> AwsAccountId -> AssumeRoleRequest
+lifecycleProviderAssumeRoleRequest identity = assumeRoleRequestFor identity LifecycleProviderRole
 
-assumeRoleRequestFor :: ProviderRole -> AwsAccountId -> AssumeRoleRequest
-assumeRoleRequestFor role account =
+assumeRoleRequestFor :: ProviderIamIdentity -> ProviderRole -> AwsAccountId -> AssumeRoleRequest
+assumeRoleRequestFor identity LifecycleProviderRole account =
   AssumeRoleRequest
-    { assumeRoleArn = providerRoleArn account role
+    { assumeRoleArn = providerIamRoleArn identity account
     , assumeRoleSessionName = lifecycleProviderSessionName
     , assumeRoleDurationSeconds = lifecycleProviderSessionDurationSeconds
     }
 
-providerRoleArn :: AwsAccountId -> ProviderRole -> Text
-providerRoleArn account role =
+providerIamRoleArn :: ProviderIamIdentity -> AwsAccountId -> Text
+providerIamRoleArn identity account =
   "arn:aws:iam::"
     <> awsAccountIdText account
     <> ":role/"
-    <> roleName role
-
-roleName :: ProviderRole -> Text
-roleName role = case role of
-  LifecycleProviderRole -> lifecycleProviderRoleName
+    <> providerIamPrincipal identity
 
 expectedLifecycleProviderAssumedRoleArn :: AwsAccountId -> Text
-expectedLifecycleProviderAssumedRoleArn account =
+expectedLifecycleProviderAssumedRoleArn = providerIamSessionArn LegacyProviderIamIdentity
+
+providerIamSessionArn :: ProviderIamIdentity -> AwsAccountId -> Text
+providerIamSessionArn identity account =
   "arn:aws:sts::"
     <> awsAccountIdText account
     <> ":assumed-role/"
-    <> lifecycleProviderRoleName
+    <> providerIamPrincipal identity
     <> "/"
     <> lifecycleProviderSessionName
 
 expectedLifecycleProviderBaseUserArn :: AwsAccountId -> Text
-expectedLifecycleProviderBaseUserArn account =
+expectedLifecycleProviderBaseUserArn = providerIamBaseUserArn LegacyProviderIamIdentity
+
+providerIamBaseUserArn :: ProviderIamIdentity -> AwsAccountId -> Text
+providerIamBaseUserArn identity account =
   "arn:aws:iam::"
     <> awsAccountIdText account
     <> ":user/"
-    <> lifecycleProviderRoleName
+    <> providerIamPrincipal identity
 
 frozenProviderAssumedRoleCounterexample :: ProviderAssumedRoleCounterexample
 frozenProviderAssumedRoleCounterexample =

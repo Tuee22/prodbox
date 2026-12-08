@@ -17,21 +17,44 @@ module Prodbox.Control.PlatformRegistry
   , platformRegistryManifest
   , loadImageIntoNode
   , publishImage
+  , PlatformRegistryReadBackError (..)
+  , verifyPublishedImageManifest
+  , verifyPublishedPlatformImage
+  , verifyStoredPlatformImage
   ) where
 
+import Control.Exception (try)
+import Control.Monad (forM_, unless, when)
+import Control.Monad.IO.Class (liftIO)
+import Control.Monad.Trans.Except (ExceptT (..), except, runExceptT, throwE)
+import Crypto.Hash (Digest, SHA256, hash)
+import Data.Aeson (Value, eitherDecodeStrict', withObject, (.:))
+import Data.Aeson.Types (Parser, parseEither)
+import Data.Bifunctor (first)
 import Data.ByteString qualified as ByteString
-import Data.Char (isAlphaNum)
+import Data.ByteString.Char8 qualified as ByteString8
+import Data.Char (isAlphaNum, isAscii, isAsciiLower)
 import Data.List (isInfixOf)
+import Data.Text qualified as Text
+import Network.HTTP.Client qualified as HTTP
+import Prodbox.Config.KindPlan (platformRegistryNodePort)
+import Prodbox.ContainerImage (ImageRef (..), parseImageRef, renderImageRef)
+import Prodbox.Control.NodeRegistryClient
+  ( NodeRegistryReadError (..)
+  , readBoundedRegistryResponse
+  )
+import Prodbox.Control.NodeRegistryManifest
+  ( NodeRegistryBlob (nodeRegistryBlobDigest, nodeRegistryBlobSize)
+  , NodeRegistryPlan (nodeRegistryConfig, nodeRegistryLayers)
+  , parseNodeRegistryManifest
+  , validNodeRegistryDigest
+  )
 import Prodbox.Control.ServiceSupport (ServiceStep (..))
 import Prodbox.PublicImagePins (isImageDigest)
+import System.Timeout (timeout)
 
 platformRegistryNamespace :: String
 platformRegistryNamespace = "platform-registry"
-
--- | The node port the registry Service is published on. The kind plan maps the
--- scope's host HTTP port to it, and node-local pulls use @127.0.0.1@ with it.
-platformRegistryNodePort :: Int
-platformRegistryNodePort = 30080
 
 -- | Where blobs live inside the node: a directory of the mounted scope root.
 platformRegistryDataDirectory :: FilePath
@@ -191,3 +214,132 @@ publishImage docker sourceReference targetReference = do
         Left failure -> ServiceStep ("publish " ++ targetReference) False failure
     Right (_, _, err) -> pure (ServiceStep ("publish " ++ targetReference) False ("tag failed: " ++ take 200 err))
     Left failure -> pure (ServiceStep ("publish " ++ targetReference) False failure)
+
+data PlatformRegistryReadBackError
+  = InvalidPlatformRegistryReference
+  | PlatformRegistryReadUnavailable !NodeRegistryReadError
+  | PlatformRegistryManifestDigestMissing
+  | PlatformRegistryManifestDigestInvalid
+  | PlatformRegistryManifestDigestMismatch
+  | PlatformRegistryManifestInvalid
+  | PlatformRegistryConfigurationMismatch
+  | PlatformRegistryBlobMismatch
+  deriving (Eq, Show)
+
+-- | Compare the content-addressed manifest with the actual configuration ID
+-- acquired by the local Docker daemon. The upstream pin may identify an index,
+-- while the local registry serves the platform's image manifest.
+verifyPublishedImageManifest
+  :: String
+  -> ByteString.ByteString
+  -> ByteString.ByteString
+  -> Either PlatformRegistryReadBackError ()
+verifyPublishedImageManifest identifier header body
+  | not (validNodeRegistryDigest expectedConfiguration) = Left InvalidPlatformRegistryReference
+  | not (validNodeRegistryDigest manifestDigest) = Left PlatformRegistryManifestDigestInvalid
+  | "sha256:" <> Text.pack (show (hash body :: Digest SHA256)) /= manifestDigest =
+      Left PlatformRegistryManifestDigestMismatch
+  | otherwise = do
+      configuration <-
+        first (const PlatformRegistryManifestInvalid) $
+          eitherDecodeStrict' body >>= parseEither imageConfiguration
+      if not (validNodeRegistryDigest configuration)
+        then Left PlatformRegistryManifestInvalid
+        else
+          if configuration == expectedConfiguration
+            then Right ()
+            else Left PlatformRegistryConfigurationMismatch
+ where
+  expectedConfiguration = Text.pack identifier
+  manifestDigest = Text.pack (ByteString8.unpack header)
+  imageConfiguration = withObject "image manifest" $ \object -> do
+    version <- object .: "schemaVersion"
+    if version /= (2 :: Int)
+      then fail "unsupported image manifest version"
+      else do
+        _ <- object .: "layers" :: Parser [Value]
+        object .: "config" >>= withObject "image configuration descriptor" (.: "digest")
+
+-- | Read the tag from the registry on the selected node's loopback host port.
+-- The request cannot follow redirects or an ambient proxy.
+verifyPublishedPlatformImage
+  :: Int -> String -> String -> IO (Either PlatformRegistryReadBackError ())
+verifyPublishedPlatformImage = verifyPlatformImage False
+
+-- | Reuse a retained mirror only after observing the manifest and all the
+-- described blobs in its exact repository. A missing blob requires a push.
+verifyStoredPlatformImage
+  :: Int -> String -> String -> IO (Either PlatformRegistryReadBackError ())
+verifyStoredPlatformImage = verifyPlatformImage True
+
+verifyPlatformImage
+  :: Bool -> Int -> String -> String -> IO (Either PlatformRegistryReadBackError ())
+verifyPlatformImage checkBlobs hostPort target identifier =
+  case parseImageRef target of
+    Right image
+      | renderImageRef image == target
+      , imageRegistry image == "127.0.0.1:" ++ show hostPort
+      , hostPort > 0 && hostPort <= 65535
+      , validRepository (imageRepository image)
+      , validTag (imageTag image)
+      , validNodeRegistryDigest (Text.pack identifier) -> do
+          observed <- timeout 30000000 (tryHttp (readImage image))
+          pure $ case observed of
+            Nothing -> Left (PlatformRegistryReadUnavailable NodeRegistryReadTimedOut)
+            Just (Left _) -> Left (PlatformRegistryReadUnavailable NodeRegistryReadUnavailable)
+            Just (Right response) -> response
+    _ -> pure (Left InvalidPlatformRegistryReference)
+ where
+  tryHttp :: IO a -> IO (Either HTTP.HttpException a)
+  tryHttp = try
+  readImage image = runExceptT $ do
+    let repositoryUrl = "http://" ++ imageRegistry image ++ "/v2/" ++ imageRepository image
+    manager <- liftIO (HTTP.newManager (HTTP.managerSetProxy HTTP.noProxy HTTP.defaultManagerSettings))
+    request <- liftIO (HTTP.parseRequest (repositoryUrl ++ "/manifests/" ++ imageTag image))
+    (headers, body) <-
+      ExceptT $
+        first PlatformRegistryReadUnavailable
+          <$> readBoundedRegistryResponse
+            manager
+            request
+              { HTTP.requestHeaders =
+                  [
+                    ( "Accept"
+                    , "application/vnd.oci.image.manifest.v1+json, application/vnd.docker.distribution.manifest.v2+json"
+                    )
+                  ]
+              }
+            1048576
+    digest <-
+      maybe (throwE PlatformRegistryManifestDigestMissing) pure (lookup "Docker-Content-Digest" headers)
+    except (verifyPublishedImageManifest identifier digest body)
+    when checkBlobs $ do
+      manifest <-
+        except $
+          first (const PlatformRegistryManifestInvalid) $
+            parseNodeRegistryManifest (Text.pack (ByteString8.unpack digest)) body
+      forM_ (nodeRegistryConfig manifest : nodeRegistryLayers manifest) $ \blob -> do
+        let blobDigest = Text.unpack (nodeRegistryBlobDigest blob)
+        request' <- liftIO (HTTP.parseRequest (repositoryUrl ++ "/blobs/" ++ blobDigest))
+        (blobHeaders, _) <-
+          ExceptT $
+            first PlatformRegistryReadUnavailable
+              <$> readBoundedRegistryResponse manager request' {HTTP.method = "HEAD"} 0
+        unless
+          ( lookup "Docker-Content-Digest" blobHeaders == Just (ByteString8.pack blobDigest)
+              && lookup "Content-Length" blobHeaders == Just (ByteString8.pack (show (nodeRegistryBlobSize blob)))
+          )
+          (throwE PlatformRegistryBlobMismatch)
+  validRepository repository = case Text.splitOn "/" (Text.pack repository) of
+    "prodbox" : parts -> not (null parts) && all (validRepositorySegment . Text.unpack) parts
+    _ -> False
+  validRepositorySegment [] = False
+  validRepositorySegment (initial : rest) =
+    repositoryAlphaNum initial && all (\c -> repositoryAlphaNum c || c `elem` ("-._" :: String)) rest
+  repositoryAlphaNum c = isAsciiLower c || (c >= '0' && c <= '9')
+  validTag [] = False
+  validTag (initial : rest) =
+    length rest < 128
+      && (tagAlphaNum initial || initial == '_')
+      && all (\c -> tagAlphaNum c || c `elem` ("-._" :: String)) rest
+  tagAlphaNum c = isAscii c && isAlphaNum c

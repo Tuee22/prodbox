@@ -11,6 +11,7 @@ module CredentialProvisionerAwsAdminAuthority
 where
 
 import Codec.Serialise (Serialise, serialise)
+import Control.Concurrent.Async (AsyncCancelled (..))
 import Control.Exception (AsyncException (ThreadKilled), throwIO, try)
 import Control.Monad (forM_, void)
 import Crypto.Error (CryptoFailable (CryptoFailed, CryptoPassed))
@@ -42,6 +43,7 @@ import Prodbox.Aws.Native.Wire
   , AwsServiceFault (..)
   )
 import Prodbox.CLI.Parser (parserInfo)
+import Prodbox.Control.ScopeAuthorityGenesis (selectBackupGenesisIamParameters)
 import Prodbox.ControlPlane.AuthenticatedRoleInterpreter
   ( AuthenticatedRoleHandler (..)
   , AuthenticatedRolePlainResponseCause (AuthenticatedRoleReplayUnavailable)
@@ -56,8 +58,19 @@ import Prodbox.ControlPlane.AuthenticatedTransport
   ( AuthenticatedClientError (AuthenticatedClientTransportFailed)
   )
 import Prodbox.ControlPlane.AuthenticationRegistry (callerMayCallRoute)
+import Prodbox.ControlPlane.AuthorityAdmissionEndpoint
+  ( AuthorityAdmissionRepository (..)
+  , AuthorityAdmissionSnapshot (..)
+  )
 import Prodbox.ControlPlane.AuthorityBackupReconcileProduction
   ( GenesisAwsAdminIntentParameters (..)
+  , authorityBackupGenesisOperationId
+  , authorityBackupGenesisPlan
+  , compileGenesisAwsAdminIntent
+  )
+import Prodbox.ControlPlane.AuthorityBackupRetirementProduction
+  ( reserveRetainedBackupDeletion
+  , validateRetainedBackupRetirementIntent
   )
 import Prodbox.ControlPlane.AwsAdminAuthorizedRecoveryProduction
   ( classifyAwsAdminAttemptResourceHttpStatus
@@ -93,7 +106,8 @@ import Prodbox.ControlPlane.AwsAdminProvisionerClient
   , observeAwsAdminProviderCredentialRecoveryView
   )
 import Prodbox.ControlPlane.AwsAdminProvisionerEndpoint
-  ( AwsAdminFirstReconcileProjection (..)
+  ( AwsAdminBackupRetirementBoundary (..)
+  , AwsAdminFirstReconcileProjection (..)
   , AwsAdminPodObservation (..)
   , AwsAdminProviderCredentialBoundary (..)
   , AwsAdminProvisionerChallenge (..)
@@ -107,6 +121,7 @@ import Prodbox.ControlPlane.AwsAdminProvisionerEndpoint
   , AwsAdminProvisionerResponse (..)
   , awsAdminProvisionerAuthenticatedHandler
   , awsAdminProvisionerResponseMaximumBytes
+  , bindingFromObservation
   )
 import Prodbox.ControlPlane.AwsAdminTargetRevokeClient
   ( AwsAdminTargetRevokeClientError (..)
@@ -139,6 +154,7 @@ import Prodbox.ControlPlane.Codec
   , encodeControlPlaneRequest
   , encodeControlPlaneResponse
   )
+import Prodbox.ControlPlane.Coordinate (mkAuthorityScope)
 import Prodbox.ControlPlane.RoleReadiness (noRoleReadinessContribution)
 import Prodbox.ControlPlane.Route
   ( ControlPlaneRoute (LifecycleAwsAdminProvisioner, TargetAwsAdminCredentialRevoke)
@@ -200,7 +216,20 @@ import Prodbox.Http.ReplyStatus (ReplyStatus (..), replyStatusCode)
 import Prodbox.Lib.ChartPlatform
   ( KubernetesApiEgressCoordinate (..)
   )
-import Prodbox.Lifecycle.Authority.Genesis (GenesisPlan (..))
+import Prodbox.Lifecycle.Authority.Admission
+  ( AuthorityAdmissionCommand (ApplyAuthorityGenesis)
+  , authorityAggregateBackupRetirement
+  , initialCleanInstallAuthority
+  , stepAuthorityAdmission
+  )
+import Prodbox.Lifecycle.Authority.BackupRetirement
+  ( backupRetirementBinding
+  , backupRetirementWriterUid
+  )
+import Prodbox.Lifecycle.Authority.Genesis
+  ( AuthorityGenesisCommand (BeginGenesisEstablishment)
+  , GenesisPlan (..)
+  )
 import Prodbox.Lifecycle.Authority.ProviderAdmissionEpoch (ProviderCredentialRecoveryView (..))
 import Prodbox.Lifecycle.CheckpointAuthority
   ( ModelBCasAdapter (..)
@@ -321,6 +350,8 @@ import Prodbox.Lifecycle.CredentialProvisioner.AwsAdminExecutionJournal
   , AwsAdminExecutionJournalError (AwsAdminExecutionTransitionRefused)
   , AwsAdminExecutionPhase (..)
   , awsAdminExecutionJournalPhase
+  , decodeAwsAdminExecutionJournal
+  , encodeAwsAdminExecutionJournal
   , initialAwsAdminExecutionJournal
   , stepAwsAdminExecutionJournal
   )
@@ -339,6 +370,7 @@ import Prodbox.Lifecycle.CredentialProvisioner.AwsAdminKubernetes
   , AwsAdminWorkerReceiptCaptureSource
   , awaitAwsAdminPodObservationWith
   , decodeAwsAdminWorkerReceiptCapture
+  , jobPodSelection
   , mkAwsAdminJobResources
   , recoverEmptyAwsAdminWorkerReceiptCaptureWith
   , renderAwsAdminJob
@@ -348,7 +380,11 @@ import Prodbox.Lifecycle.CredentialProvisioner.AwsAdminKubernetes
 import Prodbox.Lifecycle.CredentialProvisioner.AwsAdminPermit
   ( AwsAdminCleanupRecoveryProgram (..)
   , AwsAdminJobBinding
-  , AwsAdminPermitError (AwsAdminPermitJobBindingMismatch, AwsAdminPermitKindMismatch)
+  , AwsAdminPermitError
+    ( AwsAdminPermitIamParametersInvalid
+    , AwsAdminPermitJobBindingMismatch
+    , AwsAdminPermitKindMismatch
+    )
   , AwsAdminPermitIntent
   , AwsAdminPermitKind (..)
   , CredentialIamParameters
@@ -373,12 +409,16 @@ import Prodbox.Lifecycle.CredentialProvisioner.AwsAdminPermit
   , awsAdminWorkerServiceAccount
   , bindAwsAdminPermitIntentCleanupRecovery
   , bindAwsAdminPermitIntentPreparedTarget
+  , decodeAwsAdminPermitIntent
   , decodeSignedAwsAdminPermit
   , encodeAwsAdminPermitIntent
   , encodeSignedAwsAdminPermit
   , mkAuthorityBackupIamParameters
   , mkAwsAdminJobBinding
   , mkAwsRunDns01IamParameters
+  , mkBackupRetirementAwsAdminPermitIntent
+  , mkDeploymentLifecycleProviderIamParameters
+  , mkDeploymentSharedBackupIamParameters
   , mkGenesisAwsAdminPermitIntent
   , mkLifecycleProviderIamParameters
   , mkNormalAwsAdminPermitIntent
@@ -415,10 +455,12 @@ import Prodbox.Lifecycle.CredentialProvisioner.HarnessCredential
   , harnessCredentialSlotOperationId
   , harnessCredentialSlotScope
   , mkHarnessCredentialLineage
+  , observeCompletedHarnessCredentialInstall
   , reconcileFirstReconcileProviderRecovery
   , resolveHarnessCredentialSlot
   , resolveHarnessCredentialSubmission
   , resumePendingHarnessCredentialOperation
+  , verifyHarnessCredentialInstallIdentity
   )
 import Prodbox.Lifecycle.CredentialProvisioner.ImageIdentity
   ( credentialProvisionerRuntimeManifestDigest
@@ -768,6 +810,66 @@ credentialProvisionerAwsAdminAuthoritySuite =
         heartbeat
         `shouldBe` Left AwsAdminPermitJobBindingMismatch
 
+    it "treats a Job that has no Pod yet as a state to wait through, never as a failure" $ do
+      -- Live finding 2026-12-02: under load the host listed a freshly created Job's
+      -- Pods before the Job controller had made one, answered `Job has no Pod` and
+      -- tore the Job down, so a resume failed for a reason that was only timing.
+      -- The count decision now yields "not yet" for none; the bounded wait retries
+      -- it and still fails closed when no Pod ever appears (tested beside it).
+      jobPodSelection ([] :: [Int]) `shouldBe` Right Nothing
+      jobPodSelection [7 :: Int] `shouldBe` Right (Just 7)
+      jobPodSelection [7, 8 :: Int]
+        `shouldBe` Left (AwsAdminKubernetesObservationFailed "Job has multiple Pods")
+      answers <- newIORef [Right AwsAdminPodTransitional, Right AwsAdminPodTransitional]
+      waits <- newIORef (0 :: Int)
+      let observeLate = do
+            pending <- readIORef answers
+            case pending of
+              next : rest -> writeIORef answers rest >> pure next
+              [] -> pure (Right AwsAdminPodAbsent)
+      awaitAwsAdminPodObservationWith 4 (modifyIORef' waits (+ 1)) observeLate
+        `shouldReturn` Right Nothing
+      readIORef waits `shouldReturn` 2
+
+    it "refuses attestation at or after the permit deadline, however fresh the heartbeat" $ do
+      let observedAt beat =
+            AwsAdminPodObservation
+              { awsAdminObservedJobName = awsAdminJobNameForPermit (awsAdminPermitIntentPermitId permitIntent)
+              , awsAdminObservedJobUid = "job-uid-1"
+              , awsAdminObservedPodName = "credential-provisioner-pod-1"
+              , awsAdminObservedPodUid = "pod-uid-1"
+              , awsAdminObservedImageDigest = imageDigest
+              , awsAdminObservedServiceAccount = awsAdminWorkerServiceAccount
+              , awsAdminObservedServiceAccountUid = "service-account-uid-1"
+              , awsAdminObservedHeartbeatMicros = beat
+              }
+      -- the deadline fixture is 60,000,000 microseconds
+      bindingFromObservation (authorityTimeFromMicros 60000000) permitIntent (observedAt 60000000)
+        `shouldBe` Left "permit-deadline-expired"
+      bindingFromObservation (authorityTimeFromMicros 60000001) permitIntent (observedAt 60000001)
+        `shouldBe` Left "permit-deadline-expired"
+      bindingFromObservation (authorityTimeFromMicros 59999999) permitIntent (observedAt 59999999)
+        `shouldSatisfy` either (const False) (const True)
+
+    it "refuses a stale or future pod heartbeat and accepts one exactly at the age limit" $ do
+      let observedAt beat =
+            AwsAdminPodObservation
+              { awsAdminObservedJobName = awsAdminJobNameForPermit (awsAdminPermitIntentPermitId permitIntent)
+              , awsAdminObservedJobUid = "job-uid-1"
+              , awsAdminObservedPodName = "credential-provisioner-pod-1"
+              , awsAdminObservedPodUid = "pod-uid-1"
+              , awsAdminObservedImageDigest = imageDigest
+              , awsAdminObservedServiceAccount = awsAdminWorkerServiceAccount
+              , awsAdminObservedServiceAccountUid = "service-account-uid-1"
+              , awsAdminObservedHeartbeatMicros = beat
+              }
+          now = authorityTimeFromMicros 50000000
+      -- the age limit is 30,000,000 microseconds and the comparison is strict
+      bindingFromObservation now permitIntent (observedAt 19999999) `shouldBe` Left "pod-heartbeat-stale"
+      bindingFromObservation now permitIntent (observedAt 20000000)
+        `shouldSatisfy` either (const False) (const True)
+      bindingFromObservation now permitIntent (observedAt 50000001) `shouldBe` Left "pod-heartbeat-stale"
+
     it "refuses preparation unless the retained Target outbox is re-observed exactly" $ do
       (repository, stateRef) <- freshRepository False
       let boundary =
@@ -815,6 +917,7 @@ credentialProvisionerAwsAdminAuthoritySuite =
               (const (Right repository))
               exactPreparedLifecycle
               fixtureProviderCredentialBoundary
+              fixtureBackupRetirementBoundary
               authoritySigner
               emptyHandler
           delivery = verifiedCallerSlotFixture CallerCredentialProvisioner 1
@@ -895,6 +998,7 @@ credentialProvisionerAwsAdminAuthoritySuite =
                     (const (Right repository))
                     lifecycle
                     provider
+                    fixtureBackupRetirementBoundary
                     authoritySigner
                     emptyHandler
                 body = LazyByteString.toStrict (encodeControlPlaneRequest SettleAwsAdminFirstReconcileRecovery)
@@ -931,6 +1035,7 @@ credentialProvisionerAwsAdminAuthoritySuite =
               (const (Right repository))
               lifecycle
               fixtureProviderCredentialBoundary
+              fixtureBackupRetirementBoundary
               authoritySigner
               emptyHandler
           body =
@@ -992,6 +1097,7 @@ credentialProvisionerAwsAdminAuthoritySuite =
                   (const (Right repository))
                   lifecycle
                   boundary
+                  fixtureBackupRetirementBoundary
                   authoritySigner
                   emptyHandler
               operation = operatorMaterialOperationIdText (awsAdminPermitIntentOperationId permitIntent)
@@ -1088,6 +1194,7 @@ credentialProvisionerAwsAdminAuthoritySuite =
                   (const (Right repository))
                   lifecycle
                   fixtureProviderCredentialBoundary
+                  fixtureBackupRetirementBoundary
                   authoritySigner
                   emptyHandler
               body =
@@ -1181,6 +1288,7 @@ credentialProvisionerAwsAdminAuthoritySuite =
                   (const (Right repository))
                   lifecycle
                   boundary
+                  fixtureBackupRetirementBoundary
                   authoritySigner
                   emptyHandler
               operation = operatorMaterialOperationIdText (awsAdminPermitIntentOperationId permitIntent)
@@ -2245,6 +2353,7 @@ credentialProvisionerAwsAdminAuthoritySuite =
         `shouldBe` [ "observe-lifecycle-role"
                    , "create-lifecycle-role"
                    , "update-lifecycle-role-trust"
+                   , "update-lifecycle-role-max-session-duration"
                    , "read-back-lifecycle-role"
                    , "install-lifecycle-role-policy"
                    , "read-back-lifecycle-role-policy"
@@ -2256,6 +2365,7 @@ credentialProvisionerAwsAdminAuthoritySuite =
                    , "read-back-bucket-hardening"
                    , "tag-user"
                    , "read-back-user-tags"
+                   , "read-back-role-tags"
                    , "observe-user"
                    , "observe-raced-user"
                    , "create-iam-user"
@@ -2362,6 +2472,8 @@ credentialProvisionerAwsAdminAuthoritySuite =
         `shouldBe` [ "absent"
                    , "name-mismatch"
                    , "arn-mismatch"
+                   , "session-duration-missing"
+                   , "session-duration-mismatch"
                    , "trust-policy-mismatch/invalid"
                    , "trust-policy-mismatch/iam-singleton-equivalent"
                    , "trust-policy-mismatch/other"
@@ -3017,6 +3129,7 @@ credentialProvisionerAwsAdminAuthoritySuite =
               (const (Right repository))
               lifecycle
               fixtureProviderCredentialBoundary
+              fixtureBackupRetirementBoundary
               authoritySigner
               emptyHandler
           body =
@@ -3075,6 +3188,7 @@ credentialProvisionerAwsAdminAuthoritySuite =
               (const (Left "repository must not be selected for continuation observation"))
               lifecycle
               fixtureProviderCredentialBoundary
+              fixtureBackupRetirementBoundary
               authoritySigner
               emptyHandler
           requestBody =
@@ -3114,6 +3228,56 @@ credentialProvisionerAwsAdminAuthoritySuite =
           permitIntent
       outcome `shouldBe` Left AwsAdminCoordinatorUnhandledException
       readIORef events `shouldReturn` ["delete", "absence"]
+
+    it
+      "repeats an attempt once, after its own cleanup, when a leftover Job could not be adopted (live finding 2026-12-02)"
+      $ do
+        -- Live: an interrupted resume left its deterministic-name cleanup Job behind; the next
+        -- resume refused to adopt it (`Job identity or annotations drifted`), retired it, and
+        -- only the resume after that succeeded. The coordinator now repeats once itself.
+        let attempt observeDetail deleteResult absent = do
+              heartbeats <- newIORef ([1000000, 2000000] :: [Natural])
+              events <- newIORef ([] :: [Text])
+              creates <- newIORef (0 :: Int)
+              let note label = modifyIORef' events (<> [label])
+                  boundary =
+                    AwsAdminKubernetesBoundary
+                      { acquireAwsAdminJobHeartbeat = do
+                          pending <- readIORef heartbeats
+                          case pending of
+                            [] -> pure (Left "fixture heartbeat source exhausted")
+                            next : rest -> writeIORef heartbeats rest >> note "acquire" >> pure (Right next)
+                      , createAwsAdminJob = \_ _ -> do
+                          modifyIORef' creates (+ 1)
+                          n <- readIORef creates
+                          note "create"
+                          pure (Left (if n == 1 then "job already exists" else "stop after create"))
+                      , observeAwsAdminJob = \_ _ -> do
+                          n <- readIORef creates
+                          note "observe"
+                          pure (if n == 1 then Left observeDetail else Right Nothing)
+                      , attachAwsAdminWorker = \_ _ -> pure (Left "must not attach")
+                      , deleteAwsAdminJob = \_ _ _ -> note "delete" >> pure deleteResult
+                      , observeAwsAdminJobAbsent = \_ _ -> note "absence" >> pure (Right absent)
+                      }
+              result <-
+                coordinateAwsAdminProvisioning preparedOnlyClient boundary adminCredentials permitIntent
+              seen <- readIORef events
+              pure (result, seen)
+            oneAttempt = ["acquire", "create", "observe", "delete", "absence"]
+        (repeated, repeatedEvents) <-
+          attempt "Job identity or annotations drifted" (Right ()) True
+        repeated `shouldBe` Left (AwsAdminCoordinatorCreateFailed "stop after create")
+        repeatedEvents `shouldBe` (oneAttempt <> oneAttempt)
+        (unrelated, unrelatedEvents) <- attempt "exact Job is unobservable" (Right ()) True
+        unrelated
+          `shouldBe` Left (AwsAdminCoordinatorCreateFailed "job already exists; exact Job is unobservable")
+        unrelatedEvents `shouldBe` oneAttempt
+        (uncleaned, uncleanedEvents) <-
+          attempt "Job identity or annotations drifted" (Left "delete refused") False
+        uncleaned `shouldSatisfy` either (const True) (const False)
+        uncleaned `shouldNotBe` Left (AwsAdminCoordinatorCreateFailed "stop after create")
+        length (filter (== "create") uncleanedEvents) `shouldBe` 1
 
     it "Sprint 2.123 samples a fresh exact heartbeat for every sequential Job attempt" $ do
       heartbeatSource <- newIORef [1000000, 32000000]
@@ -3300,6 +3464,22 @@ credentialProvisionerAwsAdminAuthoritySuite =
                    (Either AwsAdminCoordinatorError AwsAdminWorkerReceipt)
                )
       outcome `shouldBe` Left ThreadKilled
+      readIORef events `shouldReturn` ["delete", "absence"]
+
+    it "settles the exact Job and propagates asynchronous cancellation from a caller" $ do
+      events <- newIORef ([] :: [Text])
+      outcome <-
+        try
+          ( coordinateAwsAdminProvisioning
+              preparedOnlyClient
+              (throwingCoordinatorKubernetes events (throwIO AsyncCancelled))
+              adminCredentials
+              permitIntent
+          )
+          :: IO (Either AsyncCancelled (Either AwsAdminCoordinatorError AwsAdminWorkerReceipt))
+      case outcome of
+        Left AsyncCancelled -> pure ()
+        Right result -> expectationFailure ("the coordinator converted cancellation into " ++ show result)
       readIORef events `shouldReturn` ["delete", "absence"]
 
     it "accepts a lost delete response only after positive absence" $ do
@@ -4292,6 +4472,19 @@ harnessCredentialLineageCases = describe "Sprint 5.51 per-invocation credential 
         (Just metadata)
         (Just (lineageObservation AwsAdminProvisionerCompleted intent (Just permit) (Just receipt)))
     result `shouldBe` Right (SubmitHarnessCredentialIntent intent)
+  it
+    "Phase 4 releases a Provider Worker only for a settled install with the exact current Target receipt"
+    $ do
+      (intent, permit, receipt, metadata) <- completedLineageInstall
+      let completed = lineageObservation AwsAdminProvisionerCompleted intent (Just permit) (Just receipt)
+          pending = lineageObservation AwsAdminProvisionerAuthorized intent (Just permit) Nothing
+          observe retained =
+            observeCompletedHarnessCredentialInstall (lineageClient (Just retained)) "home" lineageFixture
+      observe completed (Just metadata) `shouldReturn` Right intent
+      observe pending (Just metadata) `shouldReturn` Left HarnessCredentialInstallUnsettled
+      observe completed Nothing `shouldReturn` Left HarnessCredentialInstalledTargetMissing
+      observe completed (Just metadata {targetMaterialObservedCommitment = "vault:v1:foreign"})
+        `shouldReturn` Left HarnessCredentialTargetGenerationMismatch
   it "refuses a different commitment even at the completed install's generation" $ do
     (intent, permit, receipt, metadata) <- completedLineageInstall
     let changed = metadata {targetMaterialObservedCommitment = "vault:v1:foreign"}
@@ -4337,6 +4530,183 @@ harnessCredentialLineageCases = describe "Sprint 5.51 per-invocation credential 
         Nothing
         4000000
     result `shouldBe` Left HarnessCredentialObservationUnavailable
+
+  it "binds a scoped revoke to the install's IAM account and Authority even when its Target is absent" $ do
+    (intent, _, _, _) <- completedLineageInstall
+    let observe request = pure $ case request of
+          ObserveAwsAdminProvisioningMetadata operation
+            | operation == operatorMaterialOperationIdText (awsAdminPermitIntentOperationId intent) ->
+                Right
+                  ( AwsAdminProvisioningObserved
+                      (lineageObservation AwsAdminProvisionerCompleted intent Nothing Nothing)
+                  )
+          _ -> Left AwsAdminProvisionerClientUnexpectedResponse
+        client = mkAwsAdminProvisionerClient observe
+        foreignAccount =
+          must
+            ( mkLifecycleProviderIamParameters
+                (fixtureAwsRegion FixtureUsWest2)
+                "987654321098"
+                "prodbox-provider-role"
+            )
+    verifyHarnessCredentialInstallIdentity client "home" iamParameters lineageFixture
+      `shouldReturn` Right ()
+    verifyHarnessCredentialInstallIdentity client "home" foreignAccount lineageFixture
+      `shouldReturn` Left HarnessCredentialIamParametersMismatch
+    verifyHarnessCredentialInstallIdentity client "another-scope" iamParameters lineageFixture
+      `shouldReturn` Left HarnessCredentialForeignOperation
+    let unavailable =
+          mkAwsAdminProvisionerClient
+            (const (pure (Left (AwsAdminProvisionerClientRefused "operation-not-found"))))
+    verifyHarnessCredentialInstallIdentity unavailable "home" iamParameters lineageFixture
+      `shouldReturn` Left HarnessCredentialObservationUnavailable
+
+  it
+    "preserves the scoped IAM program in the permit wire and refuses to sign it for a sibling Authority"
+    $ do
+      let scope = must (mkAuthorityScope "home")
+          parameters =
+            must
+              ( mkDeploymentLifecycleProviderIamParameters
+                  scope
+                  (fixtureAwsRegion FixtureUsWest2)
+                  "123456789012"
+                  Nothing
+              )
+          intent = must (revocationPermitIntentFor parameters "home")
+      awsAdminPermitIntentIamParameters intent `shouldBe` parameters
+      decodeAwsAdminPermitIntent (encodeAwsAdminPermitIntent intent) `shouldBe` Right intent
+      revocationPermitIntentFor parameters "other-scope"
+        `shouldBe` Left AwsAdminPermitIamParametersInvalid
+
+  it "Phase 4 scopes a new shared backup and preserves its own retained genesis" $ do
+    let scope = must (mkAuthorityScope "home")
+        coordinate = "authority-backup-store/home"
+        regionValue = fixtureAwsRegion FixtureUsWest2
+        bucket = "prodbox-shared-backup"
+        plan = authorityBackupGenesisPlan coordinate
+        genesisOperation = authorityBackupGenesisOperationId plan
+        current =
+          must (mkDeploymentSharedBackupIamParameters scope regionValue "123456789012" bucket)
+        foreignAccount =
+          must (mkDeploymentSharedBackupIamParameters scope regionValue "987654321098" bucket)
+        legacy = must (mkAuthorityBackupIamParameters regionValue bucket [coordinate])
+        compile iam requestedScope =
+          compileGenesisAwsAdminIntent
+            lineageParameters
+              { genesisIntentIamParameters = iam
+              , genesisIntentAuthorityScope = requestedScope
+              }
+            plan
+        currentIntent = must (compile current "home")
+        recoveredIntent =
+          must
+            ( bindAwsAdminPermitIntentCleanupRecovery
+                (awsAdminPermitIntentKind currentIntent)
+                (must (mkTargetValueDigest (Text.replicate 64 "a")))
+                currentIntent
+            )
+        observe result =
+          mkAwsAdminProvisionerClient $ \request -> pure $ case request of
+            ObserveAwsAdminProvisioningMetadata selected
+              | selected == genesisOperation -> result
+            _ -> Left AwsAdminProvisionerClientUnexpectedResponse
+        selectWith verify result = selectBackupGenesisIamParameters (observe result) "home" coordinate current legacy verify
+        select = selectWith (pure (Right ()))
+        recorded iam =
+          AwsAdminProvisioningObserved $
+            lineageObservation AwsAdminProvisionerPrepared (must (compile iam "home")) Nothing Nothing
+        recovered =
+          AwsAdminProvisioningObserved $
+            lineageObservation AwsAdminProvisionerCompleted recoveredIntent Nothing Nothing
+    decodeAwsAdminPermitIntent (encodeAwsAdminPermitIntent currentIntent) `shouldBe` Right currentIntent
+    compile current "other-deployment" `shouldSatisfy` isLeft
+    select (Left (AwsAdminProvisionerClientRefused "operation-not-found")) `shouldReturn` Right current
+    selectWith
+      (pure (Left "backup Target still present"))
+      (Left (AwsAdminProvisionerClientRefused "operation-not-found"))
+      `shouldReturn` Left "backup Target still present"
+    select (Right (recorded current)) `shouldReturn` Right current
+    select (Right recovered) `shouldReturn` Right current
+    select (Right (recorded legacy)) `shouldReturn` Right legacy
+    select (Right (recorded foreignAccount)) >>= (`shouldSatisfy` isLeft)
+    select (Left AwsAdminProvisionerClientUnexpectedResponse) >>= (`shouldSatisfy` isLeft)
+    (genesisRepository, genesisState) <- freshRepository False
+    let initial = must (initialCleanInstallAuthority 1 1)
+        establishing = snd (stepAuthorityAdmission initial (ApplyAuthorityGenesis (BeginGenesisEstablishment plan)))
+        resolve selected
+          | selected == genesisOperation = Right genesisRepository
+          | otherwise = Left "unexpected genesis coordinate"
+        expectedWriter = pure (Right (Just "backup-writer"))
+    aggregate <- newIORef establishing
+    let admission =
+          AuthorityAdmissionRepository
+            { readAuthorityAdmission = Right . AuthorityAdmissionSnapshot () <$> readIORef aggregate
+            , compareAndSwapAuthorityAdmission = \() next -> do
+                writeIORef aggregate next
+                pure (Left "lost write response")
+            }
+        reserve observeTarget observeWriter =
+          reserveRetainedBackupDeletion "home" admission resolve observeTarget observeWriter
+    reserve (pure (Right Nothing)) expectedWriter >>= (`shouldSatisfy` isLeft)
+    readIORef aggregate `shouldReturn` establishing
+    permit <- authorizedPermitFor recoveredIntent
+    let receipt = must (decodeAwsAdminWorkerReceipt (installedWorkerReceiptBytes recoveredIntent))
+    writeIORef genesisState (1, AwsAdminAuthorityCompleted permit receipt)
+    reserve (pure (Right (Just (lineageMetadata 1)))) expectedWriter >>= (`shouldSatisfy` isLeft)
+    readIORef aggregate `shouldReturn` establishing
+    observed <- reserve (pure (Right Nothing)) expectedWriter
+    let progress = must observed
+    backupRetirementWriterUid (backupRetirementBinding progress) `shouldBe` Just "backup-writer"
+    fmap authorityAggregateBackupRetirement (readIORef aggregate) `shouldReturn` Just progress
+    reserve (pure (Left "Target unavailable")) (pure (Left "writer unavailable"))
+      `shouldReturn` Right progress
+    let retirementBinding = backupRetirementBinding progress
+        retirementDraft =
+          must
+            ( mkBackupRetirementAwsAdminPermitIntent
+                retirementBinding
+                current
+                imageDigest
+                "home"
+                "http://lifecycle-authority.lifecycle-authority.svc:8600"
+                targetAgent
+                deadline
+            )
+    admitted <- readIORef aggregate
+    retirementWhileWriterActive <-
+      validateRetainedBackupRetirementIntent "home" resolve admitted retirementDraft
+    assertMutationInvariant
+      "credentials.backup_writer_precedes_retirement"
+      (retirementWhileWriterActive == Left "the selected Authority has no matching settled backup writer")
+    awsAdminPermitIntentKind retirementDraft `shouldBe` BackupRetirementKind retirementBinding
+    decodeAwsAdminPermitIntent (encodeAwsAdminPermitIntent retirementDraft)
+      `shouldBe` Right retirementDraft
+    mkBackupRetirementAwsAdminPermitIntent
+      retirementBinding
+      legacy
+      imageDigest
+      "home"
+      "http://lifecycle-authority.lifecycle-authority.svc:8600"
+      targetAgent
+      deadline
+      `shouldSatisfy` isLeft
+    retirementPermit <- authorizedPermitFor retirementDraft
+    let initialRetirement = initialAwsAdminExecutionJournal retirementPermit
+        retireReceiptBytes = "worker-receipt-fixture"
+        backed = must (stepAwsAdminExecutionJournal CommitAwsAdminBackupBackingAbsent initialRetirement)
+        terminal = must (stepAwsAdminExecutionJournal (CompleteAwsAdminExecution retireReceiptBytes) backed)
+    stepAwsAdminExecutionJournal (CompleteAwsAdminExecution retireReceiptBytes) initialRetirement
+      `shouldBe` Left AwsAdminExecutionTransitionRefused
+    stepAwsAdminExecutionJournal
+      CommitAwsAdminBackupBackingAbsent
+      (initialAwsAdminExecutionJournal permit)
+      `shouldBe` Left AwsAdminExecutionTransitionRefused
+    awsAdminExecutionJournalPhase backed `shouldBe` AwsAdminExecutionBackupBackingAbsent
+    awsAdminExecutionJournalPhase terminal
+      `shouldBe` AwsAdminExecutionBackupRetirementComplete retireReceiptBytes
+    decodeAwsAdminExecutionJournal (encodeAwsAdminExecutionJournal backed) `shouldBe` Right backed
+    decodeAwsAdminExecutionJournal (encodeAwsAdminExecutionJournal terminal) `shouldBe` Right terminal
 
 lineageFixture :: HarnessCredentialLineage
 lineageFixture = must (mkHarnessCredentialLineage "all" (ByteString.replicate 32 1))
@@ -4973,16 +5343,18 @@ runRevocationScriptFor intent fault = do
   pure (result, recorded)
 
 revocationPermitIntent :: AwsAdminPermitIntent
-revocationPermitIntent =
-  must
-    ( mkNormalAwsAdminPermitIntent
-        revokePermit
-        iamParameters
-        imageDigest
-        "home"
-        "http://lifecycle-authority.lifecycle-authority.svc:8600"
-        prepared
-    )
+revocationPermitIntent = must (revocationPermitIntentFor iamParameters "home")
+
+revocationPermitIntentFor
+  :: CredentialIamParameters -> Text -> Either AwsAdminPermitError AwsAdminPermitIntent
+revocationPermitIntentFor parameters scope =
+  mkNormalAwsAdminPermitIntent
+    revokePermit
+    parameters
+    imageDigest
+    scope
+    "http://lifecycle-authority.lifecycle-authority.svc:8600"
+    prepared
  where
   request =
     must
@@ -5308,6 +5680,7 @@ preparedTargetFailureResponse cause detail = do
           (const (Right repository))
           lifecycle
           fixtureProviderCredentialBoundary
+          fixtureBackupRetirementBoundary
           authoritySigner
           emptyHandler
       body =
@@ -5902,6 +6275,18 @@ must = either (error . show) id
 
 -- Endpoint unit fixtures isolate the lifecycle interpreter; production captures
 -- the actual retained aggregate, completed outbox and authenticated Agent.
+fixtureBackupRetirementBoundary :: AwsAdminBackupRetirementBoundary IO
+fixtureBackupRetirementBoundary =
+  AwsAdminBackupRetirementBoundary
+    { admitAwsAdminBackupRetirement = unused
+    , admitAwsAdminLegacyBackupRetirement = \_ _ -> unused
+    , confirmAwsAdminBackupWriterSettlement = unused
+    , validateAwsAdminBackupRetirement = const unused
+    , settleAwsAdminBackupRetirement = \_ _ -> unused
+    }
+ where
+  unused = pure (Left "unexpected backup retirement in the credential fixture")
+
 fixtureProviderCredentialBoundary :: AwsAdminProviderCredentialBoundary IO
 fixtureProviderCredentialBoundary =
   AwsAdminProviderCredentialBoundary

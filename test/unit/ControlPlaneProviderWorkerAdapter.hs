@@ -279,6 +279,7 @@ fixtureCapabilities calls applied loseResponse unobservable =
     , issueEksClientAuthCapability = const (readOnly "eks-client-auth")
     , observeEksClusterIdentityCapability = const (readOnly "eks-cluster-identity")
     , plantTestVpcCanaryCapability = \_ _ -> mutation "test-vpc-canary"
+    , storageCanaryCapability = \_ _ -> IntentMutation (mutation "storage-canary")
     , observeNativeStackFamilyCapability = \_ _ -> readOnly "native-stack-family-observe"
     , reapNativeStackFamilyCapability = \_ _ _ -> mutation "native-stack-family-reap"
     , observeAwsAuditCapability = \_ _ _ -> readOnly "aws-audit-observe"
@@ -576,6 +577,7 @@ labelFor intent = case intent of
     "eks-lbc-family-reap:" <> name <> ":" <> tags
   ObserveEksClusterIdentity _ -> "eks-cluster-identity"
   PlantTestVpcCanary {} -> "test-vpc-canary"
+  StorageCanaryIntent {} -> "storage-canary"
   ObserveGlobalOwnedResourceTags query -> "global-owned-resource-tags:" <> providerOwnedTagQueryKey query
   ObserveOwnedResourceTags query ->
     "owned-resource-tags:" <> providerOwnedTagQueryKey query
@@ -603,6 +605,7 @@ readinessLabel :: ProviderReadinessProbe -> Text
 readinessLabel probe = case probe of
   ProviderReadinessStsIdentity -> "readiness:sts"
   ProviderReadinessRoute53Zone zoneId -> "readiness:route53:" <> zoneId
+  ProviderReadinessDeniedIamRead -> "readiness:iam-denied-read"
 
 evidenceFor :: ProviderIntent -> Text
 evidenceFor intent = case intent of

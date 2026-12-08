@@ -26,12 +26,20 @@ import Data.IORef
   , readIORef
   , writeIORef
   )
+import Data.List (isInfixOf)
 import Data.Map.Strict qualified as Map
 import Data.Maybe (fromJust)
 import Data.Text (Text)
 import Data.Text qualified as Text
 import Data.Text.Encoding qualified as TextEncoding
 import Numeric.Natural (Natural)
+import Prodbox.Control.AuthorityDeploy (renderPublishedAuthority)
+import Prodbox.Control.RuntimeImagePublication
+  ( PublishedRuntimeImage (..)
+  , runtimeImageRepositoryPath
+  )
+import Prodbox.Control.ServiceSupport (ServiceStep (..), stageDaemonImageStep)
+import Prodbox.Control.TargetAgentDeploy (renderPublishedTargetAgent)
 import Prodbox.ControlPlane.AuthenticationRegistry (targetSecretWorkerVaultRole)
 import Prodbox.ControlPlane.ClosedSession (finishClosedSession)
 import Prodbox.ControlPlane.Coordinate (AuthorityEpoch (..))
@@ -142,6 +150,7 @@ import Prodbox.ControlPlane.TargetSecretWorkerRuntime
   , readTargetWorkerPodUid
   , readTargetWorkerProjectedToken
   , renderTargetSecretWorkerRuntimeRefusal
+  , targetSecretWorkerRuntimeRefusalTokens
   , targetSecretWorkerTlsHomeRewrapRefusalTokens
   , targetWorkerServiceLoginAccepted
   )
@@ -245,6 +254,74 @@ data AuditorFixtureLogin
 controlPlaneTargetSecretWorkerSuite :: SuiteBuilder ()
 controlPlaneTargetSecretWorkerSuite =
   describe "Sprint 4.50 attested one-shot Target materializer" $ do
+    it "renders the published runtime manifest in the Authority and Agent configurations" $ do
+      let digest = "sha256:" ++ replicate 64 'a'
+          cluster = "prodbox-t-run-agent"
+          published = PublishedRuntimeImage runtimeImageRepositoryPath "runtime-tag" digest
+          pinnedImage = "image: 127.0.0.1:30080/" ++ runtimeImageRepositoryPath ++ "@" ++ digest
+          identity = "prodbox.io/target-agent-identity: \"" ++ Text.unpack cluster ++ "@" ++ digest ++ "\""
+          registered = "target_agent_identity = \"" ++ Text.unpack cluster ++ "@" ++ digest ++ "\""
+          importedAuthority = "127.0.0.1:30080/" ++ runtimeImageRepositoryPath ++ ":runtime-tag"
+      case renderPublishedTargetAgent cluster published of
+        Left failure -> expectationFailure failure
+        Right source -> do
+          source `shouldSatisfy` (pinnedImage `isInfixOf`)
+          source `shouldSatisfy` (identity `isInfixOf`)
+          source `shouldSatisfy` ("imagePullPolicy: IfNotPresent" `isInfixOf`)
+      case renderPublishedAuthority cluster importedAuthority 1000 1000 published of
+        Left failure -> expectationFailure failure
+        Right source -> do
+          source `shouldSatisfy` (("image: " ++ importedAuthority) `isInfixOf`)
+          source `shouldSatisfy` (registered `isInfixOf`)
+          source `shouldSatisfy` (identity `isInfixOf`)
+          source `shouldSatisfy` ("imagePullPolicy: Never" `isInfixOf`)
+          source
+            `shouldSatisfy` ("name: authority-backup-recovery-observer, namespace: authority-backup" `isInfixOf`)
+          source `shouldSatisfy` ("resources: [deployments, replicasets], verbs: [list]" `isInfixOf`)
+          source `shouldSatisfy` ("resources: [pods], verbs: [list]" `isInfixOf`)
+          source `shouldSatisfy` (not . ("name: authority-backup, namespace: authority-backup" `isInfixOf`))
+      renderPublishedTargetAgent cluster (published {publishedManifestDigest = "runtime-tag"})
+        `shouldSatisfy` isLeftValue
+      renderPublishedAuthority
+        cluster
+        importedAuthority
+        1000
+        1000
+        (published {publishedRepository = "foreign/runtime"})
+        `shouldSatisfy` isLeftValue
+    it "stages a missing PullNever Authority image in the selected node before rollout" $
+      withSystemTempDirectory "prodbox-authority-image" $ \root -> do
+        let image = "127.0.0.1:30080/prodbox/prodbox-runtime:runtime-tag"
+            node = "selected-control-plane"
+            archiveBytes = "exact runtime archive"
+            inventory = ["exec", node, "ctr", "--namespace", "k8s.io", "images", "ls", "-q"]
+        registered <- newIORef False
+        verified <- newIORef False
+        let docker _ arguments input
+              | arguments == inventory = do
+                  present <- readIORef registered
+                  pure (Right (0, if present then image ++ "\n" else "", ""))
+              | ["save", "--output", archive, reference] <- arguments
+              , reference == image =
+                  ByteString.writeFile archive archiveBytes >> pure (Right (0, "", ""))
+              | arguments
+                  == ["exec", "-i", node, "ctr", "--namespace", "k8s.io", "images", "import", "--all-platforms", "-"] = do
+                  input `shouldBe` archiveBytes
+                  accepted <- readIORef verified
+                  writeIORef registered accepted
+                  pure (Right (0, "", ""))
+              | otherwise = expectationFailure (show arguments) >> pure (Left "unexpected subprocess")
+        let stage = serviceStepOk <$> stageDaemonImageStep docker root "authority-image-import" image node
+        stage `shouldReturn` False
+        writeIORef verified True
+        stage `shouldReturn` True
+        stageDaemonImageStep
+          (\_ arguments _ -> arguments `shouldBe` inventory >> pure (Right (0, image ++ "\n", "")))
+          root
+          "authority-image-import"
+          image
+          node
+          >>= (`shouldSatisfy` serviceStepOk)
     it "bounds projected-token reads on the opened descriptor" $
       withSystemTempDirectory "prodbox-target-projection" $ \root -> do
         let tokenFile = root </> "token"
@@ -576,6 +653,43 @@ controlPlaneTargetSecretWorkerSuite =
                 _
               ) -> pure ()
           _ -> expectationFailure "expected closed completion-frame-read transport stage"
+
+    it "preserves distinct runtime refusal stages without forwarding worker detail" $ do
+      let cases =
+            [ (TargetSecretWorkerStdinReadFailed, "stdin-read-failed")
+            , (TargetSecretWorkerStdinTooLarge 17 16, "stdin-too-large")
+            , (TargetSecretWorkerFrameRejected TargetWorkerIngressIntentInvalid, "frame-rejected")
+            , (TargetSecretWorkerPodUidReadFailed, "pod-uid-read-failed")
+            , (TargetSecretWorkerPodUidInvalid, "pod-uid-invalid")
+            , (TargetSecretWorkerPodNameReadFailed, "pod-name-read-failed")
+            , (TargetSecretWorkerPodNameInvalid, "pod-name-invalid")
+            , (TargetSecretWorkerFrameBindingMismatch, "frame-binding-mismatch")
+            , (TargetSecretWorkerClockUnavailable, "clock-unavailable")
+            , (TargetSecretWorkerVaultLoginUnavailable, "vault-login-unavailable")
+            , (TargetSecretWorkerCleanupAuthorizationUnavailable, "cleanup-authorization-unavailable")
+            , (TargetSecretWorkerVaultSessionCleanupUnavailable, "vault-session-cleanup-unavailable")
+            , (TargetSecretWorkerTrustUnavailable, "trust-unavailable")
+            , (TargetSecretWorkerIntentRejected, "intent-rejected")
+            ,
+              ( TargetSecretWorkerExecutionPermitRejected TargetWorkerExecutionPermitSignatureInvalid
+              , "execution-permit-rejected"
+              )
+            , (TargetSecretWorkerAttestationRejected, "attestation-rejected")
+            , (TargetSecretWorkerRewrapUnavailable, "rewrap-unavailable")
+            ,
+              ( TargetSecretWorkerExecutionRefused (TargetWorkerExecutionDataUnavailable "private-detail-a")
+              , "execution-refused"
+              )
+            , (TargetSecretWorkerOperationRefused, "operation-refused")
+            , (TargetSecretWorkerUnhandledException, "unhandled-exception")
+            ]
+          diagnostic = renderTargetWorkerCoordinatorDiagnostic . TargetWorkerCoordinatorMaterializationRefused
+      targetSecretWorkerRuntimeRefusalTokens `shouldBe` map (("runtime/" <>) . snd) cases
+      forM_ cases $ \(failure, stage) -> do
+        let token = renderTargetSecretWorkerRuntimeRefusal failure
+        token `shouldBe` ("runtime/" <> stage)
+        diagnostic token `shouldBe` ("materialization-refused/runtime/" <> stage)
+      diagnostic "runtime/trust-unavailable/private-detail-a" `shouldBe` "materialization-refused/other"
 
     it "refines only closed value-free TLS worker refusals" $ do
       let runtimeToken = renderTargetSecretWorkerRuntimeRefusal
@@ -2008,7 +2122,7 @@ controlPlaneTargetSecretWorkerSuite =
       take 5 observed
         `shouldBe` ["journal:reserved", "job:prepare", "journal:creation-issued", "job:create", "journal:acquiring"]
 
-    it "recovers a prepared reservation when Job preparation fails before issue" $ do
+    it "releases a prepared reservation on retry and requires a fresh invocation before create" $ do
       store <- newTargetSessionStore
       events <- newIORef ([] :: [Text])
       let execution =
@@ -2020,14 +2134,17 @@ controlPlaneTargetSecretWorkerSuite =
             standardWorkerBoundary
               { prepareTargetWorkerJob = \_ -> modifyIORef' events (++ ["job:prepare"]) >> pure (Left "unavailable")
               , createTargetWorkerIntent = \_ _ -> modifyIORef' events (++ ["job:create"]) >> pure (Right workerJobUid)
+              , observeRetiredTargetWorkerAbsent = \_ -> do
+                  expectationFailure "an unissued reservation has no retired workload to observe"
+                  pure (Right False)
               }
       coordinateWithBoundary boundary execution
         `shouldReturn` Left (TargetWorkerCoordinatorCreateFailed "Target worker Job preparation failed")
       readIORef events `shouldReturn` ["journal:reserved", "job:prepare"]
-      recoverRetiredTargetWorker
-        execution
-        (const (expectationFailure "unexpected workload observation" >> pure (Right True)))
-        `shouldReturn` Right True
+      coordinateWithBoundary boundary execution
+        `shouldReturn` Left
+          (TargetWorkerCoordinatorSessionPrepareFailed TargetWorkerSessionPrepareRecoveryCompletedRetryRequired)
+      readIORef events `shouldReturn` ["journal:reserved", "job:prepare", "journal:vacant"]
       (_, journal) <- readIORef store
       serviceSessionJournalPhase journal `shouldBe` ServiceSessionVacant 1
 
@@ -3230,7 +3347,9 @@ controlPlaneTargetSecretWorkerSuite =
       readIORef deleted `shouldReturn` 1
       readIORef absent `shouldReturn` 1
 
-    it "prepares a production Job using only the deployment read" testProductionJobPreparation
+    it
+      "uses the declared Target Agent image to prepare and read back a Job"
+      testProductionJobPreparation
 
     it "binds a prepared Job to its exact worker intent" $ do
       let prepared = mustRight (prepareTargetSecretWorkerJob "registry/prodbox" 300 workerIntent)
@@ -3391,7 +3510,10 @@ runPreparationParent root = do
     ( unlines
         [ "#!/bin/sh"
         , "printf '%s\\n' \"$*\" >> \"$PREPARE_TRACE\""
-        , "printf '%s' '{\"spec\":{\"template\":{\"spec\":{\"containers\":[{\"name\":\"target-secret-agent\",\"image\":\"registry/prodbox:stable\"}]}}}}'"
+        , "case \"$*\" in"
+        , "  *' create '*) /bin/cat >/dev/null; exec /bin/cat \"$CREATE_RESPONSE\" ;;"
+        , "  *) printf '{\"spec\":{\"template\":{\"spec\":{\"containers\":[{\"name\":\"target-secret-agent\",\"image\":\"%s\"}]}}}}' \"$PREPARE_IMAGE\" ;;"
+        , "esac"
         ]
     )
   setFileMode
@@ -3399,29 +3521,95 @@ runPreparationParent root = do
     (ownerReadMode `unionFileModes` ownerWriteMode `unionFileModes` ownerExecuteMode)
   testExecutable <- getExecutablePath
   let child =
-        (Process.proc testExecutable ["-p", "prepares a production Job using only the deployment read"])
+        ( Process.proc
+            testExecutable
+            ["-p", "uses the declared Target Agent image to prepare and read back a Job"]
+        )
           { Process.env = Just [("PATH", root), ("TARGET_WORKER_PREPARE_FIXTURE", root)]
           }
   (exitCode, _, stderrText) <- Process.readCreateProcessWithExitCode child ""
   unless
     (exitCode == ExitSuccess)
     (expectationFailure ("isolated preparation test failed: " <> stderrText))
-  readFile trace
-    `shouldReturn` "--namespace target-secret-agent get deployment/target-secret-agent --output=json\n"
+  let observe = "--namespace target-secret-agent get deployment/target-secret-agent --output=json\n"
+      create = "--namespace target-secret-agent create --filename=- --output=json\n"
+  readFile trace `shouldReturn` concat [observe, create, observe, create, observe, observe, observe]
 
 runPreparationChild :: FilePath -> IO ()
 runPreparationChild root = do
   let trace = root </> "trace"
-      connection =
-        TargetWorkerJobConnection
-          { targetWorkerJobEnvironment = Just [("PATH", root), ("PREPARE_TRACE", trace)]
-          , targetWorkerJobWorkingDirectory = root
-          , targetWorkerJobImageRepository = "registry/prodbox"
-          , targetWorkerJobMaximumRuntimeSeconds = 300
-          }
-  prepared <- prepareTargetWorkerJob (targetWorkerKubernetesBoundary connection) workerIntent
-  let bytes = mustRight (targetWorkerPreparedJobBytes workerIntent (mustRight prepared))
-  ByteString.isInfixOf "registry/prodbox:stable" bytes `shouldBe` True
+      responsePath = root </> "response.json"
+      legacyImage = "registry/prodbox:stable"
+      agentDigest = targetAgentRolloutDigest workerAgentIdentity
+      pinnedAgent = "registry/prodbox@" <> agentDigest
+      differentWorkerDigest = mustRight (mkTargetWorkerImageDigest otherImageDigestText)
+      differentWorkerIntent =
+        mustRight
+          ( prepareTargetWorkerIntent
+              acceptedAuthority
+              admissionTime
+              workerAgentIdentity
+              workerTarget
+              TargetWorkerDirectAws
+              differentWorkerDigest
+              signedIntentBytes
+          )
+      cases =
+        [ (legacyImage, differentWorkerIntent, Right legacyImage)
+        , (pinnedAgent, workerIntent, Right pinnedAgent)
+        ,
+          ( "registry/prodbox@sha256:" <> Text.replicate 64 "e"
+          , workerIntent
+          , Left "selected Target Agent declared image repository mismatch"
+          )
+        ,
+          ( "foreign/prodbox@" <> agentDigest
+          , workerIntent
+          , Left "selected Target Agent declared image repository mismatch"
+          )
+        ,
+          ( pinnedAgent
+          , differentWorkerIntent
+          , Left "selected Target Agent pull reference differs from the signed Target worker image"
+          )
+        ]
+  forM_ cases $ \(declared, intent, expected) -> do
+    let connection =
+          TargetWorkerJobConnection
+            { targetWorkerJobEnvironment =
+                Just
+                  [ ("PATH", root)
+                  , ("PREPARE_TRACE", trace)
+                  , ("PREPARE_IMAGE", Text.unpack declared)
+                  , ("CREATE_RESPONSE", responsePath)
+                  ]
+            , targetWorkerJobWorkingDirectory = root
+            , targetWorkerJobImageRepository = "registry/prodbox"
+            , targetWorkerJobMaximumRuntimeSeconds = 300
+            }
+        boundary = targetWorkerKubernetesBoundary connection
+    prepared <- prepareTargetWorkerJob boundary intent
+    case expected of
+      Left refusal -> (prepared >>= targetWorkerPreparedJobBytes intent) `shouldBe` Left refusal
+      Right reference -> do
+        let job = mustRight prepared
+            manifest = mustRight (targetWorkerPreparedJobBytes intent job)
+        ByteString.isInfixOf (TextEncoding.encodeUtf8 reference) manifest `shouldBe` True
+        case mustRight (Aeson.eitherDecodeStrict' manifest) of
+          Aeson.Object fields -> case AesonKeyMap.lookup "metadata" fields of
+            Just (Aeson.Object metadata) ->
+              LazyByteString.writeFile responsePath $
+                Aeson.encode
+                  ( Aeson.Object
+                      ( AesonKeyMap.insert
+                          "metadata"
+                          (Aeson.Object (AesonKeyMap.insert "uid" "job-uid-123" metadata))
+                          fields
+                      )
+                  )
+            _ -> expectationFailure "missing Job metadata"
+          _ -> expectationFailure "missing Job object"
+        createTargetWorkerIntent boundary intent job `shouldReturn` Right workerJobUid
 
 standardWorkerBoundary :: TargetWorkerKubernetesBoundary IO
 standardWorkerBoundary =

@@ -134,8 +134,7 @@ harnessSesSmtpRequestSuite =
         ( \target ->
             appliesTo SubstrateHomeLocal (TestIntegration target) `shouldBe` Just False
         )
-        [ IntegrationAwsIam
-        , IntegrationDnsAws
+        [ IntegrationDnsAws
         , IntegrationPublicDns
         , IntegrationChartsVscode
         , IntegrationSealedVault

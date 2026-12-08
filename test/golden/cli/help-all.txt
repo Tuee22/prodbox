@@ -1,7 +1,7 @@
 ## prodbox admin aws credentials status
 prodbox admin aws credentials status - Observe the AWS credential state
 
-Read the selected deployment's admission history from its Authority and report whether any AWS credential obligation exists. A deployment that never admitted a cloud capability has none.
+Read the selected deployment's admission history from its Authority and report whether any AWS credential obligation exists. A deployment that never admitted a cloud capability has none. When this deployment recorded a generated credential, it also reads the Lifecycle-provider Target through the Authority-authenticated route and reports only the generation and Vault version of the material, or that the Target could not be observed; no value or commitment is ever shown.
 Examples:
 - prodbox admin aws credentials status  # Check whether this deployment holds AWS credential obligations.
 
@@ -22,40 +22,145 @@ Examples:
 ## prodbox admin aws credentials revoke
 prodbox admin aws credentials revoke - Retire the generated AWS credential
 
-Test identities only. Revokes the Lifecycle-provider credential this deployment's reconcile installed, through the attested Credential Provisioner, and reads back that its IAM principal, role and Vault Target material are absent. It does not remove the Authority backup principal or its S3 copy; the ordinary delete does.
+Test identities only. Revokes the Lifecycle-provider credential this deployment's reconcile installed, through the attested Credential Provisioner, and reads back that its IAM principal, role and Vault Target material are absent. This command retains the Authority backup principal and its S3 copy.
 Examples:
 - prodbox admin aws credentials revoke  # Retire the generated Lifecycle-provider credential.
 
 ## prodbox admin aws credentials privileges
 prodbox admin aws credentials privileges - Check the generated credential's least privilege
 
-Test identities only, after `reconcile`. Takes the elevated credential through the ephemeral ingress and asks IAM's own policy simulator, read-only, whether the generated user may assume only its one provider role and whether that role may do its registered compute, DNS and role work and nothing about users or access keys. The generated secret is never used; nothing is stored and no AWS resource changes. Exits non-zero if any allowed action is refused or a forbidden one is permitted.
+Test identities only, after `reconcile`. By default, asks IAM's policy simulator using the ephemeral elevated credential. With `--exercise`, reconciles the selected scope's Provider Worker and asks Lifecycle Authority to dispatch two fixed AWS reads through it. The Worker uses the generated role session to verify that it can list Route 53 hosted zones and that IAM refuses its request to list users. Both modes fail if a required observation cannot be made.
+Options:
+- --exercise - Exercise the generated credential through the selected Authority and Provider Worker
+
 Examples:
 - prodbox admin aws credentials privileges  # Verify the generated credential holds exactly its intended privileges.
+- prodbox admin aws credentials privileges --exercise  # Exercise the generated credential through the selected deployment's Provider Worker.
+
+## prodbox admin aws credentials policy
+prodbox admin aws credentials policy - Inspect the selected Provider policies
+
+Requires an explicit test deployment with --config. Verify the AWS account, then independently read the exact IAM user policy, role policy and trust for the recorded credential.
+Examples:
+- prodbox admin aws credentials policy  # Read the recorded Provider policies in AWS.
+
+## prodbox admin aws quotas check
+prodbox admin aws quotas check - Inspect the S3 general-purpose bucket quota
+
+Requires an explicit test deployment. Read the applied or default quota and the request history from the selected AWS account.
+Examples:
+- prodbox admin aws quotas check  # Read the selected account's S3 quota.
+
+## prodbox admin aws quotas request
+prodbox admin aws quotas request - Reconcile the S3 general-purpose bucket quota
+
+Requires an explicit test deployment. Run the closed, attested request through the retained Authority. An increase is requested only when the observed account quota is below the desired value. The default target is one bucket.
+Options:
+- --desired <BUCKETS> - Required quota for the selected S3 workload
+
+Examples:
+- prodbox admin aws quotas request --desired 1  # Reconcile the quota required for one bucket.
+
+## prodbox admin aws quotas status
+prodbox admin aws quotas status - Read S3 quota request status
+
+Requires an explicit test deployment. Independently read the provider-authored request history of the delivered quota.
+Examples:
+- prodbox admin aws quotas status  # Read current request status for the selected account's S3 quota.
+
+## prodbox admin aws stack storage-canary status
+prodbox admin aws stack storage-canary status - Observe the storage-canary state
+
+Read the selected Authority's canary binding and observe its S3 state when the Provider credential is active.
+Examples:
+- prodbox admin aws stack storage-canary status  # Read the owned storage-canary state.
+
+## prodbox admin aws stack storage-canary reconcile
+prodbox admin aws stack storage-canary reconcile - Reconcile the owned storage canary
+
+After scoped credential reconciliation, create or recover the selected bucket and verify versioning, sample contents and the delete marker.
+Examples:
+- prodbox admin aws stack storage-canary reconcile  # Create or resume the selected storage canary.
+
+## prodbox admin aws stack storage-canary delete
+prodbox admin aws stack storage-canary delete - Delete the owned storage canary
+
+Requires --yes. Retire the selected bucket, its versions, delete markers and unfinished multipart uploads. Keep the cleanup result with the Authority.
+Options:
+- --yes - Confirm storage-canary deletion
+
+Examples:
+- prodbox admin aws stack storage-canary delete --yes  # Retire the selected storage canary.
+
+## prodbox admin aws recovery plan storage-canary
+prodbox admin aws recovery plan storage-canary - Read the pending storage-canary recovery plan
+
+Report the retained scope, operation, action and its confirmation digest.
+Examples:
+- prodbox admin aws recovery plan storage-canary  # Inspect the pending storage-canary operation.
+
+## prodbox admin aws recovery apply storage-canary
+prodbox admin aws recovery apply storage-canary - Resume the pending storage-canary operation
+
+Requires --yes and the exact digest of the current plan. Re-observes S3 through the selected deployment's Provider Worker.
+Options:
+- --plan-digest <SHA256> - Digest from the current storage-canary recovery plan
+- --yes - Confirm resuming the recorded operation
+
+Examples:
+- prodbox admin aws recovery apply storage-canary --yes --plan-digest aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa  # Resume the confirmed storage-canary operation.
 
 ## prodbox admin services list
 prodbox admin services list - List the platform component catalog
 
-Print each component's name, namespace and the pinned public images it runs. Reads only this build's catalog; no deployment, cluster or credential is consulted.
+Print the component names, namespaces and image inputs defined by this build.
 Examples:
-- prodbox admin services list  # See which components the platform defines and which images they pin.
+- prodbox admin services list  # Show the available components and pinned images.
 
 ## prodbox admin services status
 prodbox admin services status - Observe the platform components of the selected deployment
 
-Read each catalog component's namespace and Pods from the selected deployment's own cluster credential and report it as not deployed, as ready or not ready Pods, or as unobservable. Never reads an ambient kubeconfig.
+Observe each component with the selected deployment's cluster credential and report its readiness and desired selection.
 Examples:
-- prodbox admin services status  # See which platform components the selected deployment runs.
+- prodbox admin services status  # Show platform component status for the selected deployment.
 
 ## prodbox admin services logs
 prodbox admin services logs - Show recent logs of one platform component
 
-Print the last lines of every container of every Pod of one catalog component, read from the selected deployment's own cluster credential. An unknown component is refused with the catalog's names; an absent namespace is reported, not shown as empty logs.
+Read recent container logs for one component in the selected deployment.
 Options:
 - --tail <INTEGER> - Lines per container, 1 to 1000 (default 50)
 
 Examples:
-- prodbox admin services logs redis --tail 20  # Show Redis's recent log lines.
+- prodbox admin services logs redis --tail 20  # Show recent Redis logs.
+
+## prodbox admin services reconcile
+prodbox admin services reconcile - Reconcile the selected local application specification
+
+Requires an explicit selected configuration. Uses the same Authority operation and local reconciliation as prodbox reconcile --target local.
+Examples:
+- prodbox admin services reconcile  # Reconcile the selected local deployment.
+
+## prodbox admin services delete
+prodbox admin services delete - Remove a component from the selected local specification
+
+Requires an explicit selected configuration and confirmation. The retained Authority records the request before publication and confirms that the selected component's bound workloads are absent.
+Options:
+- --yes - Confirm removal from the selected specification
+
+Examples:
+- prodbox admin services delete redis --yes  # Remove Redis from the selected local deployment.
+- prodbox admin services delete websocket --yes  # Remove websocket and its bound ingress resources.
+
+## prodbox admin services restart
+prodbox admin services restart - Restart the selected local Registry
+
+Requires an explicit selected configuration. The Authority records the original pod identity and confirms its replacement under the same Registry Deployment and Service.
+Options:
+- --operation-id <ID> - Resume or inspect the retained restart.
+
+Examples:
+- prodbox admin services restart registry  # Restart the selected Registry pod.
 
 ## prodbox admin vault status
 prodbox admin vault status - Observe scoped Vault state
@@ -128,33 +233,6 @@ Options:
 
 Examples:
 - prodbox admin-action run --action destroy-aws-ses --operation-id admin-example --deadline-micros 1 --pod-name-file /var/run/prodbox/pod/name --pod-uid-file /var/run/prodbox/pod/uid --service-account-token-file /var/run/secrets/prodbox-vault/token --dry-run  # Render the closed Admin Action runner plan without reading stdin.
-
-## prodbox aws policy
-prodbox aws policy - Render IAM policy JSON
-
-Render the doctrine-owned IAM policy document.
-Options:
-- --tier <TIER> - Operational IAM policy tier to render
-
-Examples:
-- prodbox aws policy --tier full  # Render the full IAM policy document.
-
-## prodbox aws quotas check
-prodbox aws quotas check - Inspect supported AWS quotas
-
-Inspect supported AWS quotas.
-Examples:
-- prodbox aws quotas check  # Inspect AWS quotas.
-
-## prodbox aws quotas request
-prodbox aws quotas request - Request supported AWS quotas
-
-Request supported AWS quota increases.
-Options:
-- --tier <TIER> - Quota target tier to request
-
-Examples:
-- prodbox aws quotas request --tier core  # Request core-tier quota increases.
 
 ## prodbox aws audit
 prodbox aws audit - Inventory a stack's field in the provider
@@ -435,7 +513,7 @@ prodbox credential-provisioner run - Run one closed Credential Provisioner worke
 Verify one exact schema-indexed Authority permit and Pod binding; argv contains signed metadata only and cannot select a Vault path or generic material decoder.
 Options:
 - --ingress-schema <SCHEMA> - Must be aws-admin or external-acme-eab
-- --mode <MODE> - Required for AWS-admin: normal, genesis-backup, or backup-repair
+- --mode <MODE> - Required for AWS-admin: normal, genesis-backup, backup-repair, or backup-retirement
 - --operation-id <ID> - Required signed Authority operation identifier for AWS-admin
 - --permit-id <ID> - Authority permit identifier
 - --request-digest <SHA256> - Authority request digest
@@ -856,12 +934,22 @@ Examples:
 ## prodbox delete
 prodbox delete - Delete the selected deployment's cloud-owned resources and keep the local plane
 
-Requires --yes. Reads the deployment's operation journal directly. A deployment that never admitted a cloud capability answers `Nothing to delete` without cloud credentials, Vault initialization or any change, and a second run answers the same; an unresolved or unreadable journal is refused. The kind environment, local services, trust and journal are always retained. For a test identity that admitted a capability, this retires the generated Lifecycle-provider credential through the attested Credential Provisioner (its IAM principal, keys, policy and role, then its Vault Target generation), asks AWS directly with the elevated verifier whether any of it remains, and fails if it does. Retained-custody credentials such as the Authority backup store retire only through decommission, which this command does not perform. Other identities are refused rather than reported deleted. This command never accepts a cascade option.
+Requires --yes. Reads the deployment's operation journal directly. A deployment that never admitted a cloud capability answers `Nothing to delete` without cloud credentials, Vault initialization or any change, and a second run answers the same; an unresolved or unreadable journal is refused. The kind environment, local services, trust and journal are retained. For a test deployment that admitted AWS capabilities, it retires the owned storage-canary and scoped Authority backup data before their IAM and Vault credentials. Independent AWS and Vault observations must confirm the exact removal.
 Options:
 - --yes - Confirm the deletion
 
 Examples:
 - prodbox delete --yes  # Delete the deployment's cloud-owned resources (none, when never admitted).
+
+## prodbox reconcile
+prodbox reconcile - Reconcile the applications selected for the local deployment
+
+Requires an explicit selected configuration and a running local Lifecycle Authority. The Authority records the selected application operation before changes and confirms the scoped Kubernetes read-back.
+Options:
+- --target <local> - Reconcile applications on the selected local kind deployment
+
+Examples:
+- prodbox --config PATH reconcile --target local  # Reconcile the applications in the selected deployment's configuration.
 
 ## prodbox status
 prodbox status - Observe local control and current lifecycle admission
@@ -920,6 +1008,7 @@ Options:
 - --dry-run - Render the binary-sibling setup plan without mutating state; unavailable with --config
 - --plan-file <PATH> - Write the binary-sibling setup plan to a file; unavailable with --config
 - --fresh-test - Enroll only a new test root; requires --config
+- --registry-host-port <PORT> - Reserve a separate loopback registry port (1–65535) for the selected --config
 
 Examples:
 - prodbox config setup  # Create or refresh the config interactively.
@@ -958,6 +1047,16 @@ prodbox dev check - Run policy, lint, and type checks
 Run the canonical quality gate.
 Examples:
 - prodbox dev check  # Run the canonical quality gate.
+
+## prodbox dev config gateway
+prodbox dev config gateway - Generate the selected local Gateway configuration
+
+Requires the retained deployment's explicit selected configuration. The destination must be a new file in an operator-owned directory.
+Options:
+- --node-id <NODE_ID> - Require this identity in the selected local topology.
+
+Examples:
+- prodbox dev config gateway gateway.dhall  # Write the role configuration for the selected Gateway.
 
 ## prodbox dev lint all
 prodbox dev lint all - Run every lint surface
@@ -1200,6 +1299,30 @@ Examples:
 - prodbox nuke --dry-run  # Render the total-teardown plan.
 - prodbox nuke --receipt /operator/decommission/prodbox.receipt --local-data delete  # Run with an operator-owned receipt outside every deletion root.
 
+## prodbox services list
+prodbox services list - List the platform component catalog
+
+Print the component names, namespaces and image inputs defined by this build.
+Examples:
+- prodbox services list  # Show the available components and pinned images.
+
+## prodbox services status
+prodbox services status - Observe the platform components of the selected deployment
+
+Observe each component with the selected deployment's cluster credential and report its readiness and desired selection.
+Examples:
+- prodbox services status  # Show platform component status for the selected deployment.
+
+## prodbox services logs
+prodbox services logs - Show recent logs of one platform component
+
+Read recent container logs for one component in the selected deployment.
+Options:
+- --tail <INTEGER> - Lines per container, 1 to 1000 (default 50)
+
+Examples:
+- prodbox services logs redis --tail 20  # Show recent Redis logs.
+
 ## prodbox test list
 prodbox test list - List locally registered test suites
 
@@ -1235,7 +1358,7 @@ Examples:
 ## prodbox test run
 prodbox test run - Run a named test suite
 
-Run the local unit, env or CLI suites without a deployment configuration, or a topology-declared suite using .test-data isolation. The CLI suite refuses hosts with an existing RKE2 installation.
+Run a locally registered suite or a topology-declared suite. The AWS storage-canary and Phase 6 local application suites require explicit .test-data configuration. The CLI suite refuses hosts with an existing RKE2 installation.
 Options:
 - --coverage - Enable coverage reporting for the selected test scope
 - --cov-fail-under <INTEGER> - Require a minimum coverage percentage
@@ -1244,6 +1367,9 @@ Options:
 
 Examples:
 - prodbox test run unit  # Run the unit suites without a deployment topology.
+- prodbox test run create-interrupted  # Replay the frozen interrupted-create counterexample.
+- prodbox --config .test-data/RUN/prodbox.dhall test run aws-lifecycle-canary  # Run the Phase 5 acceptance cases against the selected disposable deployment.
+- prodbox --config .test-data/RUN/config/prodbox.dhall test run phase-06  # Exercise the local application catalog, authenticated edge and retained stores in a fresh test deployment. Supply its Vault operator password at the prompt or on standard input.
 
 ## prodbox test all
 prodbox test all - Run the full test suite
@@ -1299,18 +1425,6 @@ Options:
 
 Examples:
 - prodbox test integration cli  # Run the `cli` integration suite.
-
-## prodbox test integration aws-iam
-prodbox test integration aws-iam - Run AWS IAM integration tests
-
-Run AWS IAM integration tests
-Options:
-- --coverage - Enable coverage reporting for the selected test scope
-- --cov-fail-under <INTEGER> - Require a minimum coverage percentage
-- --substrate <SUBSTRATE> - Target substrate (home-local, aws); default home-local
-
-Examples:
-- prodbox test integration aws-iam  # Run the `aws-iam` integration suite.
 
 ## prodbox test integration dns-aws
 prodbox test integration dns-aws - Run Route 53 integration tests
@@ -1398,18 +1512,6 @@ Options:
 Examples:
 - prodbox test integration teardown-recovery  # Run the `teardown-recovery` integration suite.
 
-## prodbox test integration create-interrupted
-prodbox test integration create-interrupted - Run the frozen interrupted registered-stack create counterexample
-
-Run the frozen interrupted registered-stack create counterexample
-Options:
-- --coverage - Enable coverage reporting for the selected test scope
-- --cov-fail-under <INTEGER> - Require a minimum coverage percentage
-- --substrate <SUBSTRATE> - Target substrate (home-local, aws); default home-local
-
-Examples:
-- prodbox test integration create-interrupted  # Run the `create-interrupted` integration suite.
-
 ## prodbox test integration certificate-scope
 prodbox test integration certificate-scope - Verify live TLS serving and the exact presented SAN scope
 
@@ -1481,18 +1583,6 @@ Options:
 
 Examples:
 - prodbox test integration aws-lifecycle  # Run the `aws-lifecycle` integration suite.
-
-## prodbox test integration aws-lifecycle-canary
-prodbox test integration aws-lifecycle-canary - Exercise planted test-VPC network dependencies and exact cleanup
-
-Exercise planted test-VPC network dependencies and exact cleanup
-Options:
-- --coverage - Enable coverage reporting for the selected test scope
-- --cov-fail-under <INTEGER> - Require a minimum coverage percentage
-- --substrate <SUBSTRATE> - Target substrate (home-local, aws); default home-local
-
-Examples:
-- prodbox test integration aws-lifecycle-canary  # Run the `aws-lifecycle-canary` integration suite.
 
 ## prodbox test integration ha-rke2-aws
 prodbox test integration ha-rke2-aws - Run HA RKE2 AWS integration tests

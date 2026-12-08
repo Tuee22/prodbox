@@ -375,6 +375,8 @@ authorityRefusalStatus refusal = case refusal of
   AuthorityMigrationPendingProviderOperations _ -> ReplyConflict
   AuthorityMigrationEpochNotAdvanced {} -> ReplyConflict
   AuthorityEpochPromotionObservationRefused _ -> ReplyConflict
+  AuthorityBackupMutationDuringRetirement -> ReplyConflict
+  AuthorityMutationDuringLocalMaintenance -> ReplyConflict
 
 authorityRefusalToken :: AuthorityAdmissionCommandRefusal -> Text
 authorityRefusalToken = authorityAdmissionCommandRefusalToken

@@ -1,3 +1,4 @@
+{{- if not .Values.localApplication.enabled }}
 {{- /* Exact-name, GET-only observation for the retained recovery profile. */ -}}
 apiVersion: rbac.authorization.k8s.io/v1
 kind: Role
@@ -25,3 +26,4 @@ subjects:
   - kind: ServiceAccount
     name: {{ required "recoveryObserver.serviceAccountName is required" .Values.recoveryObserver.serviceAccountName | quote }}
     namespace: {{ required "recoveryObserver.serviceAccountNamespace is required" .Values.recoveryObserver.serviceAccountNamespace | quote }}
+{{- end }}

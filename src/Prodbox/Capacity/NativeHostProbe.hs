@@ -13,6 +13,7 @@ module Prodbox.Capacity.NativeHostProbe
   , parseNativeHostMemoryMib
   , NativeHostHeadroom (..)
   , observeNativeHostHeadroomBefore
+  , observeNativeFilesystemBefore
   , parseNativeHostAvailableMemoryMib
   ) where
 
@@ -282,7 +283,32 @@ sameDirectory :: FileStatus -> FileStatus -> Bool
 sameDirectory initial other = isDirectory other && deviceID initial == deviceID other && fileID initial == fileID other
 
 availableFilesystemBefore :: Word64 -> NativeHostProbeStage -> FilePath -> Probe Natural
-availableFilesystemBefore ending stage path = do
+availableFilesystemBefore ending stage path =
+  ((`div` 1048576) . snd) <$> filesystemSpaceBefore ending stage path
+
+-- | Total and currently available bytes for an exact retained directory.
+observeNativeFilesystemBefore
+  :: Word64 -> FilePath -> IO (Either NativeHostProbeError (Natural, Natural))
+observeNativeFilesystemBefore ending path
+  | not supportedAbi = pure (Left NativeHostProbeUnsupportedAbi)
+  | not (validRoot path) = pure (Left NativeHostProbeRootInvalid)
+  | otherwise = do
+      now <- getMonotonicTimeNSec
+      if now >= ending || (ending - now) `div` 1000 == 0
+        then pure (Left NativeHostProbeExpired)
+        else do
+          outcome <-
+            timeout
+              (fromIntegral ((ending - now) `div` 1000))
+              (runExceptT (filesystemSpaceBefore ending ProbeRetained path))
+          closing <- getMonotonicTimeNSec
+          pure $
+            if closing >= ending
+              then Left NativeHostProbeExpired
+              else maybe (Left NativeHostProbeExpired) id outcome
+
+filesystemSpaceBefore :: Word64 -> NativeHostProbeStage -> FilePath -> Probe (Natural, Natural)
+filesystemSpaceBefore ending stage path = do
   check ending
   result <- ioAt stage
     $ bracket
@@ -300,18 +326,18 @@ availableFilesystemBefore ending stage path = do
     $ \fd -> runExceptT $ do
       initial <- ioAt stage (getFdStatus fd)
       unless (isDirectory initial) (throwE (NativeHostProbeMetadataInvalid stage))
-      available <- ExceptT (filesystemAvailable stage fd)
+      space <- ExceptT (filesystemSpace stage fd)
       check ending
       closing <- ioAt stage (getFdStatus fd)
       linked <- ioAt stage (getSymbolicLinkStatus path)
       unless
         (sameDirectory initial closing && sameDirectory initial linked)
         (throwE (NativeHostProbeRootChanged stage))
-      pure available
+      pure space
   either throwE pure result
 
-filesystemAvailable :: NativeHostProbeStage -> Fd -> IO (Either NativeHostProbeError Natural)
-filesystemAvailable stage (Fd descriptor) = allocaArray 32 $ \(buffer :: Ptr CULong) -> do
+filesystemSpace :: NativeHostProbeStage -> Fd -> IO (Either NativeHostProbeError (Natural, Natural))
+filesystemSpace stage (Fd descriptor) = allocaArray 32 $ \(buffer :: Ptr CULong) -> do
   fillBytes buffer 0 128
   fillBytes (buffer `plusPtr` 128) 165 128
   code <- nativeFilesystem descriptor (castPtr buffer)
@@ -329,7 +355,8 @@ filesystemAvailable stage (Fd descriptor) = allocaArray 32 $ \(buffer :: Ptr CUL
           else
             if fragment == 0 || blocks == 0 || available > free || free > blocks
               then Left (NativeHostProbeMetadataInvalid stage)
-              else Right ((fromIntegral fragment * fromIntegral available) `div` 1048576)
+              else
+                Right (fromIntegral fragment * fromIntegral blocks, fromIntegral fragment * fromIntegral available)
 
 filesystemCapacity :: NativeHostProbeStage -> Fd -> IO (Either NativeHostProbeError Natural)
 filesystemCapacity stage (Fd descriptor) = allocaArray 32 $ \(buffer :: Ptr CULong) -> do

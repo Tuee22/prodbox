@@ -7,12 +7,18 @@ metadata:
 spec:
   progressDeadlineSeconds: 1800
   replicas: {{ .Values.replicaCount }}
+  {{- with .Values.deploymentStrategy }}
+  strategy:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
   selector:
     matchLabels:
       app.kubernetes.io/name: keycloak
       app.kubernetes.io/instance: {{ .Release.Name }}
   template:
     metadata:
+      annotations:
+        checksum/realm-import: {{ include (print $.Template.BasePath "/configmap.yaml") . | sha256sum | quote }}
       labels:
         {{- include "keycloak.labels" . | nindent 8 }}
     spec:
@@ -60,15 +66,24 @@ spec:
                 printf '\n'
               }
 
+              write_required_export() {
+                value="$(vault kv get -field="$2" "secret/$3")"
+                test -n "$value"
+                write_export "$1" "$value"
+                unset value
+              }
+
               jwt="$(cat "${VAULT_SA_TOKEN_FILE}")"
-              export VAULT_TOKEN="$(vault write -field=token "auth/${VAULT_AUTH_PATH}/login" role="${VAULT_ROLE}" jwt="${jwt}")"
+              VAULT_TOKEN="$(vault write -field=token "auth/${VAULT_AUTH_PATH}/login" role="${VAULT_ROLE}" jwt="${jwt}")"
+              test -n "$VAULT_TOKEN"
+              export VAULT_TOKEN
               umask 077
               {
-                write_export KEYCLOAK_ADMIN_PASSWORD "$(vault kv get -field=password secret/{{ .Values.vault.paths.admin }})"
-                write_export PRODBOX_VSCODE_CLIENT_SECRET "$(vault kv get -field=client_secret secret/{{ .Values.vault.paths.oidcVscode }})"
-                write_export PRODBOX_API_CLIENT_SECRET "$(vault kv get -field=client_secret secret/{{ .Values.vault.paths.oidcApi }})"
-                write_export PRODBOX_WEBSOCKET_CLIENT_SECRET "$(vault kv get -field=client_secret secret/{{ .Values.vault.paths.oidcWebsocket }})"
-                write_export PRODBOX_DEMO_USER_PASSWORD "$(vault kv get -field=password secret/{{ .Values.vault.paths.demoUser }})"
+                write_required_export KEYCLOAK_ADMIN_PASSWORD password {{ .Values.vault.paths.admin | quote }}
+                write_required_export PRODBOX_VSCODE_CLIENT_SECRET client_secret {{ .Values.vault.paths.oidcVscode | quote }}
+                write_required_export PRODBOX_API_CLIENT_SECRET client_secret {{ .Values.vault.paths.oidcApi | quote }}
+                write_required_export PRODBOX_WEBSOCKET_CLIENT_SECRET client_secret {{ .Values.vault.paths.oidcWebsocket | quote }}
+                write_required_export PRODBOX_DEMO_USER_PASSWORD password {{ .Values.vault.paths.demoUser | quote }}
                 {{- if .Values.smtp.enabled }}
                 write_export PRODBOX_SMTP_HOST "$(vault kv get -field=host secret/{{ .Values.vault.paths.smtp }})"
                 write_export PRODBOX_SMTP_PORT "$(vault kv get -field=port secret/{{ .Values.vault.paths.smtp }})"
@@ -118,7 +133,19 @@ spec:
             - name: KC_DB
               value: postgres
             - name: KC_DB_URL_HOST
+              {{- if .Values.postgres.coordinatesFromSecret }}
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.postgres.passwordSecretName | quote }}
+                  key: host
+            - name: KC_DB_URL_PORT
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.postgres.passwordSecretName | quote }}
+                  key: port
+              {{- else }}
               value: {{ .Values.postgres.host | quote }}
+              {{- end }}
             - name: KC_DB_URL_DATABASE
               value: {{ .Values.postgres.database | quote }}
             - name: KC_DB_USERNAME

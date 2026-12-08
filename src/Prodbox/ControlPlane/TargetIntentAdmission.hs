@@ -52,8 +52,7 @@ import Prodbox.Lifecycle.Authority.Migration
   , migrationNormalAdmissionEpoch
   )
 import Prodbox.Lifecycle.CredentialProvisioner.AwsAdminPermit
-  ( AwsAdminCleanupRecoveryProgram (..)
-  , AwsAdminPermitKind (..)
+  ( AwsAdminPermitKind (BackupRepairFrozenKind)
   , awsAdminGenesisKindMatches
   , awsAdminPermitIntentAction
   , awsAdminPermitIntentCredentialClass
@@ -73,7 +72,7 @@ import Prodbox.Lifecycle.CredentialProvisioner.FirstReconcileJournal
 import Prodbox.Lifecycle.CredentialProvisioner.OperatorMaterial
   ( AwsCredentialClass (AuthorityBackupStoreCredential)
   , FirstReconcilePlanAction (EstablishAuthorityBackupMember)
-  , OperatorMaterialAction (InstallOperatorMaterial, RevokeOperatorMaterial, RotateOperatorMaterial)
+  , OperatorMaterialAction (InstallOperatorMaterial, RotateOperatorMaterial)
   , firstReconcilePlanDigest
   , firstReconcilePlanMemberAction
   , firstReconcilePlanMemberDigest
@@ -107,7 +106,9 @@ data TargetIntentAdmissionProgram result where
 
 newtype TargetIntentAdmissionInterpreter m = TargetIntentAdmissionInterpreter
   { runTargetIntentAdmissionProgram
-      :: forall result. TargetIntentAdmissionProgram result -> m (Either Text result)
+      :: forall result
+       . TargetIntentAdmissionProgram result
+      -> m (Either Text result)
   }
 
 targetIntentAdmissionFromAggregate
@@ -173,6 +174,9 @@ readTargetIntentIssuanceAdmissionForRequest interpreter request = do
             AuthorityProviderAdmissionCascadeFrozen -> pure (Right refused)
             AuthorityProviderAdmissionCredentialRevoked -> pure (Right refused)
             AuthorityProviderAdmissionCredentialMutationPending -> pure (Right refused)
+            AuthorityBackupRetirementFenced -> pure (Right refused)
+            AuthorityLocalPlatformMaintenancePending -> pure (Right refused)
+            AuthorityLocalPlatformProviderWorkPending -> pure (Right refused)
 
 recoveryWriterAllowed :: AuthorityAdmissionAggregate -> Bool
 recoveryWriterAllowed aggregate = case authorityAggregateMigration aggregate of
@@ -225,7 +229,7 @@ genesisAdmission aggregate request refused (outbox, journal) =
                 (firstReconcilePlanMemberDigest member)
                 (firstReconcilePriorReceiptDigest cursor)
             )
-      , genesisActionMatches (awsAdminPermitIntentKind intent) (awsAdminPermitIntentAction intent) ->
+      , awsAdminPermitIntentAction intent == InstallOperatorMaterial ->
           TargetIntentAdmissionReady
             TargetIntentGenesisBackupWriter
             (Coordinate.AuthorityEpoch (authorityEpochValue authorityEpochGenesis))
@@ -233,12 +237,6 @@ genesisAdmission aggregate request refused (outbox, journal) =
  where
   plan = firstReconcileJournalPlan journal
   cursor = firstReconcileJournalCursor journal
-  genesisActionMatches kind action = case kind of
-    GenesisBackupKind _ -> action == InstallOperatorMaterial
-    CleanupRecoveryKind (GenesisBackupCleanupProgram _) _ -> action == RevokeOperatorMaterial
-    NormalOperatorMaterialKind -> False
-    BackupRepairFrozenKind _ -> False
-    CleanupRecoveryKind NormalOperatorMaterialCleanupProgram _ -> False
 
 repairAdmission
   :: AuthorityAdmissionAggregate

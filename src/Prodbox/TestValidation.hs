@@ -120,6 +120,9 @@ import Data.Time.Clock.POSIX (POSIXTime, getPOSIXTime)
 import Data.Vector qualified as Vector
 import Data.Word (Word64)
 import GHC.Clock (getMonotonicTimeNSec)
+import Network.HTTP.Types.Header (Header, hAuthorization, hLocation)
+import Network.HTTP.Types.Method (Method)
+import Network.HTTP.Types.URI (parseQuery)
 import Network.Socket
   ( Family (AF_INET)
   , SockAddr (..)
@@ -139,7 +142,6 @@ import Numeric.Natural (Natural)
 import Prodbox.Aws
   ( runAwsIamHarnessInspect
   )
-import Prodbox.Aws.SigV4 qualified as AwsHash
 import Prodbox.Bootstrap.Broker.Client (BrokerEndpoint, brokerRouteUrl)
 import Prodbox.Bootstrap.Broker.PortForward
   ( renderBrokerHostConnectionError
@@ -207,6 +209,12 @@ import Prodbox.Gateway.Types
   , Orders (..)
   , PeerEndpoint (..)
   )
+import Prodbox.Http.Client
+  ( HttpConfig (..)
+  , defaultHttpConfig
+  , httpRequestRawBounded
+  , httpRequestRawBoundedWithHeaders
+  )
 import Prodbox.Infra.AwsEksTestStack qualified as AwsEks
 import Prodbox.Infra.AwsFieldAudit qualified as LifecycleAudit
 import Prodbox.Infra.AwsTestStack qualified as AwsTest
@@ -215,7 +223,6 @@ import Prodbox.Keycloak.CredentialSetupForm qualified as CredentialSetupForm
 import Prodbox.Keycloak.InviteHttp qualified as InviteHttp
 import Prodbox.Lib.Storage (testManualPvHostRootEnv)
 import Prodbox.Lifecycle.AwsAudit (AuditStack (..))
-import Prodbox.Lifecycle.AwsProviderRecording qualified as ProviderRecording
 import Prodbox.Lifecycle.LiveResidue
   ( awsTestStackName
   , fetchPerRunStackOutputs
@@ -333,7 +340,7 @@ import Prodbox.Subprocess
   )
 import Prodbox.Substrate (Substrate (..), gatewayNodeIdsForSubstrate, substrateId)
 import Prodbox.Test.AwsLifecycle qualified as AwsLifecycle
-import Prodbox.Test.AwsLifecycleCanary (registeredCanaryPlantIntent, registeredLifecycleAwsBinding)
+import Prodbox.Test.AwsLifecycleCanary (registeredLifecycleAwsBinding)
 import Prodbox.Test.AwsLifecycleDrillRecorder
   ( DestroyMinutes
   , DrillKind (..)
@@ -429,11 +436,11 @@ publicEdgeReadyAttempts = 60
 publicEdgeReadyDelayMicroseconds :: Int
 publicEdgeReadyDelayMicroseconds = 10000000
 
-chartsVscodeCurlAttempts :: Int
-chartsVscodeCurlAttempts = 24
+chartsVscodeRedirectAttempts :: Int
+chartsVscodeRedirectAttempts = 24
 
-chartsVscodeCurlDelayMicroseconds :: Int
-chartsVscodeCurlDelayMicroseconds = 5000000
+chartsVscodeRedirectDelayMicroseconds :: Int
+chartsVscodeRedirectDelayMicroseconds = 5000000
 
 tokenFetchAttempts :: Int
 tokenFetchAttempts = 12
@@ -1535,15 +1542,7 @@ runNativeValidationWithCleanupScope bodyScope inviteBinding maybeGatewayStabilit
           environment
           DrillEksCycle
           ( \minutes ->
-              runAwsLifecycleScopeValidation bodyScope AwsLifecycle.AwsStackCycles minutes repoRoot environment
-          )
-      ValidationAwsLifecycleCanary ->
-        recordedLifecycleDrill
-          repoRoot
-          environment
-          DrillCanary
-          ( \minutes ->
-              runAwsLifecycleScopeValidation bodyScope AwsLifecycle.AwsTestVpcCanary minutes repoRoot environment
+              runAwsLifecycleScopeValidation bodyScope minutes repoRoot environment
           )
       ValidationAwsEks ->
         runAwsStackCreateValidation repoRoot environment AwsStackEvidence.AwsEksValidation
@@ -1672,7 +1671,6 @@ nativeValidationKubeconfigMode validation =
     ValidationCascadeQualification -> ValidationOwnsKubeconfigScopes
     ValidationAwsEks -> ValidationOwnsKubeconfigScopes
     ValidationAwsLifecycle -> ValidationOwnsKubeconfigScopes
-    ValidationAwsLifecycleCanary -> ValidationOwnsKubeconfigScopes
     ValidationChartsPlatform -> ValidationUsesHomeCluster
     ValidationChartsStorage -> ValidationUsesHomeCluster
     ValidationGatewayDaemon -> ValidationUsesHomeCluster
@@ -2203,39 +2201,13 @@ observedBrokerRouteLine status route =
 probeBrokerRouteStatus :: BrokerEndpoint -> BrokerRoute -> IO (Either String Int)
 probeBrokerRouteStatus endpoint route = do
   result <-
-    captureSubprocessResult
-      Subprocess
-        { subprocessPath = "curl"
-        , subprocessArguments =
-            [ "-sS"
-            , "--max-time"
-            , "5"
-            , "-o"
-            , "/dev/null"
-            , "-w"
-            , "%{http_code}"
-            , brokerRouteUrl endpoint route
-            ]
-        , subprocessEnvironment = Nothing
-        , subprocessWorkingDirectory = Nothing
-        }
+    timeout (httpRequestTimeoutMicros config) $
+      httpRequestRawBounded config (1024 * 1024) "GET" [] (brokerRouteUrl endpoint route) Nothing
   pure $ case result of
-    Failure err -> Left ("failed to start `curl`: " ++ err)
-    Success output -> case processExitCode output of
-      ExitFailure code ->
-        Left
-          ( "`curl` exited with code "
-              ++ show code
-              ++ ": "
-              ++ unwords (words (processStderr output))
-          )
-      ExitSuccess -> case reads (filter (not . isSpace) (processStdout output)) of
-        [(status, "")] -> Right status
-        _ ->
-          Left
-            ( "`curl` reported an unreadable HTTP status: "
-                ++ show (processStdout output)
-            )
+    Nothing -> Left "Broker route observation timed out."
+    Just response -> either (Left . show) (Right . fst) response
+ where
+  config = HttpConfig (5 * 1000 * 1000)
 
 -- | The seal state a @prodbox vault status@ output reports, if it reports one.
 --
@@ -3172,21 +3144,20 @@ recordedLifecycleDrill repoRoot environment kind run = do
 
 runAwsLifecycleScopeValidation
   :: Maybe HarnessBodyScope
-  -> AwsLifecycle.AwsLifecycleExercise
   -> DestroyMinutes
   -> FilePath
   -> [(String, String)]
   -> IO ExitCode
-runAwsLifecycleScopeValidation Nothing _ _ _ _ =
+runAwsLifecycleScopeValidation Nothing _ _ _ =
   failWith "AWS lifecycle validation requires its registered credential/cleanup harness"
-runAwsLifecycleScopeValidation (Just registered) exercise destroyMinutes repoRoot environment =
+runAwsLifecycleScopeValidation (Just registered) destroyMinutes repoRoot environment =
   case registeredLifecycleAwsBinding registered of
     Left detail -> failWith (Text.unpack detail)
     Right binding
       | not
           ( all
               (`elem` harnessBodyRegisteredTargets registered)
-              (AwsLifecycle.lifecycleExerciseCleanupTargets exercise)
+              (AwsLifecycle.lifecycleExerciseCleanupTargets AwsLifecycle.AwsStackCycles)
           ) ->
           failWith "AWS lifecycle registration is missing a declared cleanup family"
       | otherwise -> do
@@ -3197,19 +3168,13 @@ runAwsLifecycleScopeValidation (Just registered) exercise destroyMinutes repoRoo
                   , AwsLifecycle.reconcileLifecycleStack = reconcile
                   , AwsLifecycle.destroyLifecycleStack = destroy
                   }
-              program = case exercise of
-                AwsLifecycle.AwsStackCycles -> AwsLifecycle.AwsStackCycleProgram boundary
-                AwsLifecycle.AwsTestVpcCanary -> AwsLifecycle.AwsTestVpcCanaryProgram boundary plant
-          result <- AwsLifecycle.runAwsLifecycleExercise binding program
+          result <- AwsLifecycle.runAwsLifecycleExercise binding (AwsLifecycle.AwsStackCycleProgram boundary)
           case result of
             Left err -> failWith (Text.unpack (AwsLifecycle.renderAwsLifecycleError err))
             Right () -> do
-              writeOutputLine ("AWS_LIFECYCLE_SCOPE=" ++ scopeName ++ " verdict=Clean")
+              writeOutputLine "AWS_LIFECYCLE_SCOPE=aws-lifecycle verdict=Clean"
               pure ExitSuccess
  where
-  scopeName = case exercise of
-    AwsLifecycle.AwsStackCycles -> "aws-lifecycle"
-    AwsLifecycle.AwsTestVpcCanary -> "aws-lifecycle-canary"
   observe stack = do
     authenticated <- withHostLifecycleAuthorityAuthentication LifecycleAuthorityOperator repoRoot $ \authentication ->
       LifecycleAudit.takeFieldAudit authentication repoRoot stack
@@ -3231,31 +3196,6 @@ runAwsLifecycleScopeValidation (Just registered) exercise destroyMinutes repoRoo
         writeOutput (processStdout output)
         writeDiagnostic (processStderr output)
         pure (Right (processExitCode output))
-  plant = do
-    recorded <- fetchPerRunStackOutputs repoRoot (StackName (Text.pack AwsTest.awsTestStackName))
-    case Bifunctor.first Text.pack recorded >>= registeredCanaryPlantIntent registered of
-      Left detail -> pure (Left detail)
-      Right intent -> do
-        dispatched <-
-          dispatchHostProviderIntentFresh
-            LifecycleAuthorityOperator
-            repoRoot
-            "aws-lifecycle-canary-plant"
-            intent
-        case Bifunctor.first (Text.pack . renderProviderCallerError) dispatched
-          >>= ProviderRecording.canaryPlantRecordingFromEvidence of
-          Left detail -> pure (Left detail)
-          Right recording -> do
-            let bytes = ProviderRecording.scrubbedProviderRecordingBytes recording
-                runDigest =
-                  TextEncoding.decodeUtf8 (AwsHash.hexSha256 (TextEncoding.encodeUtf8 (harnessBodyRunId registered)))
-                recordingDigest = TextEncoding.decodeUtf8 (AwsHash.hexSha256 bytes)
-                directory = repoRoot </> ".build" </> "aws-lifecycle-recordings" </> Text.unpack runDigest
-                destination = directory </> Text.unpack recordingDigest ++ ".json"
-            createDirectoryIfMissing True directory
-            ByteString.writeFile destination bytes
-            writeOutputLine ("AWS_LIFECYCLE_CANARY_RECORDING=" ++ destination)
-            pure (Right ExitSuccess)
 
 -- Capture the real public create verb, then join its provider field to the
 -- independently fetched recorded outputs. No substrate identity selects an assertion.
@@ -4399,7 +4339,7 @@ ensurePartitionInvariant condition err =
 -- Every public-edge URL renderer now consumes the resolved
 -- 'ValidatedServedHost' rather than reaching for @ValidatedSettings@ and a
 -- 'Substrate', so a substrate that declares no served host refuses here instead
--- of rendering @https:\/\/\/path@ into a curl argument twenty lines later.
+-- of rendering @https:\/\/\/path@ into a validation request URL.
 withSubstrateServedHost
   :: ValidatedSettings
   -> Substrate
@@ -4420,26 +4360,14 @@ runChartsVscodeValidation repoRoot substrate = do
         ExitFailure _ -> pure readyExit
         ExitSuccess ->
           runSequentially
-            [ assertPublicHttpRedirect repoRoot settings substrate PublicRouteVscode
+            [ assertPublicHttpRedirect settings substrate PublicRouteVscode
             , reconcileKeycloakRealmSecrets repoRoot settings substrate
             , waitForKeycloakTokenEndpointReady repoRoot settings substrate
-            , waitForCommandOutputContainsAll
-                Subprocess
-                  { subprocessPath = "curl"
-                  , subprocessArguments =
-                      [ "-sS"
-                      , "-D"
-                      , "-"
-                      , "-o"
-                      , "/dev/null"
-                      , vscodeUrl
-                      ]
-                  , subprocessEnvironment = Nothing
-                  , subprocessWorkingDirectory = Just repoRoot
-                  }
-                (oidcRedirectFragments servedHost (vscodeUrl ++ "/oauth2/callback"))
-                chartsVscodeCurlAttempts
-                chartsVscodeCurlDelayMicroseconds
+            , retryEither
+                chartsVscodeRedirectAttempts
+                chartsVscodeRedirectDelayMicroseconds
+                (observeOidcRedirect servedHost vscodeUrl (vscodeUrl ++ "/oauth2/callback"))
+                >>= either failWith (const (pure ExitSuccess))
             ]
 
 runChartsApiValidation :: FilePath -> Substrate -> IO ExitCode
@@ -4467,24 +4395,10 @@ runChartsApiValidation repoRoot substrate = do
             (_, Left err) -> failWith err
             (Right apiToken, Right websocketToken) ->
               runSequentially
-                [ runKeycloakPublicHostValidation repoRoot settings substrate
-                , assertHttpStatusIn
-                    (statusOnlyCurlSpec repoRoot [] apiUrl)
-                    ["401", "403"]
-                , assertHttpStatusIn
-                    ( statusOnlyCurlSpec
-                        repoRoot
-                        ["-H", "Authorization: Bearer " ++ websocketToken]
-                        apiUrl
-                    )
-                    ["401", "403"]
-                , assertCommandOutputContainsAll
-                    ( jsonCurlSpec
-                        repoRoot
-                        ["-H", "Authorization: Bearer " ++ apiToken]
-                        apiUrl
-                    )
-                    ["\"mode\":\"api\"", "\"pod\":\""]
+                [ runKeycloakPublicHostValidation settings substrate
+                , assertHttpStatusIn "GET" Nothing apiUrl [401, 403]
+                , assertHttpStatusIn "GET" (Just websocketToken) apiUrl [401, 403]
+                , assertAuthenticatedApi apiToken apiUrl
                 ]
 
 runChartsWebsocketValidation :: FilePath -> [(String, String)] -> Substrate -> IO ExitCode
@@ -4534,14 +4448,13 @@ runAdminRoutesValidation repoRoot substrate = do
           -- The single-binary registry:2 has no web UI, so the former /harbor
           -- OIDC admin route is gone; the MinIO console is the only admin route.
           assertOidcProtectedRoute
-            repoRoot
             servedHost
             (substratePublicRouteUrl servedHost PublicRouteMinio)
             (substratePublicRouteUrl servedHost PublicRouteMinio ++ "/oauth2/callback")
             "MinIO admin route did not preserve the shared-host auth contract"
 
-runKeycloakPublicHostValidation :: FilePath -> ValidatedSettings -> Substrate -> IO ExitCode
-runKeycloakPublicHostValidation repoRoot settings substrate =
+runKeycloakPublicHostValidation :: ValidatedSettings -> Substrate -> IO ExitCode
+runKeycloakPublicHostValidation settings substrate =
   withSubstrateServedHost settings substrate $ \servedHost -> do
     let websocketStartUrl = substratePublicRouteUrl servedHost PublicRouteWebsocket ++ "/oidc/start"
         websocketCallbackUrl = substratePublicRouteUrl servedHost PublicRouteWebsocket ++ "/oidc/callback"
@@ -4549,7 +4462,6 @@ runKeycloakPublicHostValidation repoRoot settings substrate =
         authUrl = substratePublicRouteUrl servedHost PublicRouteAuth
     redirectExit <-
       assertOidcProtectedRoute
-        repoRoot
         servedHost
         websocketStartUrl
         websocketCallbackUrl
@@ -4558,8 +4470,7 @@ runKeycloakPublicHostValidation repoRoot settings substrate =
       ExitFailure _ -> pure redirectExit
       ExitSuccess -> do
         metadataResult <-
-          runJsonCommand
-            (jsonCurlSpec repoRoot [] (issuerUrl ++ "/.well-known/openid-configuration"))
+          readValidationJson Nothing (issuerUrl ++ "/.well-known/openid-configuration")
         case metadataResult of
           Left err -> failWith err
           Right metadataPayload ->
@@ -4573,9 +4484,7 @@ runKeycloakPublicHostValidation repoRoot settings substrate =
                   , (authUrl ++ "/") `isInfixOf` jwksUriValue
                   ]
                   then
-                    assertHttpStatusIn
-                      (statusOnlyCurlSpec repoRoot [] (authUrl ++ "/health/ready"))
-                      ["404"]
+                    assertHttpStatusIn "GET" Nothing (authUrl ++ "/health/ready") [404]
                   else
                     failWith
                       ( "Keycloak well-known metadata did not preserve the shared-host auth contract: "
@@ -4669,16 +4578,8 @@ runWebsocketUpgradeValidationAt repoRoot environment apiToken websocketToken web
       messageBody = "message-" ++ nonce
   initialChecksExit <-
     runSequentially
-      [ assertHttpStatusIn
-          (statusOnlyCurlSpec repoRoot [] (stateUrl websocketHost sessionId))
-          ["401", "403"]
-      , assertHttpStatusIn
-          ( statusOnlyCurlSpec
-              repoRoot
-              ["-H", "Authorization: Bearer " ++ apiToken]
-              (stateUrl websocketHost sessionId)
-          )
-          ["401", "403"]
+      [ assertHttpStatusIn "GET" Nothing (stateUrl websocketHost sessionId) [401, 403]
+      , assertHttpStatusIn "GET" (Just apiToken) (stateUrl websocketHost sessionId) [401, 403]
       ]
   case initialChecksExit of
     ExitFailure _ -> pure initialChecksExit
@@ -4723,17 +4624,7 @@ runWebsocketUpgradeValidationAt repoRoot environment apiToken websocketToken web
                                     )
                                 else do
                                   revokeExit <-
-                                    assertHttpStatusIn
-                                      ( statusOnlyCurlSpec
-                                          repoRoot
-                                          [ "-X"
-                                          , "POST"
-                                          , "-H"
-                                          , "Authorization: Bearer " ++ websocketToken
-                                          ]
-                                          (revokeUrl websocketHost sessionId)
-                                      )
-                                      ["200"]
+                                    assertHttpStatusIn "POST" (Just websocketToken) (revokeUrl websocketHost sessionId) [200]
                                   case revokeExit of
                                     ExitFailure _ -> pure revokeExit
                                     ExitSuccess -> do
@@ -4795,12 +4686,7 @@ runWebsocketUpgradeValidationAt repoRoot environment apiToken websocketToken web
                                                                         ExitFailure _ -> pure rolloutExit
                                                                         ExitSuccess -> do
                                                                           statePayloadResult <-
-                                                                            runJsonCommand
-                                                                              ( jsonCurlSpec
-                                                                                  repoRoot
-                                                                                  ["-H", "Authorization: Bearer " ++ websocketToken]
-                                                                                  (stateUrl websocketHost sessionId)
-                                                                              )
+                                                                            readValidationJson (Just websocketToken) (stateUrl websocketHost sessionId)
                                                                           case statePayloadResult of
                                                                             Left err -> failWith err
                                                                             Right statePayload ->
@@ -5403,15 +5289,6 @@ websocketPayloadField payload fieldName =
     Object obj -> requireStringField obj fieldName
     _ -> Left "websocket payload was not a JSON object"
 
-replaceAll :: String -> String -> String -> String
-replaceAll needle replacement = go
- where
-  go remaining =
-    case splitOnSubstring needle remaining of
-      Nothing -> remaining
-      Just (beforeNeedle, afterNeedle) ->
-        beforeNeedle ++ replacement ++ go afterNeedle
-
 withTemporaryFilePath :: FilePath -> String -> (FilePath -> IO a) -> IO a
 withTemporaryFilePath parentDir templateName action =
   bracket
@@ -5489,41 +5366,57 @@ oidcClientIdForIdentity identity = case identity of
   OidcProdboxWebsocket -> "prodbox-websocket"
   OidcDemoUser -> "demo-user"
 
-statusOnlyCurlSpec :: FilePath -> [String] -> String -> Subprocess
-statusOnlyCurlSpec repoRoot extraArgs url =
-  Subprocess
-    { subprocessPath = "curl"
-    , subprocessArguments = ["-sS", "-o", "/dev/null", "-w", "%{http_code}"] ++ extraArgs ++ [url]
-    , subprocessEnvironment = Nothing
-    , subprocessWorkingDirectory = Just repoRoot
-    }
+validationHttpRequest
+  :: Method -> Maybe String -> String -> IO (Either String (Int, [Header], ByteString.ByteString))
+validationHttpRequest method token url = do
+  response <-
+    timeout (httpRequestTimeoutMicros defaultHttpConfig) $
+      httpRequestRawBoundedWithHeaders defaultHttpConfig (1024 * 1024) method headers url Nothing
+  pure $ case response of
+    Nothing -> Left "HTTP validation request timed out."
+    Just (Left _) -> Left "HTTP validation could not read a bounded response."
+    Just (Right result) -> Right result
+ where
+  headers =
+    [ (hAuthorization, "Bearer " <> TextEncoding.encodeUtf8 (Text.pack bearer))
+    | Just bearer <- [token]
+    ]
 
-jsonCurlSpec :: FilePath -> [String] -> String -> Subprocess
-jsonCurlSpec repoRoot extraArgs url =
-  Subprocess
-    { subprocessPath = "curl"
-    , subprocessArguments = ["-sS", "--fail-with-body"] ++ extraArgs ++ [url]
-    , subprocessEnvironment = Nothing
-    , subprocessWorkingDirectory = Just repoRoot
-    }
-
-assertHttpStatusIn :: Subprocess -> [String] -> IO ExitCode
-assertHttpStatusIn spec allowedStatuses = do
-  result <- runTextCommand spec
-  case result of
-    Left err -> failWith err
-    Right statusText ->
-      if trim statusText `elem` allowedStatuses
-        then pure ExitSuccess
-        else
+assertHttpStatusIn :: Method -> Maybe String -> String -> [Int] -> IO ExitCode
+assertHttpStatusIn method token url allowedStatuses = do
+  response <- validationHttpRequest method token url
+  case response of
+    Left failure -> failWith failure
+    Right (status, _, _)
+      | status `elem` allowedStatuses -> pure ExitSuccess
+      | otherwise ->
           failWith
-            ( "`"
-                ++ commandDisplay spec
-                ++ "` returned unexpected HTTP status "
-                ++ trim statusText
-                ++ "; expected one of "
-                ++ show allowedStatuses
-            )
+            ("Unexpected HTTP status " ++ show status ++ "; expected one of " ++ show allowedStatuses)
+
+readValidationJson :: Maybe String -> String -> IO (Either String Value)
+readValidationJson token url = do
+  response <- validationHttpRequest "GET" token url
+  pure $ do
+    (status, _, body) <- response
+    if status >= 200 && status < 300
+      then
+        either
+          (const (Left "HTTP validation response was not valid JSON."))
+          Right
+          (eitherDecode (BL.fromStrict body))
+      else Left ("HTTP validation JSON request returned status " ++ show status ++ ".")
+
+assertAuthenticatedApi :: String -> String -> IO ExitCode
+assertAuthenticatedApi token url = do
+  response <- readValidationJson (Just token) url
+  case response of
+    Left failure -> failWith failure
+    Right (Object fields)
+      | Just (String "api") <- KeyMap.lookup "mode" fields
+      , Just (String pod) <- KeyMap.lookup "pod" fields
+      , not (Text.null pod) ->
+          pure ExitSuccess
+    Right _ -> failWith "The authenticated API response lacked its workload identity."
 
 websocketPath :: String -> Bool -> String
 websocketPath sessionId resetRequested =
@@ -5555,45 +5448,40 @@ websocketStateSnapshot payload =
     _ -> Left "websocket state payload was not a JSON object"
 
 assertOidcProtectedRoute
-  :: FilePath
-  -> ValidatedServedHost
-  -> String
-  -> String
-  -> String
-  -> IO ExitCode
-assertOidcProtectedRoute repoRoot servedHost requestUrl callbackUrl failurePrefix = do
-  redirectResult <-
-    runTextCommand
-      Subprocess
-        { subprocessPath = "curl"
-        , subprocessArguments = ["-sS", "-D", "-", "-o", "/dev/null", requestUrl]
-        , subprocessEnvironment = Nothing
-        , subprocessWorkingDirectory = Just repoRoot
-        }
-  case redirectResult of
-    Left err -> failWith err
-    Right redirectHeaders ->
-      if redirectHeadersContainOidcContract servedHost callbackUrl redirectHeaders
-        then pure ExitSuccess
-        else failWith (failurePrefix ++ ": " ++ redirectHeaders)
+  :: ValidatedServedHost -> String -> String -> String -> IO ExitCode
+assertOidcProtectedRoute servedHost requestUrl callbackUrl failurePrefix = do
+  observed <- observeOidcRedirect servedHost requestUrl callbackUrl
+  either
+    (failWith . (\failure -> failurePrefix ++ ": " ++ failure))
+    (const (pure ExitSuccess))
+    observed
 
-redirectHeadersContainOidcContract :: ValidatedServedHost -> String -> String -> Bool
-redirectHeadersContainOidcContract servedHost callbackUrl redirectHeaders =
-  let loweredRedirectHeaders = map toLowerAscii redirectHeaders
-   in all (`isInfixOf` loweredRedirectHeaders) (oidcRedirectFragments servedHost callbackUrl)
+observeOidcRedirect :: ValidatedServedHost -> String -> String -> IO (Either String ())
+observeOidcRedirect servedHost requestUrl callbackUrl = do
+  response <- validationHttpRequest "GET" Nothing requestUrl
+  pure $ do
+    (status, headers, _) <- response
+    checkOidcRedirect
+      (substrateIdentityIssuerUrl servedHost ++ "/protocol/openid-connect/auth")
+      callbackUrl
+      status
+      headers
 
-oidcRedirectFragments :: ValidatedServedHost -> String -> [String]
-oidcRedirectFragments servedHost callbackUrl =
-  map
-    (map toLowerAscii)
-    [ "HTTP/"
-    , "Location: " ++ substrateIdentityIssuerUrl servedHost ++ "/protocol/openid-connect/auth"
-    , "redirect_uri=" ++ encodeRedirectUri callbackUrl
-    ]
+checkOidcRedirect :: String -> String -> Int -> [Header] -> Either String ()
+checkOidcRedirect expectedTarget callbackUrl status headers = do
+  location <- redirectLocation headers
+  (target, query) <-
+    maybe (Left "The OIDC redirect had no query.") Right (splitOnSubstring "?" location)
+  let callbacks = [value | (name, value) <- parseQuery (BS8.pack query), name == "redirect_uri"]
+      expectedCallback = Just (TextEncoding.encodeUtf8 (Text.pack callbackUrl))
+  if status >= 300 && status < 400 && target == expectedTarget && callbacks == [expectedCallback]
+    then Right ()
+    else Left "The response did not return the expected OIDC redirect."
 
-encodeRedirectUri :: String -> String
-encodeRedirectUri =
-  replaceAll "/" "%2F" . replaceAll ":" "%3A"
+redirectLocation :: [Header] -> Either String String
+redirectLocation headers = case [BS8.unpack value | (name, value) <- headers, name == hLocation] of
+  [location] -> Right location
+  _ -> Left "The response did not contain one Location header."
 
 waitForPublicEdgeReady :: FilePath -> Substrate -> IO ExitCode
 waitForPublicEdgeReady repoRoot substrate = do
@@ -5637,9 +5525,9 @@ waitForPublicEdgeReady repoRoot substrate = do
                 writeDiagnosticLine
                   ( case observation of
                       PublicEdgeReadinessGatewayDnsPending ->
-                        "Waiting for Gateway-DNS write authority before external curl validation."
+                        "Waiting for Gateway-DNS write authority before external HTTPS validation."
                       PublicEdgeReadinessPending ->
-                        "Waiting for public edge readiness before external curl validation."
+                        "Waiting for public edge readiness before external HTTPS validation."
                   )
                 threadDelay publicEdgeReadyDelayMicroseconds
                 waitForClassification spec (attemptsLeft - 1)
@@ -5714,7 +5602,7 @@ runCertificateScopeServingValidation repoRoot substrate = do
         Just served -> do
           let servedHost = fqdnText (Prodbox.Settings.servedHostFqdn served)
               scopeSet = Prodbox.Settings.servedHostCertScopes served
-          probeResult <- curlTlsServingProbe repoRoot (Text.unpack servedHost)
+          probeResult <- observeTlsServing (Text.unpack servedHost)
           case probeResult of
             Left err -> failWith err
             Right () -> do
@@ -5868,33 +5756,20 @@ runAwsLifecycleReceiptValidation repoRoot = do
     then pure ExitSuccess
     else failWith "the AWS lifecycle drill ledger does not meet every criterion of the scoped claim"
 
-curlTlsServingProbe :: FilePath -> String -> IO (Either String ())
-curlTlsServingProbe repoRoot host = do
-  result <-
-    captureSubprocessResult
-      Subprocess
-        { subprocessPath = "curl"
-        , subprocessArguments =
-            [ "--silent"
-            , "--show-error"
-            , "--output"
-            , "/dev/null"
-            , "--connect-timeout"
-            , "15"
-            , "--max-time"
-            , "30"
-            , "https://" ++ host ++ "/"
-            ]
-        , subprocessEnvironment = Nothing
-        , subprocessWorkingDirectory = Just repoRoot
-        }
-  pure $ case result of
-    Failure err -> Left err
-    Success output -> case processExitCode output of
-      ExitSuccess -> Right ()
-      ExitFailure code ->
-        Left
-          ("TLS serving probe failed for " ++ host ++ " (exit " ++ show code ++ "): " ++ outputDetail output)
+observeTlsServing :: String -> IO (Either String ())
+observeTlsServing host = do
+  response <-
+    timeout (30 * 1000 * 1000) $
+      httpRequestRawBounded
+        (HttpConfig (15 * 1000 * 1000))
+        (1024 * 1024)
+        "GET"
+        []
+        ("https://" ++ host ++ "/")
+        Nothing
+  pure $ case response of
+    Just (Right _) -> Right ()
+    _ -> Left ("TLS serving observation failed for " ++ host ++ ".")
 
 presentedCertificateSans :: FilePath -> String -> IO (Either String String)
 presentedCertificateSans repoRoot host = do
@@ -6549,7 +6424,7 @@ verifyConfiguredPublicDnsRecords repoRoot settings publicIp =
     dnsExit <- foldM verifyHost ExitSuccess (configuredPublicHostFqdns settings)
     case dnsExit of
       ExitFailure _ -> pure dnsExit
-      ExitSuccess -> assertPublicHttpRedirect repoRoot settings SubstrateHomeLocal PublicRouteAuth
+      ExitSuccess -> assertPublicHttpRedirect settings SubstrateHomeLocal PublicRouteAuth
  where
   verifyHost :: ExitCode -> String -> IO ExitCode
   verifyHost exitCode fqdn =
@@ -6629,59 +6504,21 @@ retryWhileGatewayDnsPending attemptsLeft delayMicros observe = do
     _ -> pure result
 
 assertPublicHttpRedirect
-  :: FilePath -> ValidatedSettings -> Substrate -> PublicEdgeRoute -> IO ExitCode
-assertPublicHttpRedirect repoRoot settings substrate route =
-  -- Sprint 1.84: resolve here, where there is an error channel, and hand the
-  -- pure renderer a host it can render.
-  -- Sprint 1.87: carry the resolved 'ValidatedServedHost' rather than its string
-  -- projection, so the HTTPS half of this comparison consumes the same
-  -- resolution as the HTTP half instead of re-deriving it.
+  :: ValidatedSettings -> Substrate -> PublicEdgeRoute -> IO ExitCode
+assertPublicHttpRedirect settings substrate route =
   case requireSubstrateServedHost settings substrate of
-    Left err -> failWith err
-    Right servedHost -> assertPublicHttpRedirectAt repoRoot servedHost route
-
-assertPublicHttpRedirectAt
-  :: FilePath -> ValidatedServedHost -> PublicEdgeRoute -> IO ExitCode
-assertPublicHttpRedirectAt repoRoot servedHost route = do
-  let publicHost = servedHostString servedHost
-  result <-
-    runTextCommand
-      Subprocess
-        { subprocessPath = "curl"
-        , subprocessArguments =
-            ["-sS", "-D", "-", "-o", "/dev/null", publicHttpRouteUrl publicHost route]
-        , subprocessEnvironment = Nothing
-        , subprocessWorkingDirectory = Just repoRoot
-        }
-  case result of
-    Left err -> failWith err
-    Right headers ->
-      if publicHttpRedirectMatches servedHost route headers
-        then pure ExitSuccess
-        else failWith ("public HTTP redirect did not target the canonical HTTPS route: " ++ headers)
-
--- | Sprint 1.84: takes the resolved served host rather than reaching for it.
--- The pure renderer has no error channel, so the resolution moves to its IO
--- caller, which does — that is the whole shape of this sprint.
-publicHttpRouteUrl :: String -> PublicEdgeRoute -> String
-publicHttpRouteUrl publicHost route =
-  "http://" ++ publicHost ++ publicRoutePathPrefix route
-
-publicHttpRedirectMatches :: ValidatedServedHost -> PublicEdgeRoute -> String -> Bool
-publicHttpRedirectMatches servedHost route headers =
-  let lowered = map toLowerAscii headers
-      target = map toLowerAscii ("location: " ++ substratePublicRouteUrl servedHost route)
-      permanentStatus =
-        any
-          (`isInfixOf` lowered)
-          [ "http/1.1 301"
-          , "http/1.1 308"
-          , "http/2 301"
-          , "http/2 308"
-          , "http/3 301"
-          , "http/3 308"
-          ]
-   in permanentStatus && target `isInfixOf` lowered
+    Left failure -> failWith failure
+    Right servedHost -> do
+      let url = "http://" ++ servedHostString servedHost ++ publicRoutePathPrefix route
+      response <- validationHttpRequest "GET" Nothing url
+      case response of
+        Left failure -> failWith failure
+        Right (status, headers, _)
+          | status `elem` [301, 308]
+          , Right location <- redirectLocation headers
+          , location == substratePublicRouteUrl servedHost route ->
+              pure ExitSuccess
+        Right _ -> failWith "Public HTTP did not redirect to the canonical HTTPS route."
 
 runTextCommand :: Subprocess -> IO (Either String String)
 runTextCommand spec = do

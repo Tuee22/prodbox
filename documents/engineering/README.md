@@ -7,7 +7,7 @@
 
 > **Purpose**: Point to the single owner of each architecture decision and the numerical implementation plan.
 
-The Markdown contracts adopt the kind-based refactor. Runtime code is unchanged in this documentation-only session; the installed binary and [current generated command reference](../cli/commands.md) still describe the RKE2-era surface. Checker/code migration is open in Phase 0. Read [Resume Here](../../DEVELOPMENT_PLAN/README.md#resume-here) for the only execution queue.
+The Markdown contracts describe the adopted kind-based architecture. The [generated command reference](../cli/commands.md) records the current executable surface. The [numerical plan](../../DEVELOPMENT_PLAN/README.md#resume-here) owns implementation progress and validation evidence.
 
 | Contract | Owner |
 |---|---|

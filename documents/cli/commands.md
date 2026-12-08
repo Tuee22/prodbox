@@ -19,9 +19,21 @@ The generated payload below remains unchanged. It describes actual old command n
 | `prodbox admin aws credentials reconcile` | Create the generated AWS credential |
 | `prodbox admin aws credentials revoke` | Retire the generated AWS credential |
 | `prodbox admin aws credentials privileges` | Check the generated credential's least privilege |
+| `prodbox admin aws credentials policy` | Inspect the selected Provider policies |
+| `prodbox admin aws quotas check` | Inspect the S3 general-purpose bucket quota |
+| `prodbox admin aws quotas request` | Reconcile the S3 general-purpose bucket quota |
+| `prodbox admin aws quotas status` | Read S3 quota request status |
+| `prodbox admin aws stack storage-canary status` | Observe the storage-canary state |
+| `prodbox admin aws stack storage-canary reconcile` | Reconcile the owned storage canary |
+| `prodbox admin aws stack storage-canary delete` | Delete the owned storage canary |
+| `prodbox admin aws recovery plan storage-canary` | Read the pending storage-canary recovery plan |
+| `prodbox admin aws recovery apply storage-canary` | Resume the pending storage-canary operation |
 | `prodbox admin services list` | List the platform component catalog |
 | `prodbox admin services status` | Observe the platform components of the selected deployment |
 | `prodbox admin services logs` | Show recent logs of one platform component |
+| `prodbox admin services reconcile` | Reconcile the selected local application specification |
+| `prodbox admin services delete` | Remove a component from the selected local specification |
+| `prodbox admin services restart` | Restart the selected local Registry |
 | `prodbox admin vault status` | Observe scoped Vault state |
 | `prodbox admin vault rotate-unlock-bundle` | Rotate the selected Vault unlock bundle |
 | `prodbox admin vault rotate-transit-key` | Rotate an allowlisted Vault Transit key |
@@ -29,9 +41,6 @@ The generated payload below remains unchanged. It describes actual old command n
 | `prodbox admin vault pki status` | Observe scoped Vault PKI |
 | `prodbox admin vault pki issue-test-cert` | Issue a short-lived test certificate |
 | `prodbox admin-action run` | Run one signed Admin Action |
-| `prodbox aws policy` | Render IAM policy JSON |
-| `prodbox aws quotas check` | Inspect supported AWS quotas |
-| `prodbox aws quotas request` | Request supported AWS quotas |
 | `prodbox aws audit` | Inventory a stack's field in the provider |
 | `prodbox aws ebs reap-test` | Delete test-scoped EBS volumes |
 | `prodbox aws stack eks diff` | Show the eks stack resource and property delta |
@@ -104,6 +113,7 @@ The generated payload below remains unchanged. It describes actual old command n
 | `prodbox control inspect-node-archive` | Inspect the retained OCI node archive |
 | `prodbox control inspect-image-attempt` | Inspect a retained image attempt |
 | `prodbox delete` | Delete the selected deployment's cloud-owned resources and keep the local plane |
+| `prodbox reconcile` | Reconcile the applications selected for the local deployment |
 | `prodbox status` | Observe local control and current lifecycle admission |
 | `prodbox plan reconcile` | Plan reconciliation for the selected deployment |
 | `prodbox plan delete` | Plan deletion of the selected deployment's AWS resources |
@@ -117,6 +127,7 @@ The generated payload below remains unchanged. It describes actual old command n
 | `prodbox config schema` | Regenerate Dhall schema files |
 | `prodbox config generate` | Generate the default non-secret config |
 | `prodbox dev check` | Run policy, lint, and type checks |
+| `prodbox dev config gateway` | Generate the selected local Gateway configuration |
 | `prodbox dev lint all` | Run every lint surface |
 | `prodbox dev lint files` | Run repository-policy lint checks |
 | `prodbox dev lint docs` | Check generated documentation sections |
@@ -142,6 +153,9 @@ The generated payload below remains unchanged. It describes actual old command n
 | `prodbox internal-kind-family-controller` | Run the pinned kind operation-family controller |
 | `prodbox internal-rpc-birth-controller` | Run the pinned operation-owned RPC birth controller |
 | `prodbox nuke` | Total teardown of every prodbox-owned AWS resource (operator-only) |
+| `prodbox services list` | List the platform component catalog |
+| `prodbox services status` | Observe the platform components of the selected deployment |
+| `prodbox services logs` | Show recent logs of one platform component |
 | `prodbox test list` | List locally registered test suites |
 | `prodbox test status` | Inspect a retained test campaign |
 | `prodbox test cleanup` | Retire a registered test run |
@@ -152,7 +166,6 @@ The generated payload below remains unchanged. It describes actual old command n
 | `prodbox test unit` | Run unit tests |
 | `prodbox test integration all` | Run all integration suites |
 | `prodbox test integration cli` | Run CLI integration tests |
-| `prodbox test integration aws-iam` | Run AWS IAM integration tests |
 | `prodbox test integration dns-aws` | Run Route 53 integration tests |
 | `prodbox test integration aws-eks` | Run EKS integration tests |
 | `prodbox test integration env` | Run environment integration tests |
@@ -160,14 +173,12 @@ The generated payload below remains unchanged. It describes actual old command n
 | `prodbox test integration gateway-pods` | Run gateway pod integration tests |
 | `prodbox test integration control-plane-counterexample` | Run the frozen control-plane counterexample |
 | `prodbox test integration teardown-recovery` | Run the frozen exact-keyed teardown recovery counterexample |
-| `prodbox test integration create-interrupted` | Run the frozen interrupted registered-stack create counterexample |
 | `prodbox test integration certificate-scope` | Verify live TLS serving and the exact presented SAN scope |
 | `prodbox test integration clean-room-handoff` | Verify clean-room migration, rollback refusal, and legacy absence |
 | `prodbox test integration cascade-qualification` | Run one named destructive recover-to-clean cascade qualification cycle |
 | `prodbox test integration cascade-qualification-receipt` | Report whether the cycle ledger holds consecutive qualifying cascade cycles |
 | `prodbox test integration aws-lifecycle-receipt` | Report whether the AWS lifecycle drill ledger meets every scoped claim criterion |
 | `prodbox test integration aws-lifecycle` | Exercise audit-bracketed AWS stack create and destroy cycles |
-| `prodbox test integration aws-lifecycle-canary` | Exercise planted test-VPC network dependencies and exact cleanup |
 | `prodbox test integration ha-rke2-aws` | Run HA RKE2 AWS integration tests |
 | `prodbox test integration lifecycle` | Run lifecycle integration tests |
 | `prodbox test integration pulumi` | Run Pulumi integration tests |

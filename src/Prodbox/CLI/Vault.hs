@@ -7,8 +7,6 @@
 -- the long-lived Broker and enter only an exact attested one-shot worker.
 module Prodbox.CLI.Vault
   ( runVaultCommand
-  , lifecycleProviderAwsVaultFields
-  , validateLifecycleProviderAwsRegion
   , gatewayEndpointFromEnv
   , runVaultBootstrapViaBroker
   , runHarnessVaultBootstrapViaBroker
@@ -133,11 +131,6 @@ import Prodbox.ControlPlane.Interpreter (realMonotonicNow)
 import Prodbox.Gateway.Client qualified as GatewayClient
 import Prodbox.Gateway.Types (PeerEndpoint)
 import Prodbox.Host (defaultGatewayNodePort)
-import Prodbox.Settings qualified as Settings
-import Prodbox.Settings.SecretRef
-  ( SecretRef (..)
-  , VaultSecretRef (..)
-  )
 import Prodbox.Vault.Host
   ( obtainNewOperatorPassword
   , obtainOperatorPassword
@@ -1176,54 +1169,3 @@ failBrokerCommand label detail = do
 
 firstShow :: (Show err) => Either err value -> Either String value
 firstShow = either (Left . show) Right
-
--- | LEGACY-ESCAPE[lifecycle-provider-vault-field-projection]: the
--- operator-facing Vault surface still projects the Lifecycle-provider
--- credential's fields by name.  Registered in "Prodbox.Legacy.EscapeRegistry";
--- deleted with the Tier-0 aggregate it describes (Sprint @4.50@).
-lifecycleProviderAwsVaultFields :: Settings.AwsCredentialsRef -> Either String ()
-lifecycleProviderAwsVaultFields refs =
-  case ( validateLifecycleProviderAwsVaultRef
-           "aws.access_key_id"
-           "access_key_id"
-           (Settings.awsCredentialAccessKeyId refs)
-       , validateLifecycleProviderAwsVaultRef
-           "aws.secret_access_key"
-           "secret_access_key"
-           (Settings.awsCredentialSecretAccessKey refs)
-       , validateLifecycleProviderAwsSessionTokenRef refs
-       , validateLifecycleProviderAwsRegion refs
-       ) of
-    (Right (), Right (), Right (), Right ()) -> Right ()
-    (Left err, _, _, _) -> Left err
-    (_, Left err, _, _) -> Left err
-    (_, _, Left err, _) -> Left err
-    (_, _, _, Left err) -> Left err
-
-validateLifecycleProviderAwsVaultRef :: String -> Text -> SecretRef -> Either String ()
-validateLifecycleProviderAwsVaultRef fieldName expectedField ref =
-  case ref of
-    SecretRefVault vaultRef
-      | vaultSecretMount vaultRef == "secret"
-          && vaultSecretPath vaultRef == "aws/lifecycle-provider"
-          && vaultSecretField vaultRef == expectedField ->
-          Right ()
-      | otherwise ->
-          Left
-            ( fieldName
-                ++ " must reference SecretRef.Vault secret/aws/lifecycle-provider#"
-                ++ Text.unpack expectedField
-            )
-    _ -> Left (fieldName ++ " must be a SecretRef.Vault reference")
-
-validateLifecycleProviderAwsSessionTokenRef :: Settings.AwsCredentialsRef -> Either String ()
-validateLifecycleProviderAwsSessionTokenRef refs =
-  case Settings.awsCredentialSessionToken refs of
-    Nothing -> Right ()
-    Just ref -> validateLifecycleProviderAwsVaultRef "aws.session_token" "session_token" ref
-
-validateLifecycleProviderAwsRegion :: Settings.AwsCredentialsRef -> Either String ()
-validateLifecycleProviderAwsRegion refs =
-  if Text.null (Text.strip (Settings.awsCredentialRegion refs))
-    then Left "aws.region must not be empty"
-    else Right ()

@@ -23,6 +23,7 @@ where
 
 import Codec.Serialise (Serialise)
 import Control.Monad (unless, void)
+import Crypto.Hash.SHA256 qualified as SHA256
 import Data.Bifunctor (first)
 import Data.ByteString (ByteString)
 import Data.ByteString qualified as ByteString
@@ -37,27 +38,32 @@ import Prodbox.ControlPlane.Codec (decodeControlPlaneRequest, encodeControlPlane
 import Prodbox.ControlPlane.RequestAuthentication (verifiedCallerSlotPrincipal)
 import Prodbox.ControlPlane.RoleReadiness (noRoleReadinessContribution)
 import Prodbox.ControlPlane.Route (ControlPlaneRoute (TargetAwsAdminCredentialRevoke))
+import Prodbox.ControlPlane.TargetMaterialClient (targetWorkerReceiptFromMaterialObservation)
 import Prodbox.ControlPlane.TargetMaterialEndpoint
   ( TargetMaterialObservation (targetMaterialObservedGeneration)
   , TargetMaterialRepository (observeTargetMaterial)
   , vaultTargetMaterialRepository
   )
 import Prodbox.ControlPlane.TargetMaterialRegistry
-  ( AwsCredentialIdentity (AwsLifecycleProvider)
+  ( AwsCredentialIdentity (AwsAuthorityBackupStore, AwsLifecycleProvider)
   , TargetSecretId (TargetAwsCredential)
   , compiledTargetSecretSink
   )
 import Prodbox.ControlPlane.TargetSecretAgentExecution (TargetAgentIdentity)
+import Prodbox.ControlPlane.TargetSecretWorker (encodeTargetWorkerReceipt)
 import Prodbox.Http.Client (renderHttpError)
 import Prodbox.Http.ReplyStatus (ReplyStatus (..))
+import Prodbox.Lifecycle.Authority.BackupRetirement (backupRetirementTargetReceiptDigest)
 import Prodbox.Lifecycle.CheckpointAuthority (targetSecretSinkKvPath, targetSecretSinkVaultMount)
 import Prodbox.Lifecycle.CredentialProvisioner.AwsAdminPermit
-  ( SignedAwsAdminPermit
+  ( AwsAdminPermitKind (BackupRetirementKind)
+  , SignedAwsAdminPermit
   , awsAdminJobPodName
   , awsAdminJobPodUid
   , awsAdminPermitIntentAction
   , awsAdminPermitIntentCredentialClass
   , awsAdminPermitIntentGeneration
+  , awsAdminPermitIntentKind
   , awsAdminPermitIntentOperationId
   , awsAdminPermitIntentPermitId
   , awsAdminPermitIntentPreparedTarget
@@ -69,7 +75,7 @@ import Prodbox.Lifecycle.CredentialProvisioner.AwsAdminPermit
   , withSomeSignedAwsAdminPermit
   )
 import Prodbox.Lifecycle.CredentialProvisioner.OperatorMaterial
-  ( AwsCredentialClass (LifecycleProviderCredential)
+  ( AwsCredentialClass (AuthorityBackupStoreCredential, LifecycleProviderCredential)
   , OperatorMaterialAction (RevokeOperatorMaterial)
   , operatorMaterialOperationIdText
   , operatorMaterialPermitIdText
@@ -78,6 +84,7 @@ import Prodbox.Lifecycle.CredentialProvisioner.PreparedTarget
   ( preparedCredentialTargetId
   , preparedCredentialTargetSelectedAgent
   )
+import Prodbox.Lifecycle.Decommission.Frame (FrameDigest (FrameDigest))
 import Prodbox.Lifecycle.Decommission.Manifest (ManifestPublicKey, manifestPublicKeyBytes)
 import Prodbox.Lifecycle.Lease (AuthorityTime)
 import Prodbox.Lifecycle.TargetCommitIntent (credentialGenerationValue)
@@ -126,26 +133,39 @@ data AwsAdminTargetRevokeVerification m = AwsAdminTargetRevokeVerification
   }
 
 data AwsAdminTargetRevokeBoundary m = AwsAdminTargetRevokeBoundary
-  { observeRevocationGeneration :: !(m (Either Text (Maybe Natural)))
-  , destroyRevocationMetadata :: !(m (Either Text ()))
+  { observeRevocationGeneration
+      :: !(TargetSecretId -> Maybe FrameDigest -> m (Either Text (Maybe Natural)))
+  , destroyRevocationMetadata :: !(TargetSecretId -> m (Either Text ()))
   }
 
 mkAwsAdminTargetRevokeBoundary
-  :: m (Either Text (Maybe Natural))
+  :: (Applicative m)
+  => m (Either Text (Maybe Natural))
   -> m (Either Text ())
   -> AwsAdminTargetRevokeBoundary m
-mkAwsAdminTargetRevokeBoundary = AwsAdminTargetRevokeBoundary
+mkAwsAdminTargetRevokeBoundary observe destroy =
+  AwsAdminTargetRevokeBoundary
+    (\target _ -> if target == operationalTarget then observe else pure (Left "unexpected Target"))
+    (\target -> if target == operationalTarget then destroy else pure (Left "unexpected Target"))
 
 vaultAwsAdminTargetRevokeBoundary :: VaultSession -> AwsAdminTargetRevokeBoundary IO
 vaultAwsAdminTargetRevokeBoundary session =
-  mkAwsAdminTargetRevokeBoundary observe destroy
+  AwsAdminTargetRevokeBoundary observe destroy
  where
   repository = vaultTargetMaterialRepository session noRoleReadinessContribution
-  observe =
-    fmap
-      (fmap (fmap targetMaterialObservedGeneration))
-      (observeTargetMaterial repository operationalTarget)
-  destroy = case compiledTargetSecretSink operationalTarget of
+  observe target expected = do
+    observed <- observeTargetMaterial repository target
+    pure $ observed >>= traverse (checkGeneration target expected)
+  checkGeneration target expected metadata = do
+    case expected of
+      Nothing -> Right ()
+      Just digest -> do
+        receipt <- targetWorkerReceiptFromMaterialObservation target metadata
+        unless
+          (FrameDigest (SHA256.hash (encodeTargetWorkerReceipt receipt)) == digest)
+          (Left "the backup Target differs from the exact genesis receipt")
+    pure (targetMaterialObservedGeneration metadata)
+  destroy target = case compiledTargetSecretSink target of
     Left detail -> pure (Left detail)
     Right sink -> do
       result <- withSessionToken session $ \token ->
@@ -222,7 +242,12 @@ runRevoke verification boundary request = do
     Right now -> case verifyRequest verification now request of
       Left cause -> pure (AwsAdminTargetRevokeRefused cause)
       Right permit -> do
-        before <- observeRevocationGeneration boundary
+        let target = awsAdminTargetRevokeTarget request
+            expected = case awsAdminPermitIntentKind (signedAwsAdminPermitIntent permit) of
+              BackupRetirementKind binding -> Just (backupRetirementTargetReceiptDigest binding)
+              _ -> Nothing
+            observe = observeRevocationGeneration boundary target expected
+        before <- observe
         case before of
           Left _ -> pure AwsAdminTargetRevokeUnavailable
           Right Nothing -> pure (absent permit)
@@ -237,8 +262,8 @@ runRevoke verification boundary request = do
                   Right fresh -> case verifyRequest verification fresh request of
                     Left cause -> pure (AwsAdminTargetRevokeRefused cause)
                     Right _ -> do
-                      void (destroyRevocationMetadata boundary)
-                      after <- observeRevocationGeneration boundary
+                      void (destroyRevocationMetadata boundary target)
+                      after <- observe
                       pure $ case after of
                         Right Nothing -> absent permit
                         _ -> AwsAdminTargetRevokeUnavailable
@@ -268,15 +293,16 @@ verifyRequest verification now request = do
   let intent = signedAwsAdminPermitIntent permit
       binding = signedAwsAdminPermitBinding permit
       prepared = awsAdminPermitIntentPreparedTarget intent
-  unless
-    (awsAdminPermitIntentCredentialClass intent == LifecycleProviderCredential)
-    (Left AwsAdminTargetRevokeClassRefused)
+  target <- case (awsAdminPermitIntentCredentialClass intent, awsAdminPermitIntentKind intent) of
+    (LifecycleProviderCredential, _) -> Right operationalTarget
+    (AuthorityBackupStoreCredential, BackupRetirementKind _) -> Right (TargetAwsCredential AwsAuthorityBackupStore)
+    _ -> Left AwsAdminTargetRevokeClassRefused
   unless
     (awsAdminPermitIntentAction intent == RevokeOperatorMaterial)
     (Left AwsAdminTargetRevokeActionRefused)
   unless
-    ( awsAdminTargetRevokeTarget request == operationalTarget
-        && preparedCredentialTargetId prepared == operationalTarget
+    ( awsAdminTargetRevokeTarget request == target
+        && preparedCredentialTargetId prepared == target
     )
     (Left AwsAdminTargetRevokeTargetRefused)
   unless

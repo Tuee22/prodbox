@@ -20,6 +20,8 @@ module Prodbox.ControlPlane.AuthorityBackupReconcileProduction
   , compileBackupRepairPermit
   , compileRepairAwsAdminIntent
   , productionAuthorityBackupReconcileBoundary
+  , authorityBackupGenesisPlan
+  , authorityBackupGenesisOperationId
   )
 where
 
@@ -227,8 +229,8 @@ compileGenesisAwsAdminIntent
   -> GenesisPlan
   -> Either Text AwsAdminPermitIntent
 compileGenesisAwsAdminIntent parameters plan = do
-  permitId <- mapShow (mkOperatorMaterialPermitId ("genesis-" <> identityDigest))
-  operationId <- mapShow (mkOperatorMaterialOperationId ("genesis-" <> identityDigest))
+  permitId <- mapShow (mkOperatorMaterialPermitId identity)
+  operationId <- mapShow (mkOperatorMaterialOperationId identity)
   generation <- mapShow (mkCredentialGeneration 1)
   genesisPermit <-
     mapShow
@@ -246,7 +248,7 @@ compileGenesisAwsAdminIntent parameters plan = do
     prepared <-
       mapShow
         ( mkPreparedCredentialTargetObservation
-            ("genesis-" <> identityDigest)
+            identity
             1
             (genesisIntentSelectedAgent parameters)
             (TargetAwsCredential AwsAuthorityBackupStore)
@@ -267,7 +269,17 @@ compileGenesisAwsAdminIntent parameters plan = do
       )
  where
   firstPlan = defaultFirstReconcileProvisioningPlan (genesisIntentDeadline parameters)
-  identityDigest = Text.take 48 (digestText (genesisPlanDigest plan))
+  identity = authorityBackupGenesisOperationId plan
+
+authorityBackupGenesisOperationId :: GenesisPlan -> Text
+authorityBackupGenesisOperationId plan = "genesis-" <> Text.take 48 (digestText (genesisPlanDigest plan))
+
+authorityBackupGenesisPlan :: Text -> GenesisPlan
+authorityBackupGenesisPlan backupCoordinate =
+  GenesisPlan
+    { genesisPlanDigest = digestText ("authority-backup-genesis-v1:" <> backupCoordinate)
+    , genesisPlanBackupStoreCoordinate = backupCoordinate
+    }
 
 -- | Compile one non-genesis member of the retained first-reconcile plan. The
 -- Lifecycle Authority replaces the provisional plan binding, fence, deadline,
@@ -654,7 +666,7 @@ productionAuthorityBackupReconcileBoundary
               Right
               (observedAuthorityAdmission projection)
       , submitAuthorityAdmissionControl = submitControl
-      , compileGenesisPlan = pure (Right genesisPlan)
+      , compileGenesisPlan = pure (Right (authorityBackupGenesisPlan backupCoordinate))
       , establishGenesisTargetGeneration = establishGenesis
       , copyGenesisAuthorityBackup =
           copyGenesisAggregateForAdmission exportClient backupClient
@@ -670,12 +682,6 @@ productionAuthorityBackupReconcileBoundary
           copyRepairAggregateForAdmission exportClient backupClient
       }
    where
-    genesisPlan =
-      GenesisPlan
-        { genesisPlanDigest =
-            digestText ("authority-backup-genesis-v1:" <> backupCoordinate)
-        , genesisPlanBackupStoreCoordinate = backupCoordinate
-        }
     submitControl command = case controlPayload command of
       Left detail -> pure (Left detail)
       Right payload ->
@@ -722,6 +728,10 @@ controlPayload command = case command of
     Left "backup reconciler cannot discover a bootstrap predecessor"
   ObserveAuthorityEpochPromotion ->
     Left "backup reconciler cannot observe epoch promotion"
+  ObserveAuthorityBackupRetirement ->
+    Left "backup reconciler cannot submit a backup retirement observation"
+  ObserveAuthorityStorageCanary ->
+    Left "backup reconciler cannot observe storage-canary operations"
   RecordCascadeTerminalAuditReceipt _ _ ->
     Left "backup reconciler cannot record the Cascade terminal-audit receipt"
   RevokeCascadeProviderCredential _ _ ->

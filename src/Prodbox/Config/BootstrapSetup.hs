@@ -26,12 +26,12 @@ import Text.Read (readMaybe)
 
 -- | The test harness may create a new test identity, but it must never adopt
 -- an existing or incomplete root, even if that root matches its draft.
-runSelectedFreshTestBootstrapSetup :: FilePath -> PlanOptions -> IO ExitCode
-runSelectedFreshTestBootstrapSetup selected options
+runSelectedFreshTestBootstrapSetup :: FilePath -> PlanOptions -> Maybe Natural -> IO ExitCode
+runSelectedFreshTestBootstrapSetup selected options registryPort
   | dryRun options || planFile options /= Nothing =
       refuse "Fresh test setup does not support plan options."
   | otherwise = do
-      attempted <- try readDraft
+      attempted <- try (readDraft registryPort)
       case attempted of
         Left (_ :: IOException) -> refuse "Fresh test bootstrap input ended or could not be read."
         Right (Left failure) -> refuse failure
@@ -50,12 +50,12 @@ runSelectedFreshTestBootstrapSetup selected options
  where
   refuse message = writeDiagnosticLine message >> pure (ExitFailure 1)
 
-runSelectedBootstrapSetup :: FilePath -> PlanOptions -> IO ExitCode
-runSelectedBootstrapSetup selected options
+runSelectedBootstrapSetup :: FilePath -> PlanOptions -> Maybe Natural -> IO ExitCode
+runSelectedBootstrapSetup selected options registryPort
   | dryRun options || planFile options /= Nothing =
       refuse "Selected bootstrap setup does not support --dry-run or --plan-file yet."
   | otherwise = do
-      attempted <- try readDraft
+      attempted <- try (readDraft registryPort)
       case attempted of
         Left (_ :: IOException) -> refuse "Bootstrap input ended or could not be read."
         Right (Left failure) -> refuse failure
@@ -113,8 +113,8 @@ runSelectedBootstrapSetup selected options
             pure ExitSuccess
       _ -> finishPublication original
 
-readDraft :: IO (Either String BootstrapDraft)
-readDraft = do
+readDraft :: Maybe Natural -> IO (Either String BootstrapDraft)
+readDraft registryPort = do
   values <- traverse prompt prompts
   case values of
     [ anchor
@@ -156,6 +156,7 @@ readDraft = do
             , draftHttpNodePort = httpNodePort
             , draftHttpsHostPort = httpsHostPort
             , draftHttpsNodePort = httpsNodePort
+            , draftRegistryHostPort = registryPort
             , draftListenAddress = Text.pack address
             , draftNodePath = Text.pack nodePath
             , draftNodeDigest = Text.pack nodeDigest

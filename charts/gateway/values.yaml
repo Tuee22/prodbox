@@ -2,6 +2,11 @@ global:
   namespace: gateway
   rootChart: gateway
 
+localRoleConfig: ""
+localVaultNamespace: ""
+localObjectNamespace: ""
+localAuthorityNamespace: ""
+
 # Namespaces the gateway chart keeps present before dependent chart stacks
 # run. Secret materialization is Vault-backed in each workload chart; the
 # gateway daemon no longer writes cross-namespace Kubernetes Secrets.
@@ -24,6 +29,7 @@ image:
   # into local RKE2 containerd by `prodbox rke2 ensure`. The gateway role is
   # selected by this chart's container `args:` (`gateway start …`).
   repository: 127.0.0.1:30080/prodbox/prodbox-runtime
+  reference: ""
   tag: latest
   pullPolicy: Always
 

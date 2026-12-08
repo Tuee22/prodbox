@@ -25,6 +25,7 @@ module Prodbox.Control.BrokerDeploy
   , localBrokerStoreBucket
   , runtimeRepository
   , runtimeImageTag
+  , ensureHostRuntimeImage
   ) where
 
 import Control.Concurrent (threadDelay)
@@ -41,6 +42,7 @@ import System.Directory (copyFile, createDirectoryIfMissing, getFileSize)
 import System.Environment (getExecutablePath)
 import System.FilePath (takeFileName, (</>))
 import System.IO (IOMode (ReadMode), withBinaryFile)
+import System.IO.Temp (withTempDirectory)
 import System.Posix.Files (setFileMode)
 
 ubuntuReference :: String
@@ -61,10 +63,29 @@ brokerPort = controlPlaneListenPort
 -- | The local runtime image tag for this binary (the same tag 'deployBroker'
 -- builds and imports).
 runtimeImageTag :: IO String
-runtimeImageTag = do
-  executable <- getExecutablePath
+runtimeImageTag = getExecutablePath >>= runtimeImageTagFor
+
+runtimeImageTagFor :: FilePath -> IO String
+runtimeImageTagFor executable = do
   binary <- withBinaryFile executable ReadMode ByteString.hGetContents
   pure (runtimeRepository ++ ":phase2-" ++ take 12 (ByteString8.unpack (hexSha256 binary)))
+
+-- | A retained scope may have been built with an older executable. Its
+-- recovery can prepare the current image without rewriting the old context.
+ensureHostRuntimeImage :: FilePath -> FilePath -> String -> IO (Either String ())
+ensureHostRuntimeImage socket root tag = do
+  inspected <-
+    run
+      60
+      "/usr/bin/docker"
+      ["--host", "unix://" ++ socket, "image", "inspect", "--format", "{{.Id}}", tag]
+      ByteString.empty
+  case inspected of
+    Right (0, output, _) | not (null (words output)) -> pure (Right ())
+    Right (1, _, failure)
+      | ("No such image: " ++ tag) `isInfixOf` failure ->
+          buildRuntimeImageInScratch socket root tag
+    _ -> pure (Left "the selected Docker daemon's runtime image inventory is unobservable")
 
 -- | Build, import and apply the Broker; report each step. @docker@ runs
 -- Docker commands against the selected socket, @kubectl@ kubectl against the
@@ -79,21 +100,63 @@ deployBroker
   -> (Int -> [String] -> ByteString.ByteString -> IO (Either String (Int, String, String)))
   -> IO [ServiceStep]
 deployBroker socket root node clusterId docker kubectl = do
+  tag <- runtimeImageTag
+  let directory = root </> "service-images"
+  built <- do
+    prepared <- try $ do
+      createDirectoryIfMissing False directory
+      setFileMode directory 0o700
+    case prepared of
+      Left (_ :: IOException) -> pure (Left "could not prepare the selected runtime archive directory")
+      Right () -> buildRuntimeImageInScratch socket directory tag
+  case built of
+    Left failure -> pure [ServiceStep "runtime-image" False failure]
+    Right () -> do
+      let archive = directory </> "prodbox-runtime.tar"
+      saved <- docker 120 ["save", "--output", archive, tag] ByteString.empty
+      case saved of
+        Right (0, _, _) -> do
+          size <- try (getFileSize archive) :: IO (Either IOException Integer)
+          imported <- importImageStep docker "runtime-import" archive tag node
+          let importedSteps =
+                [ ServiceStep
+                    "runtime-image"
+                    True
+                    (tag ++ " built, " ++ either (const "unknown size") (\s -> show (s `div` 1048576) ++ " MiB") size)
+                , imported
+                ]
+          if serviceStepOk imported
+            then do
+              applied <- applyBroker clusterId tag kubectl
+              ready <- waitReady kubectl
+              pure (importedSteps ++ applied ++ [ready])
+            else pure importedSteps
+        _ -> pure [ServiceStep "runtime-image" False "saving the runtime image failed"]
+
+-- The private build inputs are needed only until Docker has accepted or
+-- refused the build. Recovery uses the saved image and operation records.
+buildRuntimeImageInScratch :: FilePath -> FilePath -> String -> IO (Either String ())
+buildRuntimeImageInScratch socket directory tag = do
+  result <-
+    try
+      (withTempDirectory directory "runtime-build-" (\scratch -> buildRuntimeImage socket scratch tag))
+  pure $ case result of
+    Left (_ :: IOException) -> Left "could not prepare or retire the runtime build context in the selected root"
+    Right built -> built
+
+buildRuntimeImage :: FilePath -> FilePath -> String -> IO (Either String ())
+buildRuntimeImage socket directory tag = do
   executable <- getExecutablePath
-  binary <- withBinaryFile executable ReadMode ByteString.hGetContents
-  let digest12 = take 12 (ByteString8.unpack (hexSha256 binary))
-      tag = runtimeRepository ++ ":phase2-" ++ digest12
-      directory = root </> "service-images"
-      context = directory </> "runtime-context"
-  createDirectoryIfMissing False directory
-  setFileMode directory 0o700
+  let context = directory </> "runtime-context"
   createDirectoryIfMissing False context
   setFileMode context 0o700
   libraries <- gpgLibraries
   case libraries of
-    Left reason -> pure [ServiceStep "runtime-image" False reason]
+    Left reason -> pure (Left reason)
     Right paths -> do
-      copyFile executable (context </> "prodbox")
+      let runtimeExecutable = context </> "prodbox"
+      copyFile executable runtimeExecutable
+      setFileMode runtimeExecutable 0o755
       mapM_ (\tool -> copyFile tool (context </> takeFileName tool)) gpgBinaries
       -- The Jobs that reach AWS verify TLS, and the minimal base carries no
       -- trust store, so the host's bundle is copied in like the gpg libraries.
@@ -119,51 +182,25 @@ deployBroker socket root node clusterId docker kubectl = do
       let dockerHome = directory </> "docker-home"
       createDirectoryIfMissing False dockerHome
       setFileMode dockerHome 0o700
-      built <-
-        runWithEnvironment
-          [ ("PATH", "/usr/bin:/bin")
-          , ("HOME", dockerHome)
-          , ("DOCKER_CONFIG", dockerHome)
-          , ("DOCKER_BUILDKIT", "0")
-          ]
-          600
-          "/usr/bin/docker"
-          (["--host", "unix://" ++ socket] ++ ["build", "-q", "-t", tag, context])
-          ByteString.empty
-      case built of
-        Right (0, _, _) -> do
-          let archive = directory </> "prodbox-runtime.tar"
-          saved <- docker 120 ["save", "--output", archive, tag] ByteString.empty
-          case saved of
-            Right (0, _, _) -> do
-              size <- try (getFileSize archive) :: IO (Either IOException Integer)
-              imported <- importImageStep docker "runtime-import" archive tag node
-              if not (serviceStepOk imported)
-                then
-                  pure
-                    [ ServiceStep
-                        "runtime-image"
-                        True
-                        (tag ++ " built, " ++ either (const "unknown size") (\s -> show (s `div` 1048576) ++ " MiB") size)
-                    , imported
-                    ]
-                else do
-                  applied <- applyBroker clusterId tag kubectl
-                  ready <- waitReady kubectl
-                  pure
-                    ( [ ServiceStep
-                          "runtime-image"
-                          True
-                          (tag ++ " built, " ++ either (const "unknown size") (\s -> show (s `div` 1048576) ++ " MiB") size)
-                      , imported
-                      ]
-                        ++ applied
-                        ++ [ready]
-                    )
-            _ -> pure [ServiceStep "runtime-image" False "saving the runtime image failed"]
-        Right (code, _, err) ->
-          pure [ServiceStep "runtime-image" False ("docker build exit " ++ show code ++ ": " ++ take 200 err)]
-        Left failure -> pure [ServiceStep "runtime-image" False failure]
+      copiedTag <- runtimeImageTagFor runtimeExecutable
+      if copiedTag /= tag
+        then pure (Left "the runtime executable changed while preparing its image")
+        else do
+          built <-
+            runWithEnvironment
+              [ ("PATH", "/usr/bin:/bin")
+              , ("HOME", dockerHome)
+              , ("DOCKER_CONFIG", dockerHome)
+              , ("DOCKER_BUILDKIT", "0")
+              ]
+              600
+              "/usr/bin/docker"
+              (["--host", "unix://" ++ socket] ++ ["build", "-q", "-t", tag, context])
+              ByteString.empty
+          pure $ case built of
+            Right (0, _, _) -> Right ()
+            Right (code, _, err) -> Left ("docker build exit " ++ show code ++ ": " ++ take 200 err)
+            Left failure -> Left failure
 
 hostKubectl :: FilePath
 hostKubectl = "/usr/bin/kubectl"

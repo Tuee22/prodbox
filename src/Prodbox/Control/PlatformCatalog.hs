@@ -13,6 +13,8 @@ module Prodbox.Control.PlatformCatalog
   , allPlatformComponents
   , componentName
   , componentNamespace
+  , ComponentImageSource (..)
+  , componentImageInputs
   , componentImageSources
   , componentImages
   , redisManifest
@@ -29,12 +31,19 @@ module Prodbox.Control.PlatformCatalog
   , envoyGatewayChartReference
   , envoyGatewayRelease
   , envoyEdgeManifest
+  , envoyKindEdgeManifest
+  , kindEdgePublishedHost
   , postgresOperatorValues
   , postgresOperatorChartReference
   , postgresClusterManifest
-  , keycloakManifest
   , pulsarManifest
+  , applicationMinioVolumeName
+  , applicationMinioRetainedVolume
+  , applicationVscodeVolumeName
+  , applicationVscodeRetainedVolume
   , governanceManifest
+  , PlatformNamespaceQuota (..)
+  , platformNamespaceQuota
   , redisNetworkPolicyManifest
   , redisAccessLabel
   , retainedStorageClass
@@ -50,19 +59,25 @@ module Prodbox.Control.PlatformCatalog
   , dependencyOrder
   , postgresBackupManifest
   , postgresRestoreManifest
-  , keycloakNetworkPolicyManifest
-  , keycloakAccessLabel
   , registryNetworkPolicyManifest
   ) where
 
 import Data.Aeson (Value, object, (.=))
 import Data.ByteString qualified as ByteString
-import Data.Maybe (mapMaybe)
+import Data.Text qualified as Text
+import Numeric.Natural (Natural)
+import Prodbox.Config.KindPlan (PublicationMapping (..))
 import Prodbox.ContainerImage qualified as ContainerImage
 import Prodbox.Control.PlatformRegistry
   ( platformRegistryNamespace
   )
+import Prodbox.Infra.BootstrapImageArchive
+  ( BootstrapImageComponent (BootstrapMinioClient, BootstrapMinioServer)
+  , bootstrapImageComponentRelease
+  , bootstrapImageRepository
+  )
 import Prodbox.PublicImagePins (publicImagePinFor)
+import Prodbox.Settings.Coordinate (ipLiteralText)
 
 data PlatformComponent
   = PlatformRegistry
@@ -73,6 +88,11 @@ data PlatformComponent
   | PlatformPostgresOperator
   | PlatformKeycloak
   | PlatformPulsar
+  | PlatformMinio
+  | PlatformGateway
+  | PlatformApi
+  | PlatformWebsocket
+  | PlatformVscode
   deriving (Eq, Show, Enum, Bounded)
 
 allPlatformComponents :: [PlatformComponent]
@@ -88,6 +108,11 @@ componentName component = case component of
   PlatformPostgresOperator -> "postgres-operator"
   PlatformKeycloak -> "keycloak"
   PlatformPulsar -> "pulsar"
+  PlatformGateway -> "gateway"
+  PlatformMinio -> "minio"
+  PlatformApi -> "api"
+  PlatformWebsocket -> "websocket"
+  PlatformVscode -> "vscode"
 
 componentNamespace :: PlatformComponent -> String
 componentNamespace component = case component of
@@ -99,45 +124,64 @@ componentNamespace component = case component of
   PlatformPostgresOperator -> "postgres-operator"
   PlatformKeycloak -> "keycloak"
   PlatformPulsar -> "platform-pulsar"
+  PlatformGateway -> "gateway"
+  PlatformMinio -> "platform-minio"
+  PlatformApi -> "api"
+  PlatformWebsocket -> "websocket"
+  PlatformVscode -> "vscode"
 
--- | The primary-source references of the public images a component runs, in the
--- form "Prodbox.PublicImagePins" is keyed by.
-componentImageSources :: PlatformComponent -> [String]
-componentImageSources component = case component of
-  PlatformRegistry -> ["docker.io/library/registry:2"]
-  PlatformRedis -> ["docker.io/library/redis:7.4.2"]
+data ComponentImageSource
+  = PinnedPublicImage !String
+  | ScopedRuntimeImage
+  | SourceBuiltImage !BootstrapImageComponent
+  deriving (Eq, Show)
+
+componentImageInputs :: PlatformComponent -> [ComponentImageSource]
+componentImageInputs component = case component of
+  PlatformRegistry -> pinned ["docker.io/library/registry:2"]
+  PlatformRedis -> pinned ["docker.io/library/redis:7.4.2"]
   PlatformCertManager ->
-    [ "quay.io/jetstack/cert-manager-controller:v1.17.1"
-    , "quay.io/jetstack/cert-manager-webhook:v1.17.1"
-    , "quay.io/jetstack/cert-manager-cainjector:v1.17.1"
-    , "quay.io/jetstack/cert-manager-acmesolver:v1.17.1"
-    , "quay.io/jetstack/cert-manager-startupapicheck:v1.17.1"
-    ]
+    pinned
+      [ "quay.io/jetstack/cert-manager-controller:v1.17.1"
+      , "quay.io/jetstack/cert-manager-webhook:v1.17.1"
+      , "quay.io/jetstack/cert-manager-cainjector:v1.17.1"
+      , "quay.io/jetstack/cert-manager-acmesolver:v1.17.1"
+      , "quay.io/jetstack/cert-manager-startupapicheck:v1.17.1"
+      ]
   PlatformMetalLb ->
-    [ "quay.io/metallb/controller:v0.14.9"
-    , "quay.io/metallb/speaker:v0.14.9"
-    ]
+    pinned ["quay.io/metallb/controller:v0.14.9", "quay.io/metallb/speaker:v0.14.9"]
   PlatformEnvoyGateway ->
-    [ "docker.io/envoyproxy/gateway:v1.7.2"
-    , "docker.io/envoyproxy/envoy:distroless-v1.37.0"
-    ]
+    pinned ["docker.io/envoyproxy/gateway:v1.7.2", "docker.io/envoyproxy/envoy:distroless-v1.37.0"]
   PlatformPostgresOperator ->
-    [ "docker.io/percona/percona-postgresql-operator:2.9.0"
-    , "docker.io/percona/percona-distribution-postgresql:17.9-1"
-    , "docker.io/percona/percona-pgbackrest:2.58.0-1"
-    ]
-  PlatformKeycloak -> ["quay.io/keycloak/keycloak:26.0.0"]
-  PlatformPulsar -> ["docker.io/apachepulsar/pulsar:4.0.2"]
+    pinned
+      [ "docker.io/percona/percona-postgresql-operator:2.9.0"
+      , "docker.io/percona/percona-distribution-postgresql:17.9-1"
+      , "docker.io/percona/percona-pgbackrest:2.58.0-1"
+      ]
+  PlatformKeycloak -> pinned ["quay.io/keycloak/keycloak:26.0.0"]
+  PlatformPulsar -> pinned ["docker.io/apachepulsar/pulsar:4.0.2"]
+  PlatformGateway -> [ScopedRuntimeImage]
+  PlatformMinio -> [SourceBuiltImage BootstrapMinioServer, SourceBuiltImage BootstrapMinioClient]
+  PlatformApi -> [ScopedRuntimeImage]
+  PlatformWebsocket -> [ScopedRuntimeImage]
+  PlatformVscode -> pinned ["ghcr.io/coder/code-server:4.98.2", "docker.io/curlimages/curl:8.11.0"]
+ where
+  pinned = map PinnedPublicImage
+
+-- | The primary-source references keyed by the public image pins.
+componentImageSources :: PlatformComponent -> [String]
+componentImageSources component = [source | PinnedPublicImage source <- componentImageInputs component]
 
 -- | @(pinned source, registry reference)@ for each image a component runs: the
--- reference the workload pulls from the platform registry, from the shared mirror
--- list in "Prodbox.ContainerImage". An image with no mirror entry is dropped, and
--- the unit tests require none to be.
-componentImages :: PlatformComponent -> [(String, String)]
-componentImages component =
-  mapMaybe
-    (\source -> (,) source <$> lookup source ContainerImage.requiredPublicImagePairs)
-    (componentImageSources component)
+-- reference the workload pulls from the platform registry, from the shared
+-- mirror list. The registry itself loads its bootstrap image into the node.
+componentImages :: PlatformComponent -> Either String [(String, String)]
+componentImages PlatformRegistry = Right []
+componentImages component = traverse mirroredImage (componentImageSources component)
+ where
+  mirroredImage source = case lookup source ContainerImage.requiredPublicImagePairs of
+    Nothing -> Left (componentName component ++ " has no registry reference for " ++ source)
+    Just target -> Right (source, target)
 
 -- | Redis for the application projection: one replica, no persistence by design
 -- (the chart it replaces is a cache), TCP probes, and the image the kubelet pulls
@@ -312,39 +356,129 @@ envoyGatewayValues =
 envoyEdgeManifest :: String -> String -> Int -> ByteString.ByteString
 envoyEdgeManifest namespace backendService backendPort =
   ByteString.pack . map (fromIntegral . fromEnum) . unlines $
-    [ "apiVersion: gateway.envoyproxy.io/v1alpha1"
-    , "kind: EnvoyProxy"
-    , "metadata: {name: prodbox-edge, namespace: " ++ ns ++ "}"
-    , "spec:"
-    , "  provider:"
-    , "    type: Kubernetes"
-    , "    kubernetes:"
-    , "      envoyDeployment:"
-    , "        container: {image: " ++ renderImage ContainerImage.harborEnvoyProxyImage ++ "}"
-    , "---"
-    , "apiVersion: gateway.networking.k8s.io/v1"
-    , "kind: GatewayClass"
-    , "metadata: {name: prodbox-edge}"
-    , "spec:"
-    , "  controllerName: gateway.envoyproxy.io/gatewayclass-controller"
-    , "  parametersRef: {group: gateway.envoyproxy.io, kind: EnvoyProxy, name: prodbox-edge, namespace: "
-        ++ ns
-        ++ "}"
-    , "---"
-    , "apiVersion: gateway.networking.k8s.io/v1"
-    , "kind: Gateway"
-    , "metadata: {name: edge, namespace: " ++ namespace ++ "}"
-    , "spec:"
-    , "  gatewayClassName: prodbox-edge"
-    , "  listeners: [{name: http, protocol: HTTP, port: 80, allowedRoutes: {namespaces: {from: Same}}}]"
-    , "---"
-    , "apiVersion: gateway.networking.k8s.io/v1"
-    , "kind: HTTPRoute"
-    , "metadata: {name: edge-route, namespace: " ++ namespace ++ "}"
-    , "spec:"
-    , "  parentRefs: [{name: edge}]"
-    , "  rules: [{backendRefs: [{name: " ++ backendService ++ ", port: " ++ show backendPort ++ "}]}]"
+    envoyProxyManifest []
+      ++ [ "---"
+         , "apiVersion: gateway.networking.k8s.io/v1"
+         , "kind: Gateway"
+         , "metadata: {name: edge, namespace: " ++ namespace ++ "}"
+         , "spec:"
+         , "  gatewayClassName: prodbox-edge"
+         , "  listeners: [{name: http, protocol: HTTP, port: 80, allowedRoutes: {namespaces: {from: Same}}}]"
+         , "---"
+         , "apiVersion: gateway.networking.k8s.io/v1"
+         , "kind: HTTPRoute"
+         , "metadata: {name: edge-route, namespace: " ++ namespace ++ "}"
+         , "spec:"
+         , "  parentRefs: [{name: edge}]"
+         , "  rules: [{backendRefs: [{name: " ++ backendService ++ ", port: " ++ show backendPort ++ "}]}]"
+         ]
+
+-- | The kind node's selected HTTP and HTTPS NodePorts are preserved on the
+-- MetalLB Service created by Envoy Gateway. The certificate is issued inside
+-- the selected scope and is intended for use with explicit local trust.
+envoyKindEdgeManifest :: PublicationMapping -> PublicationMapping -> ByteString.ByteString
+envoyKindEdgeManifest http https =
+  ByteString.pack . map (fromIntegral . fromEnum) . unlines $
+    envoyProxyManifest service
+      ++ [ "---"
+         , "apiVersion: cert-manager.io/v1"
+         , "kind: Issuer"
+         , "metadata: {name: local-edge, namespace: " ++ ns ++ "}"
+         , "spec: {selfSigned: {}}"
+         , "---"
+         , "apiVersion: cert-manager.io/v1"
+         , "kind: Certificate"
+         , "metadata: {name: local-edge-root, namespace: " ++ ns ++ "}"
+         , "spec:"
+         , "  secretName: local-edge-ca-tls"
+         , "  commonName: Prodbox local edge CA"
+         , "  isCA: true"
+         , "  issuerRef: {name: local-edge, kind: Issuer}"
+         , "---"
+         , "apiVersion: cert-manager.io/v1"
+         , "kind: Issuer"
+         , "metadata: {name: local-edge-ca, namespace: " ++ ns ++ "}"
+         , "spec: {ca: {secretName: local-edge-ca-tls}}"
+         , "---"
+         , "apiVersion: cert-manager.io/v1"
+         , "kind: Certificate"
+         , "metadata: {name: local-edge, namespace: " ++ ns ++ "}"
+         , "spec:"
+         , "  secretName: local-edge-tls"
+         , "  commonName: localhost"
+         , "  issuerRef: {name: local-edge-ca, kind: Issuer}"
+         , "  dnsNames: [localhost]"
+         , "  ipAddresses: " ++ show addresses
+         , "---"
+         , "apiVersion: gateway.networking.k8s.io/v1"
+         , "kind: Gateway"
+         , "metadata: {name: edge, namespace: " ++ ns ++ "}"
+         , "spec:"
+         , "  gatewayClassName: prodbox-edge"
+         , "  listeners:"
+         , "  - {name: http, protocol: HTTP, port: 80, allowedRoutes: " ++ routes ++ "}"
+         , "  - name: https"
+         , "    protocol: HTTPS"
+         , "    port: 443"
+         , "    tls: {mode: Terminate, certificateRefs: [{kind: Secret, name: local-edge-tls}]}"
+         , "    allowedRoutes: " ++ routes
+         ]
+ where
+  ns = componentNamespace PlatformEnvoyGateway
+  routes = "{namespaces: {from: Selector, selector: {matchLabels: {prodbox.io/plane: platform}}}}"
+  listen = Text.unpack (ipLiteralText (publicationListenAddress https))
+  addresses = case listen of
+    "127.0.0.1" -> ["127.0.0.1"]
+    "0.0.0.0" -> ["127.0.0.1"]
+    "::" -> ["127.0.0.1", "::1"]
+    _ -> ["127.0.0.1", listen]
+  service =
+    [ "      envoyService:"
+    , "        type: LoadBalancer"
+    , "        patch:"
+    , "          type: StrategicMerge"
+    , "          value:"
+    , "            spec:"
+    , "              ports:"
+    , "              - {port: 80, nodePort: " ++ show (publicationNodePort http) ++ "}"
+    , "              - {port: 443, nodePort: " ++ show (publicationNodePort https) ++ "}"
     ]
+
+-- | HTTPS host and port used by the local browser-facing applications.
+kindEdgePublishedHost :: PublicationMapping -> String
+kindEdgePublishedHost mapping = host ++ ":" ++ show (publicationHostPort mapping)
+ where
+  address = Text.unpack (ipLiteralText (publicationListenAddress mapping))
+  host = case address of
+    "0.0.0.0" -> "127.0.0.1"
+    "::" -> "[::1]"
+    _
+      | ':' `elem` address -> "[" ++ address ++ "]"
+      | otherwise -> address
+
+envoyProxyManifest :: [String] -> [String]
+envoyProxyManifest service =
+  [ "apiVersion: gateway.envoyproxy.io/v1alpha1"
+  , "kind: EnvoyProxy"
+  , "metadata: {name: prodbox-edge, namespace: " ++ ns ++ "}"
+  , "spec:"
+  , "  provider:"
+  , "    type: Kubernetes"
+  , "    kubernetes:"
+  , "      envoyDeployment:"
+  , "        container: {image: " ++ renderImage ContainerImage.harborEnvoyProxyImage ++ "}"
+  ]
+    ++ service
+    ++ [ "---"
+       , "apiVersion: gateway.networking.k8s.io/v1"
+       , "kind: GatewayClass"
+       , "metadata: {name: prodbox-edge}"
+       , "spec:"
+       , "  controllerName: gateway.envoyproxy.io/gatewayclass-controller"
+       , "  parametersRef: {group: gateway.envoyproxy.io, kind: EnvoyProxy, name: prodbox-edge, namespace: "
+           ++ ns
+           ++ "}"
+       ]
  where
   ns = componentNamespace PlatformEnvoyGateway
   renderImage image =
@@ -409,64 +543,6 @@ postgresClusterManifest namespace name storageClass =
       ++ ContainerImage.imageRepository image
       ++ ":"
       ++ ContainerImage.imageTag image
-
--- | Keycloak against a PostgreSQL cluster the Percona operator created: the
--- database coordinates come from the operator's user Secret (@dbSecret@), the
--- bootstrap administrator from @adminSecret@ (keys @username@ and @password@, both
--- supplied by the caller), the image from the platform registry. Runs the
--- optimized production start in HTTP mode behind a proxy; TLS belongs to the edge.
-keycloakManifest :: String -> String -> String -> ByteString.ByteString
-keycloakManifest namespace dbSecret adminSecret =
-  ByteString.pack . map (fromIntegral . fromEnum) . unlines $
-    [ "apiVersion: apps/v1"
-    , "kind: Deployment"
-    , "metadata: {name: keycloak, namespace: " ++ namespace ++ "}"
-    , "spec:"
-    , "  replicas: 1"
-    , "  selector: {matchLabels: {app: keycloak}}"
-    , "  template:"
-    , "    metadata: {labels: {app: keycloak, prodbox.io/plane: platform}}"
-    , "    spec:"
-    , "      containers:"
-    , "      - name: keycloak"
-    , "        image: " ++ image
-    , "        imagePullPolicy: IfNotPresent"
-    , "        args: [start, --http-enabled=true, --hostname-strict=false, --proxy-headers=xforwarded, --health-enabled=true]"
-    , "        env:"
-    , "        - {name: KC_DB, value: postgres}"
-    , "        - {name: KC_DB_URL_HOST, valueFrom: {secretKeyRef: {name: " ++ dbSecret ++ ", key: host}}}"
-    , "        - {name: KC_DB_URL_PORT, valueFrom: {secretKeyRef: {name: " ++ dbSecret ++ ", key: port}}}"
-    , "        - {name: KC_DB_URL_DATABASE, valueFrom: {secretKeyRef: {name: "
-        ++ dbSecret
-        ++ ", key: dbname}}}"
-    , "        - {name: KC_DB_USERNAME, valueFrom: {secretKeyRef: {name: " ++ dbSecret ++ ", key: user}}}"
-    , "        - {name: KC_DB_PASSWORD, valueFrom: {secretKeyRef: {name: "
-        ++ dbSecret
-        ++ ", key: password}}}"
-    , "        - {name: KC_BOOTSTRAP_ADMIN_USERNAME, valueFrom: {secretKeyRef: {name: "
-        ++ adminSecret
-        ++ ", key: username}}}"
-    , "        - {name: KC_BOOTSTRAP_ADMIN_PASSWORD, valueFrom: {secretKeyRef: {name: "
-        ++ adminSecret
-        ++ ", key: password}}}"
-    , "        ports: [{name: http, containerPort: 8080}, {name: management, containerPort: 9000}]"
-    , "        readinessProbe: {httpGet: {path: /health/ready, port: management}, initialDelaySeconds: 20, periodSeconds: 5}"
-    , "        resources: {requests: {cpu: 250m, memory: 768Mi}, limits: {memory: 1536Mi}}"
-    , "---"
-    , "apiVersion: v1"
-    , "kind: Service"
-    , "metadata: {name: keycloak, namespace: " ++ namespace ++ "}"
-    , "spec:"
-    , "  selector: {app: keycloak}"
-    , "  ports: [{name: http, port: 8080, targetPort: http}]"
-    ]
- where
-  image =
-    ContainerImage.imageRegistry ContainerImage.harborKeycloakImage
-      ++ "/"
-      ++ ContainerImage.imageRepository ContainerImage.harborKeycloakImage
-      ++ ":"
-      ++ ContainerImage.imageTag ContainerImage.harborKeycloakImage
 
 -- | Pulsar as three workloads so that a restart is survivable: ZooKeeper
 -- (metadata), one bookie that identifies itself by host name, and the broker. The
@@ -600,6 +676,16 @@ pulsarManifest namespace storageClass =
       ++ ":"
       ++ ContainerImage.imageTag ContainerImage.harborPulsarImage
 
+data PlatformNamespaceQuota = PlatformNamespaceQuota
+  { quotaPods :: !Natural
+  , quotaCpuRequestsMilli :: !Natural
+  , quotaMemoryRequestsMiB :: !Natural
+  , quotaMemoryLimitsMiB :: !Natural
+  }
+
+platformNamespaceQuota :: PlatformNamespaceQuota
+platformNamespaceQuota = PlatformNamespaceQuota 12 4000 4096 8192
+
 -- | Resource governance for a component namespace: a quota bounding the sum of
 -- requests and limits and the Pod count, and a LimitRange giving every container
 -- a default request and limit so nothing runs unbounded.
@@ -609,7 +695,15 @@ governanceManifest namespace =
     [ "apiVersion: v1"
     , "kind: ResourceQuota"
     , "metadata: {name: platform-quota, namespace: " ++ namespace ++ "}"
-    , "spec: {hard: {pods: \"12\", requests.cpu: \"4\", requests.memory: 4Gi, limits.memory: 8Gi}}"
+    , "spec: {hard: {pods: \""
+        ++ show (quotaPods platformNamespaceQuota)
+        ++ "\", requests.cpu: "
+        ++ show (quotaCpuRequestsMilli platformNamespaceQuota)
+        ++ "m, requests.memory: "
+        ++ show (quotaMemoryRequestsMiB platformNamespaceQuota)
+        ++ "Mi, limits.memory: "
+        ++ show (quotaMemoryLimitsMiB platformNamespaceQuota)
+        ++ "Mi}}"
     , "---"
     , "apiVersion: v1"
     , "kind: LimitRange"
@@ -625,9 +719,9 @@ governanceManifest namespace =
 redisAccessLabel :: String
 redisAccessLabel = "prodbox.io/redis-access"
 
--- | Redis accepts connections only from Pods in namespaces carrying
--- 'redisAccessLabel' set to @true@, only on its port, and opens no connections
--- itself. Everything else, including other Pods in its own namespace, is denied.
+-- | The selected websocket workload and explicitly labelled client
+-- namespaces can reach the cache on its service port. Redis opens no
+-- outbound connections.
 redisNetworkPolicyManifest :: ByteString.ByteString
 redisNetworkPolicyManifest =
   ByteString.pack . map (fromIntegral . fromEnum) . unlines $
@@ -638,7 +732,12 @@ redisNetworkPolicyManifest =
     , "  podSelector: {matchLabels: {app: redis}}"
     , "  policyTypes: [Ingress, Egress]"
     , "  ingress:"
-    , "  - from: [{namespaceSelector: {matchLabels: {" ++ redisAccessLabel ++ ": \"true\"}}}]"
+    , "  - from:"
+    , "    - namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: "
+        ++ componentNamespace PlatformWebsocket
+        ++ "}}"
+    , "      podSelector: {matchLabels: {app.kubernetes.io/name: websocket, app.kubernetes.io/instance: websocket}}"
+    , "    - namespaceSelector: {matchLabels: {" ++ redisAccessLabel ++ ": \"true\"}}"
     , "    ports: [{protocol: TCP, port: 6379}]"
     , "  egress: []"
     ]
@@ -647,6 +746,48 @@ redisNetworkPolicyManifest =
 -- outlive the node.
 retainedStorageClass :: String
 retainedStorageClass = "prodbox-retained"
+
+applicationMinioVolumeName :: String
+applicationMinioVolumeName = "application-minio-data"
+
+applicationMinioRetainedVolume :: String -> ByteString.ByteString
+applicationMinioRetainedVolume size =
+  applicationRetainedVolume
+    PlatformMinio
+    applicationMinioVolumeName
+    "data-minio-0"
+    "application-minio"
+    size
+
+applicationVscodeRetainedVolume :: String -> ByteString.ByteString
+applicationVscodeRetainedVolume size =
+  applicationRetainedVolume PlatformVscode applicationVscodeVolumeName "data-vscode-0" "vscode" size
+
+applicationVscodeVolumeName :: String
+applicationVscodeVolumeName = "application-vscode-data"
+
+applicationRetainedVolume
+  :: PlatformComponent -> String -> String -> String -> String -> ByteString.ByteString
+applicationRetainedVolume component volume claim directory size =
+  ByteString.pack . map (fromIntegral . fromEnum) . unlines $
+    [ "apiVersion: storage.k8s.io/v1"
+    , "kind: StorageClass"
+    , "metadata: {name: " ++ retainedStorageClass ++ "}"
+    , "provisioner: kubernetes.io/no-provisioner"
+    , "reclaimPolicy: Retain"
+    , "volumeBindingMode: WaitForFirstConsumer"
+    , "---"
+    , "apiVersion: v1"
+    , "kind: PersistentVolume"
+    , "metadata: {name: " ++ volume ++ "}"
+    , "spec:"
+    , "  capacity: {storage: " ++ size ++ "}"
+    , "  accessModes: [ReadWriteOnce]"
+    , "  persistentVolumeReclaimPolicy: Retain"
+    , "  storageClassName: " ++ retainedStorageClass
+    , "  claimRef: {namespace: " ++ componentNamespace component ++ ", name: " ++ claim ++ "}"
+    , "  hostPath: {path: /var/lib/prodbox/" ++ directory ++ ", type: DirectoryOrCreate}"
+    ]
 
 -- | Static retained volumes for Pulsar's three StatefulSets: a no-provisioner
 -- StorageClass and one hostPath PersistentVolume per claim
@@ -835,20 +976,23 @@ pulsarNetworkPolicyManifest namespace =
       ++ egress
       ++ ["---"]
 
--- | The catalog as text for @admin services list@: one block per component with its
--- namespace and each pinned public image as @source@digest@. An image with no pin
--- is shown as unpinned, never omitted.
+-- | One block per component with its namespace and its image inputs.
 renderServiceCatalog :: String
 renderServiceCatalog =
   unlines $
-    "Platform components of this build (name, namespace, pinned images):"
+    "Platform components of this build (name, namespace, image inputs):"
       : concatMap block allPlatformComponents
  where
   block component =
     (componentName component ++ "  namespace " ++ componentNamespace component)
-      : [ "  " ++ source ++ maybe "  (unpinned)" ("@" ++) (publicImagePinFor source)
-        | source <- componentImageSources component
-        ]
+      : map imageDescription (componentImageInputs component)
+  imageDescription (PinnedPublicImage source) =
+    "  " ++ source ++ maybe "  (unpinned)" ("@" ++) (publicImagePinFor source)
+  imageDescription ScopedRuntimeImage = "  Prodbox runtime image built for the selected deployment"
+  imageDescription (SourceBuiltImage component) =
+    "  "
+      ++ Text.unpack
+        (bootstrapImageRepository component <> " built from " <> bootstrapImageComponentRelease component)
 
 -- | The component with exactly this catalog name.
 lookupComponent :: String -> Maybe PlatformComponent
@@ -865,10 +1009,15 @@ componentDependencies component = case component of
   PlatformRedis -> [PlatformRegistry]
   PlatformCertManager -> [PlatformRegistry]
   PlatformMetalLb -> [PlatformRegistry]
-  PlatformEnvoyGateway -> [PlatformRegistry, PlatformMetalLb]
+  PlatformEnvoyGateway -> [PlatformRegistry, PlatformCertManager, PlatformMetalLb]
   PlatformPostgresOperator -> [PlatformRegistry]
-  PlatformKeycloak -> [PlatformRegistry, PlatformPostgresOperator]
+  PlatformKeycloak -> [PlatformRegistry, PlatformPostgresOperator, PlatformEnvoyGateway]
   PlatformPulsar -> [PlatformRegistry]
+  PlatformGateway -> [PlatformRegistry, PlatformCertManager]
+  PlatformMinio -> [PlatformRegistry]
+  PlatformApi -> [PlatformRegistry, PlatformEnvoyGateway, PlatformKeycloak]
+  PlatformWebsocket -> [PlatformRegistry, PlatformEnvoyGateway, PlatformKeycloak, PlatformRedis]
+  PlatformVscode -> [PlatformRegistry, PlatformEnvoyGateway, PlatformKeycloak]
 
 -- | The given components, each after everything it depends on, in a stable order
 -- (catalog order among components that do not depend on each other). Components
@@ -908,55 +1057,6 @@ postgresRestoreManifest namespace cluster name =
     , "metadata: {name: " ++ name ++ ", namespace: " ++ namespace ++ "}"
     , "spec: {pgCluster: " ++ cluster ++ ", repoName: repo1, options: [\"--type=immediate\"]}"
     ]
-
--- | The namespace label that grants a namespace's Pods access to Keycloak.
-keycloakAccessLabel :: String
-keycloakAccessLabel = "prodbox.io/keycloak-access"
-
--- | Isolation for the Keycloak namespace, which also holds its PostgreSQL cluster:
--- everything denied in both directions, then Keycloak accepts namespaces labelled
--- 'keycloakAccessLabel' on its HTTP port and may reach only the namespace's own
--- Pods and DNS; the cluster's Pods talk to each other and to the PostgreSQL
--- operator's namespace, and may reach DNS and the Kubernetes API (ports 443 and
--- 6443, the API server's address being node-specific). Nothing else leaves.
-keycloakNetworkPolicyManifest :: ByteString.ByteString
-keycloakNetworkPolicyManifest =
-  ByteString.pack . map (fromIntegral . fromEnum) . unlines . concat $
-    [ policy "keycloak-default-deny" "{}" [] []
-    , policy
-        "keycloak-server"
-        "{matchLabels: {app: keycloak}}"
-        [ "  - from: [{namespaceSelector: {matchLabels: {" ++ keycloakAccessLabel ++ ": \"true\"}}}]"
-        , "    ports: [{protocol: TCP, port: 8080}]"
-        ]
-        [dns, "  - to: [{podSelector: {}}]"]
-    , policy
-        "keycloak-postgres"
-        "{matchLabels: {postgres-operator.crunchydata.com/cluster: kc}}"
-        [ "  - from: [{podSelector: {}}, {namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: postgres-operator}}}]"
-        ]
-        [ dns
-        , "  - to: [{podSelector: {}}]"
-        , "  - ports: [{protocol: TCP, port: 443}, {protocol: TCP, port: 6443}]"
-        ]
-    ]
- where
-  ns = componentNamespace PlatformKeycloak
-  dns = "  - ports: [{protocol: UDP, port: 53}, {protocol: TCP, port: 53}]"
-  policy :: String -> String -> [String] -> [String] -> [String]
-  policy name selector ingress egress =
-    [ "apiVersion: networking.k8s.io/v1"
-    , "kind: NetworkPolicy"
-    , "metadata: {name: " ++ name ++ ", namespace: " ++ ns ++ "}"
-    , "spec:"
-    , "  podSelector: " ++ selector
-    , "  policyTypes: [Ingress, Egress]"
-    , "  ingress:" ++ (if null ingress then " []" else "")
-    ]
-      ++ ingress
-      ++ ["  egress:" ++ (if null egress then " []" else "")]
-      ++ egress
-      ++ ["---"]
 
 -- | The registry accepts connections only on its own port and opens none. Its
 -- clients are the host (through the node port, whose traffic arrives from the node

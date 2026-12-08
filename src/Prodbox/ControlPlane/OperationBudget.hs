@@ -68,9 +68,7 @@ sessionMinimumSeconds = 900
 sessionGraceSeconds :: Natural
 sessionGraceSeconds = 300
 
--- | The role's @MaxSessionDuration@ as this repository declares it: the AWS
--- default. Until the role is converged to a value prodbox owns, requests are
--- clamped here.
+-- | The maximum written and read back by the Lifecycle-provider IAM program.
 declaredRoleMaximumSeconds :: Natural
 declaredRoleMaximumSeconds = 3600
 

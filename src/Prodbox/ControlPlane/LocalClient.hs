@@ -38,6 +38,7 @@ module Prodbox.ControlPlane.LocalClient
   , requestOperationLifecycleAuthorityBootstrapRegistry
   , verifyOperationLifecycleAuthorityChannelBeforeEffect
   , withLocalLifecycleAuthorityProviderAuthenticatedTransport
+  , withLocalLifecycleAuthorityProviderAuthenticatedTransportAt
   , withLocalLifecycleAuthorityRetainedDeliveryAuthenticatedTransport
   , withLocalLifecycleAuthorityTlsWorkflowAuthenticatedTransport
   , lifecycleAuthorityHttpConfig
@@ -609,6 +610,18 @@ withLocalLifecycleAuthorityProviderAuthenticatedTransport
 withLocalLifecycleAuthorityProviderAuthenticatedTransport bounds providers action =
   withLocalLifecycleAuthorityClientUsing
     lifecycleAuthorityProviderClient
+    (action . mkAuthenticatedClientTransport bounds providers)
+
+withLocalLifecycleAuthorityProviderAuthenticatedTransportAt
+  :: [(String, String)]
+  -> AuthenticatedTransportBounds
+  -> AuthenticatedClientProviders IO
+  -> (AuthenticatedClientTransport 'LifecycleAuthorityRuntime -> IO value)
+  -> IO (Either LocalLifecycleAuthorityError value)
+withLocalLifecycleAuthorityProviderAuthenticatedTransportAt environment bounds providers action =
+  withLocalLifecycleAuthorityClientAtEnvironment
+    lifecycleAuthorityProviderClient
+    environment
     (action . mkAuthenticatedClientTransport bounds providers)
 
 -- | Open the same exact Authority endpoint with only the response budget of

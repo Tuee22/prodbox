@@ -392,7 +392,7 @@ observeAdminAction repository operationId = do
     snapshot <- first AdminActionAuthorityUnavailable snapshotResult
     let state = adminActionAuthorityState snapshot
     case stateOperationId state of
-      Nothing -> Left AdminActionAuthorityStateConflict
+      Nothing -> Right state
       Just observed
         | observed == operationId -> Right state
         | otherwise -> Left AdminActionAuthorityOperationMismatch

@@ -1062,6 +1062,69 @@ catalog =
       (reviewedAssertion M06RetirementUnverified)
       []
       MutationKilled
+  , Case
+      "M06d"
+      (Reviewed M06BackupWriterActive)
+      (reviewedTestPath M06BackupWriterActive)
+      (reviewedAssertion M06BackupWriterActive)
+      []
+      MutationKilled
+  , Case
+      "M07a"
+      (Reviewed M07DeleteSkipped)
+      (reviewedTestPath M07DeleteSkipped)
+      (reviewedAssertion M07DeleteSkipped)
+      []
+      MutationKilled
+  , Case
+      "M07b"
+      (Reviewed M07ReadBackSkipped)
+      (reviewedTestPath M07ReadBackSkipped)
+      (reviewedAssertion M07ReadBackSkipped)
+      []
+      MutationKilled
+  , Case
+      "M07c"
+      (Reviewed M07CustodyRetiredEarly)
+      (reviewedTestPath M07CustodyRetiredEarly)
+      (reviewedAssertion M07CustodyRetiredEarly)
+      []
+      MutationKilled
+  , Case
+      "M08a"
+      (Reviewed M08ResidueAsAbsent)
+      (reviewedTestPath M08ResidueAsAbsent)
+      (reviewedAssertion M08ResidueAsAbsent)
+      []
+      MutationKilled
+  , Case
+      "M08b"
+      (Reviewed M08UnansweredAsAbsent)
+      (reviewedTestPath M08UnansweredAsAbsent)
+      (reviewedAssertion M08UnansweredAsAbsent)
+      []
+      MutationKilled
+  , Case
+      "M09a"
+      (Reviewed M09LostPostgresBinding)
+      (reviewedTestPath M09LostPostgresBinding)
+      (reviewedAssertion M09LostPostgresBinding)
+      []
+      MutationKilled
+  , Case
+      "M09b"
+      (Reviewed M09RetainRemovedSelection)
+      (reviewedTestPath M09RetainRemovedSelection)
+      (reviewedAssertion M09RetainRemovedSelection)
+      []
+      MutationKilled
+  , Case
+      "M09c"
+      (Reviewed M09SkipComponentDependencies)
+      (reviewedTestPath M09SkipComponentDependencies)
+      (reviewedAssertion M09SkipComponentDependencies)
+      []
+      MutationKilled
   , -- Calibration: a compiled change the designated test cannot see survives.
     Case
       "calibration-survivor"
@@ -1167,10 +1230,28 @@ phaseFourCatalog = filter phaseFourCase catalog
  where
   phaseFourCase mutationCase = case casePatch mutationCase of
     Calibration {} -> False
-    Reviewed mutation -> mutation `elem` [M06IntentOmitted, M06RetireBeforeDependants, M06RetirementUnverified]
+    Reviewed mutation ->
+      mutation
+        `elem` [M06IntentOmitted, M06RetireBeforeDependants, M06RetirementUnverified, M06BackupWriterActive]
+
+phaseFiveCatalog :: [Case]
+phaseFiveCatalog =
+  filter
+    ((`elem` ["M07a", "M07b", "M07c", "M08a", "M08b"]) . caseName)
+    catalog
+
+phaseSixCatalog :: [Case]
+phaseSixCatalog =
+  filter ((`elem` ["M09a", "M09b", "M09c"]) . caseName) catalog
 
 runnableCatalog :: [Case]
-runnableCatalog = phaseOneCatalog ++ phaseTwoCatalog ++ phaseThreeCatalog ++ phaseFourCatalog
+runnableCatalog =
+  phaseOneCatalog
+    ++ phaseTwoCatalog
+    ++ phaseThreeCatalog
+    ++ phaseFourCatalog
+    ++ phaseFiveCatalog
+    ++ phaseSixCatalog
 
 limits :: Int -> BoundedSubprocessLimits
 limits seconds = BoundedSubprocessLimits 1 (1024 * 1024) (256 * 1024) (seconds * 1000000)
@@ -2145,6 +2226,10 @@ runMutationCatalog selected = case selected of
   Just "phase-02" -> runMutationCases phaseTwoCatalog
   Just "phase-03" -> runMutationCases phaseThreeCatalog
   Just "phase-04" -> runMutationCases phaseFourCatalog
+  Just "phase-05" ->
+    runMutationCases
+      (phaseFiveCatalog ++ filter ((`elem` ["M01", "M01-authority-fence"]) . caseName) phaseOneCatalog)
+  Just "phase-06" -> runMutationCases phaseSixCatalog
   Just name -> case find ((== name) . caseName) runnableCatalog of
     Just mutationCase -> runMutationCases [mutationCase]
     Nothing -> writeOutputLine "Unknown active mutation case." >> pure (ExitFailure 2)

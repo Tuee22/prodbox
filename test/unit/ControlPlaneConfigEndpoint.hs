@@ -19,7 +19,13 @@ import Data.IORef
   )
 import Data.Text (Text)
 import Data.Text qualified as Text
+import Data.Text.Encoding qualified as TextEncoding
 import Data.Word (Word8)
+import Prodbox.Aws.SigV4 (hexSha256)
+import Prodbox.ControlPlane.AdmissionJournalMirror
+  ( observeLocalConfigCiphertext
+  , retainLocalConfigCiphertext
+  )
 import Prodbox.ControlPlane.AuthenticatedRoleInterpreter
   ( AuthenticatedRolePlainResponseObservation (..)
   , allAuthenticatedRolePlainResponseCauses
@@ -28,6 +34,7 @@ import Prodbox.ControlPlane.AuthenticatedRoleInterpreter
 import Prodbox.ControlPlane.AuthorityAdmissionEndpoint
   ( AuthorityAdmissionRepository (..)
   , AuthorityAdmissionSnapshot (..)
+  , AuthorityOperationSubmitPayload (..)
   )
 import Prodbox.ControlPlane.AuthorityBackupEndpoint
   ( AuthorityBackupBlobObservation
@@ -45,18 +52,39 @@ import Prodbox.ControlPlane.ConfigBackupClient
   , decodeConfigBackupResponse
   )
 import Prodbox.ControlPlane.ConfigEndpoint
+import Prodbox.ControlPlane.Coordinate (mkAuthorityScope)
+import Prodbox.ControlPlane.LocalPlatformOperationEndpoint (serveLocalPlatformOperation)
+import Prodbox.ControlPlane.LocalPlatformOperationProtocol
+  ( LocalPlatformOperationRequest (..)
+  , LocalPlatformOperationResponse (..)
+  )
 import Prodbox.Http.ReplyStatus (ReplyStatus (..), replyStatusCode)
 import Prodbox.Lifecycle.Authority.Admission
   ( AuthorityAdmissionAggregate
   , AuthorityAdmissionCommand (..)
   , AuthoritySubmissionGateRefusal (..)
+  , LocalPlatformAdmissionDecision (..)
+  , LocalPlatformSettlementDecision (..)
+  , activeAuthorityEpoch
   , authorityAggregateConfig
+  , authorityAggregateSubmissionLedger
   , initialCleanInstallAuthority
+  , initialCleanInstallAuthorityWithRegisteredClients
   , stepAuthorityAdmission
+  , stepLocalPlatformAdmission
+  , stepLocalPlatformSettlement
   )
 import Prodbox.Lifecycle.Authority.BackupRepair
   ( BackupHealth (BackupTemporarilyUnavailable)
   , BackupRepairCommand (AssessBackupHealth)
+  )
+import Prodbox.Lifecycle.Authority.ClientRegistry
+  ( clientPrincipalForCaller
+  , mkClientSubmissionKey
+  , mkRegisteredClientGeneration
+  , mkRegisteredClientSlot
+  , mkRegisteredClientSpec
+  , mkRegisteredClientTable
   )
 import Prodbox.Lifecycle.Authority.Config
   ( ConfigDigest (..)
@@ -72,7 +100,14 @@ import Prodbox.Lifecycle.Authority.Genesis
   , GenesisPlan (..)
   , TargetAgentGenerationReceipt (..)
   )
+import Prodbox.Lifecycle.Authority.LocalPlatformOperation
+  ( LocalPlatformReadBack (..)
+  , LocalPlatformRequest (..)
+  )
 import Prodbox.Runtime.Role (RuntimeRole (GatewayRuntime))
+import System.FilePath ((</>))
+import System.IO.Temp (withSystemTempDirectory)
+import System.Posix.Files (setFileMode)
 import TestSupport
 
 decodeConfigProjectionScope
@@ -218,6 +253,113 @@ controlPlaneConfigEndpointSuite =
       readIORef (fixtureCasCalls fixture) `shouldReturn` casBeforeReplay
       readIORef (fixtureReplicationCalls fixture) `shouldReturn` replicationsBeforeReplay
 
+    it "retains one local operation and freezes the exact configuration until it settles" $ do
+      let caller = CallerOperatorCli
+          generation = mustRight (mkRegisteredClientGeneration 1)
+          slot = mustRight (mkRegisteredClientSlot 1)
+          client = mustRight (mkRegisteredClientSpec (clientPrincipalForCaller caller) slot generation 8)
+          clients = mustRight (mkRegisteredClientTable 1 [client])
+          scope = mustRight (mkAuthorityScope "prodbox-t-local")
+          base = mustRight (initialCleanInstallAuthorityWithRegisteredClients 4 8 clients)
+          schema = ConfigSchemaVersion 2
+      fixture <- newConfigFixture base
+      seed <-
+        proposeAuthorityConfig
+          (fixtureRepository fixture)
+          (seedRequest configV1) {configProposeSchema = schema}
+      identity <- seededIdentity seed
+      (revision, seeded) <- readIORef (fixtureAggregate fixture)
+      let request =
+            LocalPlatformRequest
+              { localPlatformAuthority = "prodbox-t-local"
+              , localPlatformRootGeneration = Text.replicate 32 "a"
+              , localPlatformNodeId = Text.replicate 64 "b"
+              , localPlatformAuthoredDigest = Text.replicate 64 "c"
+              , localPlatformConfigGeneration = inForceGeneration identity
+              , localPlatformConfigDigest = inForceDigest identity
+              }
+          observation =
+            LocalPlatformReadBack
+              (localPlatformNodeId request)
+              (localPlatformAuthoredDigest request)
+              (Text.replicate 64 "d")
+          firstKey = mustRight (mkClientSubmissionKey "local-platform-request")
+          nextKey = mustRight (mkClientSubmissionKey "local-platform-replay")
+          admit = stepLocalPlatformAdmission scope caller generation
+          (decision, pending) = mustRight (admit 0 firstKey request seeded)
+          submit =
+            serveLocalPlatformOperation
+              "prodbox-t-local"
+              (admissionRepository fixture)
+              (verifiedCallerSlotFixture caller 1)
+          firstRequest = LocalPlatformOperationAdmit 0 "local-platform-request" request
+      operation <- case decision of
+        LocalPlatformAdmitted admitted -> pure admitted
+        other -> fail ("expected local admission, got " ++ show other)
+      submit LocalPlatformOperationObserve `shouldReturn` LocalPlatformOperationObserved 0
+      writeIORef (fixtureCasBehavior fixture) CasReject
+      first <- submit firstRequest
+      first
+        `shouldBe` LocalPlatformOperationUnobservable "local platform journal update was not confirmed"
+      readIORef (fixtureAggregate fixture) `shouldReturn` (revision, seeded)
+      writeIORef (fixtureCasBehavior fixture) CasApplyThenLoseResponse
+      submit firstRequest `shouldReturn` LocalPlatformOperationReady operation
+      readIORef (fixtureAggregate fixture) `shouldReturn` (revision + 1, pending)
+      submit LocalPlatformOperationObserve `shouldReturn` LocalPlatformOperationObserved 1
+      submit (LocalPlatformOperationAdmit 1 "local-platform-replay" request)
+        `shouldReturn` LocalPlatformOperationReady operation
+      deserialiseOrFail (serialise pending) `shouldBe` Right pending
+      admit 1 nextKey request pending `shouldBe` Right (LocalPlatformResume operation, pending)
+      admit 1 nextKey request {localPlatformNodeId = Text.replicate 64 "e"} pending
+        `shouldBe` Right (LocalPlatformAdmissionBusy operation, pending)
+      let update = (updateRequest 1 configV2) {configProposeSchema = schema}
+          settle = stepLocalPlatformSettlement scope caller generation operation
+      proposeAuthorityConfig (fixtureRepository fixture) update
+        `shouldReturn` ConfigProposalLocalOperationPending operation
+      readIORef (fixtureReplicationCalls fixture) `shouldReturn` 1
+      settle observation {observedLocalPlatformNodeId = Text.replicate 64 "e"} pending
+        `shouldBe` Right (LocalPlatformSettlementRefused, pending)
+      let (settledDecision, settled) = mustRight (settle observation pending)
+      settledDecision `shouldBe` LocalPlatformSettlementRecorded
+      settle observation settled `shouldBe` Right (LocalPlatformSettlementAlreadyRecorded, settled)
+      submit (LocalPlatformOperationSettle operation observation)
+        `shouldReturn` LocalPlatformOperationRecorded operation
+      readIORef (fixtureAggregate fixture) `shouldReturn` (revision + 2, settled)
+      submit firstRequest `shouldReturn` LocalPlatformOperationRecorded operation
+      activeAuthorityEpoch settled `shouldBe` Left AuthorityGenesisFrozen
+      authorityAggregateSubmissionLedger settled `shouldBe` authorityAggregateSubmissionLedger base
+      advanced <- proposeAuthorityConfig (fixtureRepository fixture) update >>= advancedIdentity
+      inForceGeneration advanced `shouldBe` ConfigGeneration 2
+      (_, newest) <- readIORef (fixtureAggregate fixture)
+      let requestV2 =
+            request
+              { localPlatformConfigGeneration = inForceGeneration advanced
+              , localPlatformConfigDigest = inForceDigest advanced
+              }
+      admit 0 nextKey requestV2 newest `shouldBe` Right (LocalPlatformAdmissionRefused, newest)
+
+    it "confirms local config ciphertext in protected journal custody" $
+      withSystemTempDirectory "prodbox-local-config-custody" $ \custody -> do
+        setFileMode custody 0o700
+        let ciphertext = "fixture ciphertext"
+            digest = TextEncoding.decodeUtf8 (hexSha256 ciphertext)
+            reference = ConfigReference digest
+        observeLocalConfigCiphertext custody reference `shouldReturn` Right Nothing
+        retainLocalConfigCiphertext custody reference "wrong bytes"
+          `shouldReturn` Left "invalid local config ciphertext"
+        retainLocalConfigCiphertext custody reference ciphertext `shouldReturn` Right ()
+        retainLocalConfigCiphertext custody reference ciphertext `shouldReturn` Right ()
+        observeLocalConfigCiphertext custody reference `shouldReturn` Right (Just ciphertext)
+        ByteString8.writeFile (custody </> ("config-" ++ Text.unpack digest ++ ".ciphertext")) "wrong bytes"
+        observeLocalConfigCiphertext custody reference
+          `shouldReturn` Left "local config ciphertext commitment mismatch"
+
+    it "keeps the existing Authority submission envelope wire tag" $ do
+      let previous = LazyByteString.pack [131, 0, 97, 107, 97, 100]
+          submission = AuthorityOperationSubmitPayload "k" "d"
+      serialise submission `shouldBe` previous
+      deserialiseOrFail previous `shouldBe` Right submission
+
     it "returns the authoritative current projection after a lost aggregate CAS" $ do
       fixture <- seededFixture
       writeIORef (fixtureCasBehavior fixture) CasReject
@@ -334,11 +476,12 @@ controlPlaneConfigEndpointSuite =
       oversized `shouldBe` ConfigProposalInvalid "config proposal exceeds the compiled bound"
       let nonCanonicalCompiler =
             configCompiler
-              { compileCanonicalConfig = \_ -> pure (Right configV1)
+              { compileCanonicalConfig = \_ _ -> pure (Right configV1)
               }
           repository =
             aggregateConfigAuthorityRepository
               (admissionRepository fixture)
+              (blobStore fixture)
               (blobStore fixture)
               nonCanonicalCompiler
       nonCanonical <- proposeAuthorityConfig repository (seedRequest "not-canonical")
@@ -367,6 +510,7 @@ newConfigFixture aggregate = do
           { fixtureRepository =
               aggregateConfigAuthorityRepository
                 repository
+                store
                 store
                 configCompiler
           , fixtureAggregate = aggregateRef
@@ -438,7 +582,7 @@ blobStore fixture =
 configCompiler :: ConfigPayloadCompiler IO
 configCompiler =
   ConfigPayloadCompiler
-    { compileCanonicalConfig = pure . Right
+    { compileCanonicalConfig = \_ -> pure . Right
     , compileConfigProjection = \scope bytes ->
         pure (Right (projected scope bytes))
     }
@@ -495,10 +639,13 @@ frozenAuthority :: AuthorityAdmissionAggregate
 frozenAuthority = mustRight (initialCleanInstallAuthority 4 8)
 
 openedAuthority :: AuthorityAdmissionAggregate
-openedAuthority =
+openedAuthority = openConfigAuthority frozenAuthority
+
+openConfigAuthority :: AuthorityAdmissionAggregate -> AuthorityAdmissionAggregate
+openConfigAuthority initial =
   foldl
     (\aggregate command -> snd (stepAuthorityAdmission aggregate command))
-    frozenAuthority
+    initial
     [ ApplyAuthorityGenesis
         (BeginGenesisEstablishment (GenesisPlan "config-genesis" "backup/config"))
     , ApplyAuthorityGenesis

@@ -7,8 +7,7 @@
 -- signed payload is deterministic; responses decode order-independently via
 -- @aeson@.
 --
--- Downstream (NOTE, not 1.62 work): replaces @Aws.hs@'s @ensureServiceQuota@ CLI
--- site.
+-- The scoped Admin Action uses this protocol for quota requests and status.
 module Prodbox.Aws.Native.ServiceQuotas
   ( QuotaIncreaseRequest (..)
   , RequestStatus (..)
@@ -17,6 +16,10 @@ module Prodbox.Aws.Native.ServiceQuotas
   , ServiceQuotaValue (..)
   , ServiceQuotasClient (..)
   , newServiceQuotasClient
+  , getServiceQuotaWithDefault
+  , storageCanaryQuotaService
+  , storageCanaryQuotaCode
+  , storageCanaryQuotaRegion
   , serviceQuotasEndpoint
   , serviceQuotasScope
   , quotaTarget
@@ -47,10 +50,11 @@ import Prodbox.Aws.CredentialHandle
   , toSigV4Credentials
   )
 import Prodbox.Aws.Native.Wire
-  ( AwsClientError (AwsResponseParseFailure)
+  ( AwsClientError (AwsResponseParseFailure, AwsServiceError)
   , AwsEndpoint (AwsEndpoint)
   , AwsErrorFormat (JsonErrorFormat)
   , AwsScope (AwsScope)
+  , AwsServiceFault (awsFaultCode)
   , AwsTimestamp
   , Idempotency (Idempotent, Mutating)
   , NativeAwsSender
@@ -58,6 +62,7 @@ import Prodbox.Aws.Native.Wire
   , buildSignedRequest
   , performAwsRequest
   )
+import Prodbox.Aws.Region (awsS3BucketQuotaManagementRegion)
 
 data QuotaIncreaseRequest = QuotaIncreaseRequest
   { quotaReqServiceCode :: !Text
@@ -65,6 +70,13 @@ data QuotaIncreaseRequest = QuotaIncreaseRequest
   , quotaReqDesiredValue :: !Double
   }
   deriving (Eq, Show)
+
+-- The account quota for commercial S3 general-purpose buckets is managed
+-- in us-east-1, regardless of the selected bucket's deployment region.
+storageCanaryQuotaService, storageCanaryQuotaCode, storageCanaryQuotaRegion :: Text
+storageCanaryQuotaService = "s3"
+storageCanaryQuotaCode = "L-DC2B2D3D"
+storageCanaryQuotaRegion = awsS3BucketQuotaManagementRegion
 
 data RequestStatus
   = QuotaPending
@@ -292,15 +304,47 @@ runGetServiceQuota
   -> Text
   -> Text
   -> IO (Either AwsClientError ServiceQuotaValue)
-runGetServiceQuota handle sender serviceCode quotaCode = do
+runGetServiceQuota handle sender = readQuota handle sender "GetServiceQuota"
+
+-- | A quota can have an AWS default without an account-specific override.
+-- Only the provider's explicit no-such-resource response licenses that read.
+getServiceQuotaWithDefault
+  :: CredentialHandle origin
+  -> NativeAwsSender
+  -> Text
+  -> Text
+  -> IO (Either AwsClientError (ServiceQuotaValue, Text))
+getServiceQuotaWithDefault handle sender serviceCode quotaCode = do
+  applied <- runGetServiceQuota handle sender serviceCode quotaCode
+  case applied of
+    Left (AwsServiceError fault)
+      | awsFaultCode fault == "NoSuchResourceException" ->
+          fmap (,"default") <$> readQuota handle sender "GetAWSDefaultServiceQuota" serviceCode quotaCode
+    _ -> pure (fmap (,"current") applied)
+
+readQuota
+  :: CredentialHandle origin
+  -> NativeAwsSender
+  -> ByteString
+  -> Text
+  -> Text
+  -> IO (Either AwsClientError ServiceQuotaValue)
+readQuota handle sender operation serviceCode quotaCode = do
   raw <-
     performAwsRequest
       sender
-      (signQuota handle (quotaTarget "GetServiceQuota") (renderGetServiceQuotaBody serviceCode quotaCode))
-      "servicequotas:GetServiceQuota"
+      (signQuota handle (quotaTarget operation) (renderGetServiceQuotaBody serviceCode quotaCode))
+      ("servicequotas:" <> Text.pack (BS8.unpack operation))
       Idempotent
       JsonErrorFormat
-  pure (raw >>= first AwsResponseParseFailure . parseServiceQuota)
+  pure $ do
+    parsed <- raw >>= first AwsResponseParseFailure . parseServiceQuota
+    let value = serviceQuotaValue parsed
+    if serviceQuotaCode parsed == quotaCode && value >= 0 && not (isInfinite value)
+      then Right parsed
+      else
+        Left
+          (AwsResponseParseFailure "ServiceQuotas: returned quota does not match the code and numeric scope")
 
 runGetRequestedChange
   :: CredentialHandle origin

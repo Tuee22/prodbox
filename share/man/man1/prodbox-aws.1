@@ -1,17 +1,11 @@
 .TH PRODBOX_aws 1
 .SH NAME
-prodbox-aws \- AWS IAM and quota management
+prodbox-aws \- Legacy AWS stack maintenance
 .SH SYNOPSIS
 .B prodbox aws
 .SH DESCRIPTION
 Operational AWS administration commands.
 .SH SUBCOMMANDS
-.TP
-\fBpolicy\fR
-Render IAM policy JSON
-.TP
-\fBquotas\fR
-Inspect or request AWS quotas
 .TP
 \fBaudit\fR
 Inventory a stack's field in the provider
@@ -23,5 +17,5 @@ AWS EBS maintenance
 AWS substrate stack lifecycle
 .SH EXAMPLES
 .TP
-\fBprodbox aws policy\fR
-Inspect the IAM policy without mutating AWS.
+\fBprodbox aws audit\fR
+Inventory the supported legacy AWS stacks.

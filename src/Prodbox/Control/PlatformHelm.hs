@@ -8,6 +8,7 @@
 module Prodbox.Control.PlatformHelm
   ( ensureChartArchive
   , helmUpgradeInstall
+  , helmUninstall
   ) where
 
 import Control.Exception (IOException, try)
@@ -100,6 +101,34 @@ helmUpgradeInstall home kubeconfig release namespace archive values waitSeconds 
     Right (0, out, _) -> Right out
     Right (_, out, err) -> Left ("helm upgrade failed: " ++ take 400 (err ++ out))
     Left failure -> Left ("helm upgrade failed: " ++ failure)
+
+-- | Retire a named release and wait for its foreground dependants.
+helmUninstall
+  :: FilePath -> FilePath -> String -> String -> Int -> IO (Either String ())
+helmUninstall home kubeconfig release namespace waitSeconds = do
+  removed <-
+    runWithEnvironment
+      (helmEnvironment home)
+      (waitSeconds + 120)
+      "/usr/sbin/helm"
+      [ "uninstall"
+      , release
+      , "--namespace"
+      , namespace
+      , "--kubeconfig"
+      , kubeconfig
+      , "--ignore-not-found"
+      , "--cascade"
+      , "foreground"
+      , "--wait"
+      , "--timeout"
+      , show waitSeconds ++ "s"
+      ]
+      ByteString.empty
+  pure $ case removed of
+    Right (0, _, _) -> Right ()
+    Right (_, out, err) -> Left ("helm uninstall failed: " ++ take 400 (err ++ out))
+    Left failure -> Left ("helm uninstall failed: " ++ failure)
 
 sha256Of :: FilePath -> IO (Either String String)
 sha256Of path = do

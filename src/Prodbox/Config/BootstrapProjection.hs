@@ -30,6 +30,7 @@ where
 
 import Control.Exception (IOException, try)
 import Data.Either.Validation (Validation (..))
+import Data.Maybe (isJust)
 import Data.Text (Text)
 import Data.Text qualified as Text
 import Dhall qualified
@@ -60,6 +61,8 @@ import Prodbox.Config.KindPlan
   , kindPlan
   , kindPlanMappings
   , kindPlanNodeImage
+  , kindPlanRegistryMapping
+  , kindPlanWithRegistry
   )
 import Prodbox.Config.SelectedDhall
   ( SelectedDhallError
@@ -90,7 +93,8 @@ data ArtifactDeclaration = ArtifactDeclaration
   }
   deriving (Eq, Show)
 
--- | Non-secret fields needed to author the version-3 bootstrap projection.
+-- | Non-secret fields needed to author the bootstrap projection. A dedicated
+-- registry host port selects version 4.
 -- Rendering is not validation; callers must pass the resulting document
 -- through 'decodeOptionalBootstrapSource' before publication.
 data BootstrapDraft = BootstrapDraft
@@ -105,6 +109,7 @@ data BootstrapDraft = BootstrapDraft
   , draftHttpNodePort :: !Natural
   , draftHttpsHostPort :: !Natural
   , draftHttpsNodePort :: !Natural
+  , draftRegistryHostPort :: !(Maybe Natural)
   , draftListenAddress :: !Text
   , draftNodePath :: !Text
   , draftNodeDigest :: !Text
@@ -206,9 +211,9 @@ draftRootMatches scope draft =
 -- imports or expressions into the rendered document.
 renderBootstrapDraft :: BootstrapDraft -> Text
 renderBootstrapDraft draft =
-  Text.unlines
+  Text.unlines $
     [ "{ bootstrap ="
-    , "  { schema_version = 3"
+    , "  { schema_version = " <> maybe "3" (const "4") (draftRegistryHostPort draft)
     , textField "project_anchor" (draftProjectAnchor draft)
     , textField "runtime_socket" (draftRuntimeSocket draft)
     , textField "environment" (draftEnvironment draft)
@@ -220,20 +225,22 @@ renderBootstrapDraft draft =
     , naturalField "http_node_port" (draftHttpNodePort draft)
     , naturalField "https_host_port" (draftHttpsHostPort draft)
     , naturalField "https_node_port" (draftHttpsNodePort draft)
-    , textField "listen_address" (draftListenAddress draft)
-    , artifactField
-        "node_artifact"
-        (draftNodePath draft)
-        (draftNodeDigest draft)
-        (draftNodeMaximumBytes draft)
-    , artifactField
-        "kind_tool"
-        (draftKindPath draft)
-        (draftKindDigest draft)
-        (draftKindMaximumBytes draft)
-    , "  }"
-    , "}"
     ]
+      ++ maybe [] (pure . naturalField "registry_host_port") (draftRegistryHostPort draft)
+      ++ [ textField "listen_address" (draftListenAddress draft)
+         , artifactField
+             "node_artifact"
+             (draftNodePath draft)
+             (draftNodeDigest draft)
+             (draftNodeMaximumBytes draft)
+         , artifactField
+             "kind_tool"
+             (draftKindPath draft)
+             (draftKindDigest draft)
+             (draftKindMaximumBytes draft)
+         , "  }"
+         , "}"
+         ]
  where
   textField name value = "  , " <> name <> " = " <> textValue value
   naturalField name value = "  , " <> name <> " = " <> Text.pack (show value)
@@ -280,6 +287,7 @@ renderBootstrapProjection projection = do
               , draftHttpNodePort = natural (publicationNodePort http)
               , draftHttpsHostPort = natural (publicationHostPort https)
               , draftHttpsNodePort = natural (publicationNodePort https)
+              , draftRegistryHostPort = natural . publicationHostPort <$> kindPlanRegistryMapping plan
               , draftListenAddress = ipLiteralText (publicationListenAddress http)
               , draftNodePath = Text.pack (artifactPath node)
               , draftNodeDigest = Text.pack (artifactDigest node)
@@ -322,20 +330,32 @@ data AuthoredBootstrap
       !Natural
       !Natural
       !Text
+      !(Maybe Natural)
 
 bootstrapDecoder :: Dhall.Decoder AuthoredBootstrap
-bootstrapDecoder = Dhall.record bootstrapFields
+bootstrapDecoder = Dhall.record $ ($ Nothing) <$> bootstrapFields
 
 bootstrapDecoderV2 :: Dhall.Decoder AuthoredBootstrap
-bootstrapDecoderV2 = Dhall.record $ const <$> bootstrapFields <*> Dhall.field "node_artifact" artifactDecoder
+bootstrapDecoderV2 =
+  Dhall.record $
+    (\fields _ -> fields Nothing) <$> bootstrapFields <*> Dhall.field "node_artifact" artifactDecoder
 
 bootstrapDecoderV3 :: Dhall.Decoder AuthoredBootstrap
 bootstrapDecoderV3 =
   Dhall.record $
-    (\fields _ _ -> fields)
+    (\fields _ _ -> fields Nothing)
       <$> bootstrapFields
       <*> Dhall.field "node_artifact" artifactDecoder
       <*> Dhall.field "kind_tool" artifactDecoder
+
+bootstrapDecoderV4 :: Dhall.Decoder AuthoredBootstrap
+bootstrapDecoderV4 =
+  Dhall.record $
+    (\fields _ _ registryHost -> fields (Just registryHost))
+      <$> bootstrapFields
+      <*> Dhall.field "node_artifact" artifactDecoder
+      <*> Dhall.field "kind_tool" artifactDecoder
+      <*> Dhall.field "registry_host_port" Dhall.auto
 
 -- | Structural field types come from the exact decoders used above. Semantic
 -- constraints such as version numbers, digests and disjoint paths are checked
@@ -345,6 +365,7 @@ renderBootstrapTypesDhall = do
   first <- renderType bootstrapDecoder
   second <- renderType bootstrapDecoderV2
   third <- renderType bootstrapDecoderV3
+  fourth <- renderType bootstrapDecoderV4
   pure $
     Text.unlines
       [ "-- Generated from the versioned bootstrap decoders by prodbox config schema."
@@ -352,6 +373,7 @@ renderBootstrapTypesDhall = do
       , "{ Version1 = " <> first
       , ", Version2 = " <> second
       , ", Version3 = " <> third
+      , ", Version4 = " <> fourth
       , "}"
       ]
  where
@@ -367,7 +389,7 @@ artifactDecoder =
       <*> Dhall.field "digest" Dhall.auto
       <*> Dhall.field "maximum_bytes" Dhall.auto
 
-bootstrapFields :: Dhall.RecordDecoder AuthoredBootstrap
+bootstrapFields :: Dhall.RecordDecoder (Maybe Natural -> AuthoredBootstrap)
 bootstrapFields =
   AuthoredBootstrap
     <$> Dhall.field "schema_version" Dhall.auto
@@ -402,17 +424,8 @@ decodeOptionalBootstrapSource
 decodeOptionalBootstrapSource path source = case validateSelectedDhallSource source of
   Left failure -> pure (Left (BootstrapSourceError failure))
   Right () -> do
-    parsed <- LegacyDhall.decodeDhallRecordFieldFromSource bootstrapDecoder "bootstrap" path source
-    second <- case parsed of
-      Right (Just (fields, Nothing))
-        | "bootstrap" `elem` fields ->
-            LegacyDhall.decodeDhallRecordFieldFromSource bootstrapDecoderV2 "bootstrap" path source
-      _ -> pure parsed
-    alternative <- case second of
-      Right (Just (fields, Nothing))
-        | "bootstrap" `elem` fields ->
-            LegacyDhall.decodeDhallRecordFieldFromSource bootstrapDecoderV3 "bootstrap" path source
-      _ -> pure second
+    alternative <-
+      decodeVersion bootstrapDecoder [bootstrapDecoderV2, bootstrapDecoderV3, bootstrapDecoderV4]
     case alternative of
       Right (Just (fields, decoded))
         | "bootstrap" `notElem` fields -> pure (Right Nothing)
@@ -432,6 +445,12 @@ decodeOptionalBootstrapSource path source = case validateSelectedDhallSource sou
                     checkContext fields (projection {bootstrapNodeArtifact = declaration, bootstrapKindTool = kindTool})
       _ -> pure (Left BootstrapDecodeError)
  where
+  decodeVersion decoder remaining = do
+    result <- LegacyDhall.decodeDhallRecordFieldFromSource decoder "bootstrap" path source
+    case (result, remaining) of
+      (Right (Just (fields, Nothing)), next : rest)
+        | "bootstrap" `elem` fields -> decodeVersion next rest
+      _ -> pure result
   checkContext fields projection
     | "context" `notElem` fields = pure (Right (Just projection))
     | otherwise = do
@@ -454,13 +473,13 @@ decodeArtifact
   -> Text
   -> AuthoredBootstrap
   -> IO (Either BootstrapProjectionError (Maybe ArtifactDeclaration))
-decodeArtifact path source (AuthoredBootstrap version _ _ _ _ _ _ _ _ _ _ _ _) = do
+decodeArtifact path source (AuthoredBootstrap version _ _ _ _ _ _ _ _ _ _ _ _ _) = do
   let nested = "(\n" <> source <> "\n).bootstrap"
   result <- LegacyDhall.decodeDhallRecordFieldFromSource artifactDecoder "node_artifact" path nested
   pure $ case result of
     Right (Just (fields, decoded))
       | version == 1 && "node_artifact" `notElem` fields -> Right Nothing
-      | version == 2 || version == 3 -> case decoded of
+      | version `elem` [2, 3, 4] -> case decoded of
           Just (artifact, digest, maximumBytes)
             | validArtifactDeclaration
                 (Text.unpack artifact)
@@ -476,13 +495,13 @@ decodeKindTool
   -> Text
   -> AuthoredBootstrap
   -> IO (Either BootstrapProjectionError (Maybe ArtifactDeclaration))
-decodeKindTool path source (AuthoredBootstrap version _ _ _ _ _ _ _ _ _ _ _ _) = do
+decodeKindTool path source (AuthoredBootstrap version _ _ _ _ _ _ _ _ _ _ _ _ _) = do
   let nested = "(\n" <> source <> "\n).bootstrap"
   result <- LegacyDhall.decodeDhallRecordFieldFromSource artifactDecoder "kind_tool" path nested
   pure $ case result of
     Right (Just (fields, decoded))
       | version `elem` [1, 2] && "kind_tool" `notElem` fields -> Right Nothing
-      | version == 3 -> case decoded of
+      | version `elem` [3, 4] -> case decoded of
           Just (artifact, digest, maximumBytes)
             | validArtifactDeclaration (Text.unpack artifact) (Text.unpack digest) (toInteger maximumBytes)
                 && maximumBytes <= 128 * 1024 * 1024 ->
@@ -507,8 +526,10 @@ validateBootstrap
       httpsHost
       httpsNode
       address
+      registryHost
     ) = do
-    if version `elem` [1, 2, 3] then Right () else Left BootstrapUnsupportedVersion
+    if version `elem` [1, 2, 3, 4] then Right () else Left BootstrapUnsupportedVersion
+    if (version == 4) == isJust registryHost then Right () else Left BootstrapDecodeError
     if validSocketPath (Text.unpack runtimeSocket) then Right () else Left BootstrapInvalidRuntimeSocket
     selectedEnvironment <- case environment of
       "production" -> Right Production
@@ -520,19 +541,20 @@ validateBootstrap
     httpNodePort <- port httpNode
     httpsHostPort <- port httpsHost
     httpsNodePort <- port httpsNode
+    registryPort <- traverse port registryHost
     listen <- either (const (Left BootstrapInvalidListenAddress)) Right (mkIpLiteral address)
     scope <-
       either
         (Left . BootstrapInvalidScope)
         Right
         (deploymentScope (Text.unpack anchor) selectedEnvironment (Text.unpack identifier) apiPort)
-    plan <-
-      either (Left . BootstrapInvalidKindPlan) Right $
-        kindPlan
-          scope
-          (Text.unpack image)
-          (PublicationMapping httpHostPort httpNodePort listen)
-          (PublicationMapping httpsHostPort httpsNodePort listen)
+    let http = PublicationMapping httpHostPort httpNodePort listen
+        https = PublicationMapping httpsHostPort httpsNodePort listen
+        nodeImage = Text.unpack image
+        planned = case registryPort of
+          Nothing -> kindPlan scope nodeImage http https
+          Just registry -> kindPlanWithRegistry scope nodeImage http https registry
+    plan <- either (Left . BootstrapInvalidKindPlan) Right planned
     pure (BootstrapProjection scope plan generation (Text.unpack runtimeSocket) Nothing Nothing)
    where
     port value

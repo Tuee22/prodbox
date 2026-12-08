@@ -52,6 +52,7 @@ import Data.Bifunctor (first)
 import Data.ByteString (ByteString)
 import Data.ByteString.Char8 qualified as ByteString8
 import Data.ByteString.Lazy qualified as LazyByteString
+import Data.Char (isAlphaNum, isAscii)
 import Data.Foldable (traverse_)
 import Data.List (find)
 import Data.Map.Strict (Map)
@@ -94,6 +95,7 @@ import Prodbox.ControlPlane.TargetSecretAgentExecution
   , TargetAgentRolloutObservationCause (..)
   , mkTargetAgentIdentity
   , mkTargetAgentRolloutEvidence
+  , targetAgentRolloutDigest
   )
 import Prodbox.ControlPlane.TargetSecretWorker
   ( RawTargetWorkerPodObservation (..)
@@ -111,6 +113,7 @@ import Prodbox.ControlPlane.TargetSecretWorker
   , targetWorkerCleanupAuthorization
   , targetWorkerCleanupCompletion
   , targetWorkerImageDigestText
+  , targetWorkerIntentAgentIdentity
   , targetWorkerIntentImageDigest
   , targetWorkerIntentJobName
   , targetWorkerIntentServiceAccount
@@ -284,9 +287,16 @@ targetWorkerKubernetesBoundary connection =
             (ByteString8.pack (processStdout output))
 
   prepareJob intent = do
-    imageResult <- observeTargetAgentImageReference
+    imageResult <- observeTargetAgentImageReference intent
     pure $ do
       imageReference <- imageResult
+      unless
+        ( declaredRuntimeImageMatches
+            (targetWorkerJobImageRepository connection)
+            (expectedWorkerDigest intent)
+            imageReference
+        )
+        (Left "selected Target Agent pull reference differs from the signed Target worker image")
       job <-
         prepareTargetSecretWorkerJob
           imageReference
@@ -297,7 +307,7 @@ targetWorkerKubernetesBoundary connection =
         then Left "Target worker Job manifest is too large"
         else Right job
 
-  observeTargetAgentImageReference = do
+  observeTargetAgentImageReference intent = do
     attempted <- captureSubprocessBounded observeLimits (targetWorkerObserveAgentSubprocess connection)
     pure $ case attempted of
       Left err -> Left (bounded (errorMsg err))
@@ -306,6 +316,7 @@ targetWorkerKubernetesBoundary connection =
         | otherwise ->
             parseTargetAgentDeclaredImage
               (targetWorkerJobImageRepository connection)
+              (targetAgentRolloutDigest (targetWorkerIntentAgentIdentity intent))
               (ByteString8.pack (processStdout output))
 
   createManifest intent job = case targetWorkerPreparedJobBytes intent job of
@@ -521,7 +532,7 @@ parseJobBinding imageRepository intent bytes = do
     Nothing -> Left "Target worker Job container is missing"
     Just (ContainerDto _ reference) -> Right reference
   unless
-    ((imageRepository <> ":") `Text.isPrefixOf` imageReference)
+    (declaredRuntimeImageMatches imageRepository (expectedWorkerDigest intent) imageReference)
     (Left "Target worker Job declared image repository mismatch")
   firstText "Target worker Job UID is invalid" (mkTargetWorkerJobUid (jobDtoUid job))
  where
@@ -589,17 +600,28 @@ instance FromJSON TargetAgentDeclaredImageDto where
     templateSpec <- template .: "spec"
     TargetAgentDeclaredImageDto <$> templateSpec .: "containers"
 
-parseTargetAgentDeclaredImage :: Text -> ByteString -> Either Text Text
-parseTargetAgentDeclaredImage repository bytes = do
+parseTargetAgentDeclaredImage :: Text -> Text -> ByteString -> Either Text Text
+parseTargetAgentDeclaredImage repository digest bytes = do
   TargetAgentDeclaredImageDto containers <-
     firstText "selected Target Agent Deployment image is invalid" (eitherDecodeStrict' bytes)
   reference <- case findContainer "target-secret-agent" containers of
     Nothing -> Left "selected Target Agent container is missing"
     Just (ContainerDto _ imageReference) -> Right imageReference
   unless
-    ((repository <> ":") `Text.isPrefixOf` reference)
+    (declaredRuntimeImageMatches repository digest reference)
     (Left "selected Target Agent declared image repository mismatch")
   pure reference
+
+expectedWorkerDigest :: TargetWorkerIntent -> Text
+expectedWorkerDigest = targetWorkerImageDigestText . targetWorkerIntentImageDigest
+
+declaredRuntimeImageMatches :: Text -> Text -> Text -> Bool
+declaredRuntimeImageMatches repository digest reference = case Text.stripPrefix repository reference >>= Text.uncons of
+  Just ('@', actualDigest) -> actualDigest == digest
+  Just (':', tag) -> not (Text.null tag) && Text.length tag <= 128 && Text.all tagCharacter tag
+  _ -> False
+ where
+  tagCharacter character = isAscii character && (isAlphaNum character || character `elem` ("-_." :: String))
 
 data ContainerStatusDto = ContainerStatusDto !Text !Bool !Natural !Text
 
@@ -798,7 +820,7 @@ podObservation intent serviceAccountUid pod = do
       (Left "Target worker runtime image identity is invalid")
       Right
       (credentialProvisionerRuntimeManifestDigest runtimeImageId)
-  let expectedDigest = targetWorkerImageDigestText (targetWorkerIntentImageDigest intent)
+  let expectedDigest = expectedWorkerDigest intent
   unless
     (runtimeImageIdentityMatches expectedDigest runtimeImageId)
     (Left "Target worker image digest mismatch")

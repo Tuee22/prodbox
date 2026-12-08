@@ -68,6 +68,8 @@ data AuthorityControlPayload
   | AuthorityControlObserveProviderBootstrapPredecessor
   | AuthorityControlObserveEpochPromotion
   | AuthorityControlObserveSignedEpochPromotion
+  | AuthorityControlObserveBackupRetirement
+  | AuthorityControlObserveStorageCanary
   deriving stock (Eq, Show, Generic)
   deriving anyclass (Serialise)
 
@@ -101,4 +103,6 @@ isEpochPromotionObservationRequest body =
     Right AuthorityControlFreezeProviderAdmissionAtGeneration {} -> False
     Right AuthorityControlObserveProviderAdmissionRecovery {} -> False
     Right AuthorityControlObserveProviderBootstrapPredecessor -> False
+    Right AuthorityControlObserveBackupRetirement -> False
+    Right AuthorityControlObserveStorageCanary -> False
     Left _ -> False

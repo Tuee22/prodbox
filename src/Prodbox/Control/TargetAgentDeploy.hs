@@ -5,15 +5,13 @@
 -- generated operational material, so the Credential Provisioner's delivery step
 -- needs it running.
 --
--- It reuses the locally imported runtime image (pull policy @Never@, no
--- registry), renders the role's Dhall configuration with the repository's own
--- generator, points its Vault address at the management Vault and applies the
--- namespace, ServiceAccounts, ConfigMap, Deployment, Service and the chart's
--- worker-controller and recovery-observer roles. Readiness is read from the
--- Pod; on failure the tail of the container log is reported. The chart's
--- isolation NetworkPolicy is not applied by this slice.
+-- Local bootstrap can use the imported runtime. Credential provisioning uses
+-- the published manifest for both Agent deployment and the signed Target
+-- identity. Both use the selected scope's Vault and Kubernetes snapshot.
 module Prodbox.Control.TargetAgentDeploy
   ( deployTargetAgent
+  , deployPublishedTargetAgent
+  , renderPublishedTargetAgent
   , targetAgentNamespace
   , roleDhall
   , rolloutFields
@@ -33,35 +31,59 @@ import Prodbox.Config.BootstrapProjection
   , bootstrapRuntimeSocket
   , bootstrapScope
   )
-import Prodbox.Config.DeploymentScope (scopeKindName, scopeRoot)
+import Prodbox.Config.DeploymentScope (scopeKindName)
 import Prodbox.Control.BrokerDeploy (runtimeImageTag, runtimeRepository)
+import Prodbox.Control.KindKubeconfigFile (withKindKubeconfigSnapshot)
+import Prodbox.Control.KindLease (KindLeaseOutcome (KindLeaseCompleted), withKindLease)
 import Prodbox.Control.ManagementPolicy (managementNamespace)
+import Prodbox.Control.RuntimeImagePublication
+  ( PublishedRuntimeImage (..)
+  , observeRecordedRuntimeImage
+  , resolvePublishedRuntimeImage
+  , runtimeImageNodeReference
+  )
 import Prodbox.Control.ServiceSupport (ServiceStep (..), run)
 import Prodbox.ControlPlane.ListenPort (controlPlaneListenPort)
 import Prodbox.Lib.ChartPlatform (ResolvedCustomImage (..), valuesForTargetSecretAgent)
-import System.FilePath ((</>))
 
 targetAgentNamespace :: String
 targetAgentNamespace = "target-secret-agent"
 
 deployTargetAgent :: BootstrapProjection -> IO [ServiceStep]
 deployTargetAgent bootstrap = do
+  outcome <- withKindLease bootstrap $ \stable -> do
+    retained <- observeRecordedRuntimeImage bootstrap
+    held <- stable
+    if held
+      then case retained of
+        Left refusal -> pure [ServiceStep "target-agent-image" False refusal]
+        Right Nothing -> deployLocalTargetAgent bootstrap
+        Right (Just published) -> deployPublishedTargetAgent bootstrap published
+      else pure [leaseRefusal]
+  pure $ case outcome of
+    Right (KindLeaseCompleted steps) -> steps
+    _ -> [leaseRefusal]
+ where
+  leaseRefusal = ServiceStep "target-agent-apply" False "the selected control lease could not be confirmed"
+
+deployLocalTargetAgent :: BootstrapProjection -> IO [ServiceStep]
+deployLocalTargetAgent bootstrap = do
   let scope = bootstrapScope bootstrap
-      kubeconfig = scopeRoot scope </> "control" </> "kubeconfig"
       socket = bootstrapRuntimeSocket bootstrap
       clusterId = Text.pack (scopeKindName scope)
       docker arguments = run 60 "/usr/bin/docker" (["--host", "unix://" ++ socket] ++ arguments) ByteString.empty
-      kubectl seconds arguments input =
-        run
-          seconds
-          "/usr/bin/kubectl"
-          (["--kubeconfig", kubeconfig, "--request-timeout=60s"] ++ arguments)
-          input
   tag <- runtimeImageTag
   identified <- docker ["inspect", "--format", "{{.Id}}", tag]
   case identified of
-    Right (0, out, _) ->
-      deployWithImage clusterId tag (filter (`notElem` ("\n\r " :: String)) out) kubectl
+    Right (0, out, _) -> do
+      let imageId = filter (`notElem` ("\n\r " :: String)) out
+          localImage =
+            ResolvedCustomImage
+              runtimeRepository
+              (drop 1 (dropWhile (/= ':') (drop (length runtimeRepository) tag)))
+              (Just imageId)
+              (Just imageId)
+      applyDeployment bootstrap (renderDeployment clusterId localImage tag "Never")
     _ ->
       pure
         [ ServiceStep
@@ -70,52 +92,67 @@ deployTargetAgent bootstrap = do
             "the runtime image is not present locally; run `control services` first"
         ]
 
-deployWithImage
-  :: Text.Text
-  -> String
-  -> String
-  -> (Int -> [String] -> ByteString.ByteString -> IO (Either String (Int, String, String)))
-  -> IO [ServiceStep]
-deployWithImage clusterId tag imageId kubectl =
-  case valuesForTargetSecretAgent clusterId targetAgentNamespace "target-secret-agent" (Just image) of
-    Left refusal -> pure [ServiceStep "target-agent-config" False refusal]
-    Right values -> case (roleDhall values, rolloutFields values) of
-      (Just dhall, Just (identity, rollout)) -> do
-        let patched =
-              replaceAll
-                "vault.vault.svc.cluster.local"
-                ("vault." ++ managementNamespace ++ ".svc.cluster.local")
-                dhall
-        applied <-
-          kubectl 90 ["apply", "-f", "-"] (ByteString8.pack (manifest tag patched identity rollout))
-        case applied of
-          Right (0, _, _) -> do
-            ready <- waitReady kubectl
-            pure
-              [ ServiceStep "target-agent-config" True "role configuration rendered"
-              , ServiceStep "target-agent-apply" True "manifests applied"
-              , ready
-              ]
-          Right (code, _, err) ->
-            pure
-              [ ServiceStep "target-agent-apply" False ("kubectl apply exit " ++ show code ++ ": " ++ take 300 err)
-              ]
-          Left failure -> pure [ServiceStep "target-agent-apply" False failure]
-      _ ->
-        pure
-          [ ServiceStep
-              "target-agent-config"
-              False
-              "the generated values carry no role configuration or identity"
-          ]
+deployPublishedTargetAgent :: BootstrapProjection -> PublishedRuntimeImage -> IO [ServiceStep]
+deployPublishedTargetAgent bootstrap =
+  applyDeployment bootstrap
+    . renderPublishedTargetAgent (Text.pack (scopeKindName (bootstrapScope bootstrap)))
+
+renderPublishedTargetAgent :: Text.Text -> PublishedRuntimeImage -> Either String String
+renderPublishedTargetAgent clusterId published = do
+  image <- resolvePublishedRuntimeImage published
+  renderDeployment
+    clusterId
+    image
+    (runtimeImageNodeReference (publishedManifestDigest published))
+    "IfNotPresent"
+
+renderDeployment :: Text.Text -> ResolvedCustomImage -> String -> String -> Either String String
+renderDeployment clusterId image reference pullPolicy = do
+  values <-
+    valuesForTargetSecretAgent clusterId targetAgentNamespace "target-secret-agent" (Just image)
+  case (roleDhall values, rolloutFields values) of
+    (Just dhall, Just (identity, rollout)) ->
+      let patched =
+            replaceAll
+              "vault.vault.svc.cluster.local"
+              ("vault." ++ managementNamespace ++ ".svc.cluster.local")
+              dhall
+       in Right (manifest reference pullPolicy patched identity rollout)
+    _ -> Left "the generated values carry no role configuration or identity"
+
+applyDeployment :: BootstrapProjection -> Either String String -> IO [ServiceStep]
+applyDeployment bootstrap rendered = case rendered of
+  Left refusal -> pure [ServiceStep "target-agent-config" False refusal]
+  Right source -> do
+    selected <- withKindKubeconfigSnapshot bootstrap (applyWithSnapshot source)
+    pure
+      ( either
+          (const [ServiceStep "target-agent-apply" False "the selected kubeconfig is unavailable"])
+          id
+          selected
+      )
  where
-  repository = runtimeRepository
-  image =
-    ResolvedCustomImage
-      repository
-      (drop 1 (dropWhile (/= ':') (drop (length repository) tag)))
-      (Just imageId)
-      (Just imageId)
+  applyWithSnapshot source kubeconfig = do
+    let kubectl seconds arguments input =
+          run
+            seconds
+            "/usr/bin/kubectl"
+            (["--kubeconfig", kubeconfig, "--request-timeout=60s"] ++ arguments)
+            input
+    applied <- kubectl 90 ["apply", "-f", "-"] (ByteString8.pack source)
+    case applied of
+      Right (0, _, _) -> do
+        ready <- waitReady kubectl
+        pure
+          [ ServiceStep "target-agent-config" True "role configuration rendered"
+          , ServiceStep "target-agent-apply" True "manifests applied"
+          , ready
+          ]
+      Right (code, _, err) ->
+        pure
+          [ ServiceStep "target-agent-apply" False ("kubectl apply exit " ++ show code ++ ": " ++ take 300 err)
+          ]
+      Left failure -> pure [ServiceStep "target-agent-apply" False failure]
 
 roleDhall :: Aeson.Value -> Maybe String
 roleDhall values = field ["config", "roleDhall"] values
@@ -175,8 +212,8 @@ waitDeploymentReady namespace deployment stepName kubectl = do
             )
         )
 
-manifest :: String -> String -> String -> String -> String
-manifest tag dhall identity rollout =
+manifest :: String -> String -> String -> String -> String -> String
+manifest reference pullPolicy dhall identity rollout =
   unlines
     [ "apiVersion: v1"
     , "kind: Namespace"
@@ -228,8 +265,8 @@ manifest tag dhall identity rollout =
       , "      serviceAccountName: prodbox-target-secret-agent"
       , "      containers:"
       , "      - name: target-secret-agent"
-      , "        image: " ++ tag
-      , "        imagePullPolicy: Never"
+      , "        image: " ++ reference
+      , "        imagePullPolicy: " ++ pullPolicy
       , "        args: [target-secret-agent, start, --config, /etc/target-secret-agent/config/config.dhall]"
       , "        ports: [{name: target, containerPort: "
           ++ show controlPlaneListenPort

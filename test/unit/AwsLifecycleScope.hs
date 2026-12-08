@@ -37,12 +37,9 @@ import TestSupport
 awsLifecycleScopeSuite :: SuiteBuilder ()
 awsLifecycleScopeSuite = describe "Sprint 5.59 AWS lifecycle harness scope" $ do
   forM_ [SubstrateHomeLocal, SubstrateAws] $ \substrate ->
-    forM_
-      [ (IntegrationAwsLifecycle, ValidationAwsLifecycle)
-      , (IntegrationAwsLifecycleCanary, ValidationAwsLifecycleCanary)
-      ]
-      $ \(suite, validation) ->
-        it ("selects the actual minimal " ++ show suite ++ " plan on " ++ show substrate) $ do
+    let suite = IntegrationAwsLifecycle
+        validation = ValidationAwsLifecycle
+     in it ("selects the actual minimal " ++ show suite ++ " plan on " ++ show substrate) $ do
           let plan = testExecutionPlan substrate (TestIntegration suite)
           testPlanHaskellSuites plan `shouldBe` []
           case testPlanExecutionMode plan of
@@ -69,19 +66,17 @@ awsLifecycleScopeSuite = describe "Sprint 5.59 AWS lifecycle harness scope" $ do
               harnessRuntimeProfileForValidations (nativeValidations native) `shouldBe` LifecycleWorkersRuntime
               nativeValidationKubeconfigMode validation `shouldBe` ValidationOwnsKubeconfigScopes
               gatewayRuntimeValidationBoundary substrate validation `shouldBe` GatewayRuntimeNoBoundary
-              let expectedTargets = case suite of
-                    IntegrationAwsLifecycleCanary -> [AwsTestKey, AwsTestVpcCniInterfacesKey, AwsTestCanarySecurityGroupsKey]
-                    _ ->
-                      [ AwsEksKey
-                      , AwsTestKey
-                      , AwsEbsPerRunTestKey
-                      , AwsEksIamRoleFamilyKey
-                      , AwsEksLoadBalancerControllerFamilyKey
-                      , AwsEksVpcCniInterfacesKey
-                      , AwsTestVpcCniInterfacesKey
-                      , AwsEksClusterSecurityGroupsKey
-                      , AwsTestCanarySecurityGroupsKey
-                      ]
+              let expectedTargets =
+                    [ AwsEksKey
+                    , AwsTestKey
+                    , AwsEbsPerRunTestKey
+                    , AwsEksIamRoleFamilyKey
+                    , AwsEksLoadBalancerControllerFamilyKey
+                    , AwsEksVpcCniInterfacesKey
+                    , AwsTestVpcCniInterfacesKey
+                    , AwsEksClusterSecurityGroupsKey
+                    , AwsTestCanarySecurityGroupsKey
+                    ]
               sort (lifecycleCleanupTargetsForSuite native) `shouldBe` sort expectedTargets
   it "reserves both complete client bodies, including public-verb field brackets" $ do
     lifecycleExerciseProviderBodyRequestMaximum AwsStackCycles `shouldBe` 18

@@ -52,6 +52,7 @@ import Prodbox.Lifecycle.ProviderWorker.ProviderWork
   , SesIdentityRef
   , SesRuleSetRef
   )
+import Prodbox.Lifecycle.StorageCanary qualified as Canary
 import Prodbox.Lifecycle.Teardown.ResourceScopeBindings
 
 -- | Authoritative observation of one mutation's exact postcondition.
@@ -249,7 +250,13 @@ data ProviderIntentCapabilities m session = ProviderIntentCapabilities
       -> ProviderReadOnly m session
   -- ^ Sprint 5.50: the captured invite message for one recipient, read-only.
   , plantTestVpcCanaryCapability
-      :: ProviderNativeStackFamilyRef -> TestVpcCanaryRequest -> ProviderMutation m session
+      :: ProviderNativeStackFamilyRef
+      -> TestVpcCanaryRequest
+      -> ProviderMutation m session
+  , storageCanaryCapability
+      :: Canary.StorageCanaryAction
+      -> Canary.StorageCanaryScope
+      -> ProviderIntentOperation m session
   , ensureRetainedEbsVolumesCapability
       :: Text
       -> Text
@@ -345,6 +352,7 @@ operationForProviderIntent capabilities intent = case intent of
           tags
       )
   PlantTestVpcCanary ref request -> ProviderIntentMutation (plantTestVpcCanaryCapability capabilities ref request)
+  StorageCanaryIntent action scope -> storageCanaryCapability capabilities action scope
   ObserveGlobalOwnedResourceTags query -> ProviderIntentReadOnly (observeGlobalOwnedResourceTagsCapability capabilities query)
   ObserveOwnedResourceTags query ->
     ProviderIntentReadOnly

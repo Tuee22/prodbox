@@ -13,8 +13,10 @@ module Prodbox.Control.PlatformSelection
   , SelectionError (..)
   , renderSelectionError
   , selectionFromNames
+  , validateComponentSelection
   , selectedComponents
   , readPlatformSelection
+  , decodePlatformSelectionSource
   ) where
 
 import Control.Exception (SomeException)
@@ -68,8 +70,13 @@ selectionFromNames :: [String] -> Either SelectionError PlatformSelection
 selectionFromNames names = do
   components <-
     traverse (\name -> maybe (Left (SelectionUnknownName name)) Right (lookupComponent name)) names
-  case [name | name <- nub names, length (filter (== name) names) > 1] of
-    (duplicate : _) -> Left (SelectionDuplicate duplicate)
+  validateComponentSelection components
+  pure (SelectionExplicit components)
+
+validateComponentSelection :: [PlatformComponent] -> Either SelectionError ()
+validateComponentSelection components = do
+  case [component | component <- nub components, length (filter (== component) components) > 1] of
+    (duplicate : _) -> Left (SelectionDuplicate (componentName duplicate))
     [] -> pure ()
   case [ (component, missing)
        | component <- components
@@ -77,7 +84,7 @@ selectionFromNames names = do
        , not (null missing)
        ] of
     ((component, missing) : _) -> Left (SelectionMissingDependency component missing)
-    [] -> pure (SelectionExplicit components)
+    [] -> pure ()
 
 -- | The components a selection wants.
 selectedComponents :: PlatformSelection -> [PlatformComponent]
@@ -91,11 +98,16 @@ readPlatformSelection path = do
   source <- readSelectedDhall path
   case source of
     Left failure -> pure (Left (SelectionUnreadable (show failure)))
-    Right text -> case validateSelectedDhallSource text of
-      Left failure -> pure (Left (SelectionUnreadable (show failure)))
-      Right () -> do
-        decoded <- LegacyDhall.decodeDhallRecordFieldFromSource platformDecoder "platform" path text
-        pure (interpret decoded)
+    Right text -> decodePlatformSelectionSource path text
+
+-- | Decode the selection against the same snapshot as the surrounding
+-- bootstrap and desired-state checks.
+decodePlatformSelectionSource :: FilePath -> Text -> IO (Either SelectionError PlatformSelection)
+decodePlatformSelectionSource path source = case validateSelectedDhallSource source of
+  Left failure -> pure (Left (SelectionUnreadable (show failure)))
+  Right () -> do
+    decoded <- LegacyDhall.decodeDhallRecordFieldFromSource platformDecoder "platform" path source
+    pure (interpret decoded)
  where
   interpret
     :: Either SomeException (Maybe ([Text], Maybe [Text])) -> Either SelectionError PlatformSelection

@@ -10,18 +10,38 @@ import Control.Exception (IOException, SomeException, bracket, evaluate, try)
 import Control.Monad (forM_)
 import Data.Aeson qualified as Aeson
 import Data.Aeson.KeyMap qualified as KeyMap
+import Data.ByteString.Char8 qualified as BS8
 import Data.ByteString.Lazy qualified as LazyByteString
 import Data.ByteString.Lazy.Char8 qualified as LazyChar8
 import Data.Either (isLeft, isRight)
 import Data.IORef (modifyIORef, newIORef, readIORef, writeIORef)
+import Data.List (isInfixOf)
 import Data.Text qualified as Text
+import Data.Text.Encoding qualified as TextEncoding
+import Data.Text.IO qualified as Text
 import Foreign.C.Types (CInt (..))
 import Prodbox.Capacity.NativeHostProbe (parseNativeHostAvailableMemoryMib)
+import Prodbox.Cluster.Topology qualified as Topology
 import Prodbox.Config.BootstrapProjection
 import Prodbox.Config.DeploymentScope
 import Prodbox.Config.KindPlan
+import Prodbox.Config.KindRegistry
+  ( KindRegistryConfigError (..)
+  , enableKindRegistryPath
+  , kindRegistryPathConfigured
+  )
 import Prodbox.Config.KindVolume
+import Prodbox.Config.LocalPlatformSpec
+  ( localPlatformAuthored
+  , localPlatformCanonical
+  , localPlatformComponents
+  , localPlatformReplicaCount
+  , localPlatformSourceDigest
+  , readLocalPlatformSpec
+  , withLocalPlatformComponents
+  )
 import Prodbox.Config.SelectedDhall
+import Prodbox.Config.Tier0 qualified as Tier0
 import Prodbox.Control.DockerConnectedInfo (parseDockerKindContainers, parseDockerNetworkDetails)
 import Prodbox.Control.DockerIdentity
 import Prodbox.Control.KindDockerReadGate
@@ -31,6 +51,12 @@ import Prodbox.Control.KindKubeconfigFile
 import Prodbox.Control.KindLease
 import Prodbox.Control.KindNodeVolumeIntent
 import Prodbox.Control.NodeImageIntent
+import Prodbox.Control.PlatformCatalog (PlatformComponent (..), envoyKindEdgeManifest)
+import Prodbox.Control.PlatformRegistryMirror
+  ( configurePlatformRegistryMirror
+  , registryMirrorHosts
+  )
+import Prodbox.Control.RuntimeImagePublication (observedRegistryHostPort)
 import Prodbox.Control.Status
   ( ControlStatusError (..)
   , ImageArchiveComparison (..)
@@ -45,6 +71,21 @@ import Prodbox.Control.Status
   , parseImageObservation
   , parseNodeObservation
   )
+import Prodbox.ControlPlane.ConfigEndpoint (ConfigPayloadCompiler (compileCanonicalConfig))
+import Prodbox.ControlPlane.ConfigPayload (productionConfigPayloadCompiler)
+import Prodbox.ControlPlane.Coordinate (mkAuthorityScope)
+import Prodbox.Gateway.RoleConfig
+  ( localGatewayChartValues
+  , localGatewayRoleConfig
+  , renderGatewayRoleConfig
+  )
+import Prodbox.Gateway.Settings (decodeDaemonConfigDhallPreVault)
+import Prodbox.Gateway.Types
+  ( DaemonConfig (daemonAwsCreds, daemonDnsWriteGate, daemonLifecycleAuthority, daemonNodeId)
+  , GatewayLifecycleAuthority (gatewayLifecycleAuthorityScope)
+  )
+import Prodbox.Lifecycle.Authority.Config (ConfigSchemaVersion (..))
+import Prodbox.Settings (SelectedSettingsValidation (..), validateSelectedSettingsAtPath)
 import Prodbox.Settings.Coordinate (mkIpLiteral)
 import System.Directory
   ( createDirectory
@@ -990,6 +1031,7 @@ deploymentScopeSuite = describe "deployment scope coordinates" $ do
                 , draftHttpNodePort = 30080
                 , draftHttpsHostPort = 28443
                 , draftHttpsNodePort = 30443
+                , draftRegistryHostPort = Nothing
                 , draftListenAddress = "127.0.0.1"
                 , draftNodePath = "artifacts/node.tar"
                 , draftNodeDigest = digest
@@ -1002,6 +1044,149 @@ deploymentScopeSuite = describe "deployment scope coordinates" $ do
         decoded <- decodeOptionalBootstrapSource path (renderBootstrapDraft draft)
         fmap (fmap (scopeRoot . bootstrapScope)) decoded
           `shouldBe` Right (Just (anchor </> ".test-data" </> "run"))
+        fmap (fmap (kindPlanRegistryMapping . bootstrapKindPlan)) decoded `shouldBe` Right (Just Nothing)
+        let withRegistry = draft {draftHttpNodePort = 30081, draftRegistryHostPort = Just 25000}
+            versionFour = renderBootstrapDraft withRegistry
+        registryProjection <- decodeOptionalBootstrapSource path versionFour
+        fmap (fmap (kindPlanHostPorts . bootstrapKindPlan)) registryProjection
+          `shouldBe` Right (Just [26443, 28080, 28443, 25000])
+        fmap (fmap renderBootstrapProjection) registryProjection `shouldBe` Right (Just (Just versionFour))
+        selectedGateway <- case registryProjection of
+          Right (Just selected) -> pure selected
+          _ -> fail "the selected Gateway fixture needs a v4 deployment"
+        mountedGateway <-
+          decodeDaemonConfigDhallPreVault
+            (renderGatewayRoleConfig (localGatewayRoleConfig selectedGateway Nothing))
+        fmap daemonNodeId mountedGateway `shouldBe` Right "node-a"
+        fmap (fmap gatewayLifecycleAuthorityScope . daemonLifecycleAuthority) mountedGateway
+          `shouldBe` Right (Just (scopeKindName (bootstrapScope selectedGateway)))
+        fmap daemonDnsWriteGate mountedGateway `shouldBe` Right Nothing
+        fmap daemonAwsCreds mountedGateway `shouldBe` Right Nothing
+        chartValues <-
+          either
+            fail
+            pure
+            (localGatewayChartValues selectedGateway [] ("runtime@sha256:" ++ replicate 64 'a'))
+        case chartValues of
+          Aeson.Object fields -> do
+            KeyMap.lookup "localRoleConfig" fields
+              `shouldBe` Just (Aeson.String (renderGatewayRoleConfig (localGatewayRoleConfig selectedGateway Nothing)))
+            case KeyMap.lookup "tier0" fields of
+              Just (Aeson.Object tier0Values)
+                | Just (Aeson.String mountedTier0) <- KeyMap.lookup "prodboxDhall" tier0Values -> do
+                    let tier0Path = anchor </> "gateway-tier0.dhall"
+                        clusterId = Text.pack (scopeKindName (bootstrapScope selectedGateway))
+                    BS8.writeFile tier0Path (TextEncoding.encodeUtf8 mountedTier0)
+                    decodedTier0 <- Tier0.decodeProjectConfigDhall tier0Path >>= either fail pure
+                    Tier0.cluster_id (Tier0.context decodedTier0) `shouldBe` clusterId
+                    let topology = Tier0.cluster_topology (Tier0.parameters decodedTier0)
+                    Topology.clusterType topology `shouldBe` Topology.ClusterTypeKind
+                    map (Topology.machineIdText . Topology.machine_id) (Topology.clusterTopologyMachines topology)
+                      `shouldBe` [clusterId]
+              _ -> expectationFailure "the Gateway chart must mount an authored Tier-0 document"
+          _ -> expectationFailure "the Gateway chart values must be a record"
+        objectStoreValues <-
+          either
+            fail
+            pure
+            (localGatewayChartValues selectedGateway [PlatformMinio] ("runtime@sha256:" ++ replicate 64 'a'))
+        case objectStoreValues of
+          Aeson.Object fields -> do
+            KeyMap.lookup "localObjectNamespace" fields `shouldBe` Just (Aeson.String "platform-minio")
+            KeyMap.lookup "probes" fields
+              `shouldBe` Just (Aeson.object ["readiness" Aeson..= Aeson.object ["path" Aeson..= ("/readyz" :: Text.Text)]])
+            KeyMap.lookup "localRoleConfig" fields
+              `shouldBe` Just
+                ( Aeson.String
+                    ( renderGatewayRoleConfig
+                        (localGatewayRoleConfig selectedGateway (Just "http://minio.platform-minio.svc.cluster.local:9000"))
+                    )
+                )
+          _ -> expectationFailure "the Gateway chart must use the selected application object store"
+        let (publishedHttp, publishedHttps) = kindPlanMappings (bootstrapKindPlan selectedGateway)
+            renderedEdge = BS8.unpack (envoyKindEdgeManifest publishedHttp publishedHttps)
+        forM_
+          [ "port: 80, nodePort: 30081"
+          , "port: 443, nodePort: 30443"
+          , "type: LoadBalancer"
+          , "commonName: Prodbox local edge CA"
+          , "isCA: true"
+          , "issuerRef: {name: local-edge-ca, kind: Issuer}"
+          ]
+          (\expected -> renderedEdge `shouldSatisfy` isInfixOf expected)
+        decodeOptionalBootstrapSource
+          path
+          (Text.replace "schema_version = 4" "schema_version = 3" versionFour)
+          `shouldReturn` Left BootstrapDecodeError
+        decodeOptionalBootstrapSource path (renderBootstrapDraft withRegistry {draftHttpNodePort = 30080})
+          `shouldReturn` Left (BootstrapInvalidKindPlan DuplicatePublicationPort)
+        decodeOptionalBootstrapSource
+          path
+          (renderBootstrapDraft withRegistry {draftRegistryHostPort = Just 28080})
+          `shouldReturn` Left (BootstrapInvalidKindPlan DuplicatePublicationPort)
+        decodeOptionalBootstrapSource
+          path
+          (renderBootstrapDraft withRegistry {draftRegistryHostPort = Just 65536})
+          `shouldReturn` Left BootstrapInvalidPort
+        let authoredPlatform = anchor </> "platform.dhall"
+            writeSelection components =
+              writeFile
+                authoredPlatform
+                (Text.unpack versionFour ++ " // { platform = { components = " ++ components ++ " } }\n")
+        writeSelection "[\"registry\", \"redis\"]"
+        validateSelectedSettingsAtPath authoredPlatform `shouldReturn` Right SelectedPlatformSettings
+        authority <- either (fail . show) pure (mkAuthorityScope "prodbox-t-run")
+        foreignAuthority <- either (fail . show) pure (mkAuthorityScope "prodbox-t-foreign")
+        desired <- readLocalPlatformSpec authoredPlatform >>= either (fail . show) pure
+        localPlatformComponents desired `shouldBe` [PlatformRegistry, PlatformRedis]
+        let canonical = localPlatformCanonical desired
+            compile scope = compileCanonicalConfig (productionConfigPayloadCompiler scope) (ConfigSchemaVersion 2)
+        compile authority canonical `shouldReturn` Right canonical
+        localPlatformReplicaCount desired PlatformApi `shouldBe` 1
+        compile foreignAuthority canonical
+          `shouldReturn` Left "local platform configuration belongs to another Authority scope"
+        replacement <- either (fail . show) pure (withLocalPlatformComponents desired [PlatformRegistry])
+        published <-
+          replaceSelectedDhall
+            authoredPlatform
+            (localPlatformSourceDigest desired)
+            (localPlatformAuthored replacement)
+        firstRead <- readLocalPlatformSpec authoredPlatform
+        repeatedRead <- readLocalPlatformSpec authoredPlatform
+        assertMutationInvariant
+          "services.deleted_selection_stays_absent"
+          ( published == SelectedDhallPublished
+              && fmap localPlatformComponents firstRead == Right [PlatformRegistry]
+              && fmap localPlatformComponents repeatedRead == Right [PlatformRegistry]
+          )
+        replaceSelectedDhall
+          authoredPlatform
+          (localPlatformSourceDigest desired)
+          (localPlatformAuthored replacement)
+          `shouldReturn` SelectedDhallAlreadyMatches
+        writeSelection "[\"redis\"]"
+        invalidSelection <- validateSelectedSettingsAtPath authoredPlatform
+        invalidSelection `shouldSatisfy` isLeft
+        let writeScaling home =
+              Text.writeFile authoredPlatform $
+                "let Policy = < Fixed : Natural | Elastic : { min : Natural, max : Natural } >\n"
+                  <> "in "
+                  <> versionFour
+                  <> " // { platform = { components = [\"registry\"] }"
+                  <> ", deployment = { api_scaling = { home_local = "
+                  <> home
+                  <> ", aws = Policy.Fixed 1 }, websocket_scaling = { home_local = Policy.Fixed 3, aws = Policy.Fixed 1 } } }"
+        writeScaling "Policy.Fixed 2"
+        validateSelectedSettingsAtPath authoredPlatform `shouldReturn` Right SelectedPlatformSettings
+        scaled <- readLocalPlatformSpec authoredPlatform >>= either (fail . show) pure
+        localPlatformReplicaCount scaled PlatformApi `shouldBe` 2
+        localPlatformReplicaCount scaled PlatformWebsocket `shouldBe` 3
+        localPlatformCanonical scaled `shouldSatisfy` (/= canonical)
+        compile authority (localPlatformCanonical scaled)
+          `shouldReturn` Right (localPlatformCanonical scaled)
+        writeScaling "Policy.Elastic { min = 1, max = 2 }"
+        validateSelectedSettingsAtPath authoredPlatform >>= (`shouldSatisfy` isLeft)
+        readLocalPlatformSpec authoredPlatform >>= (`shouldSatisfy` isLeft)
         invalid <-
           decodeOptionalBootstrapSource path (renderBootstrapDraft draft {draftHttpsHostPort = 28080})
         invalid `shouldBe` Left (BootstrapInvalidKindPlan DuplicatePublicationPort)
@@ -1722,6 +1907,85 @@ deploymentScopeSuite = describe "deployment scope coordinates" $ do
             (Right prodPlan, Right testPlan) -> requireDisjointKindPlans prodPlan testPlan `shouldBe` Left OverlappingKindHostPort
             other -> expectationFailure (show other)
         other -> expectationFailure (show other)
+
+    it "keeps a dedicated registry loopback mapping separate from LAN ingress and sibling reservations" $
+      case ( deploymentScope "/project" Production "prod" 26443
+           , deploymentScope "/project" Test "run" 26444
+           , mkIpLiteral "0.0.0.0"
+           , mkIpLiteral "127.0.0.1"
+           ) of
+        (Right production, Right testing, Right lan, Right loopback) -> do
+          let image = "sha256:" ++ replicate 64 'a'
+              pinned = "kindest/node@" ++ image
+              http = PublicationMapping 28080 30081 lan
+              https = PublicationMapping 28443 30443 lan
+              siblingHttp = PublicationMapping 29080 30081 loopback
+              siblingHttps = PublicationMapping 29443 30443 loopback
+          case ( kindPlanWithRegistry production pinned http https 25000
+               , kindPlanWithRegistry testing pinned siblingHttp siblingHttps 25000
+               ) of
+            (Right plan, Right sibling) -> do
+              kindPlanRegistryMapping plan
+                `shouldBe` Just (PublicationMapping 25000 platformRegistryNodePort loopback)
+              kindPlanHostPorts plan `shouldBe` [26443, 28080, 28443, 25000]
+              requireDisjointKindPlans plan sibling `shouldBe` Left OverlappingKindHostPort
+              let arguments = kindNodeRunArguments plan image
+              arguments `shouldSatisfy` elem "--publish=127.0.0.1:25000:30080/TCP"
+              arguments `shouldSatisfy` elem "--publish=0.0.0.0:28080:30081/TCP"
+              observedRegistryHostPort plan "127.0.0.1:25000\n" `shouldBe` Just 25000
+              observedRegistryHostPort plan "127.0.0.1:28080\n" `shouldBe` Nothing
+              observedRegistryHostPort plan "0.0.0.0:25000\n" `shouldBe` Nothing
+              observedRegistryHostPort plan "127.0.0.1:25000\n0.0.0.0:25000\n" `shouldBe` Nothing
+            other -> expectationFailure (show other)
+        other -> expectationFailure (show other)
+
+    it "requires the configured image registry directory and verifies the mirror after publication" $ do
+      let registryTable = "[plugins.'io.containerd.cri.v1.images'.registry]\n"
+          configured = registryTable <> "    config_path = '/etc/containerd/certs.d'\n"
+          node = replicate 64 'a'
+          network = replicate 64 'b'
+          networkName = "prodbox-t-run"
+          bridgeIp = "172.30.0.2"
+          readback = "server = \"http://172.30.0.2:30080\"\ncapabilities = [\"pull\", \"resolve\"]\n"
+          expected = BS8.pack readback
+      kindRegistryPathConfigured configured `shouldBe` True
+      kindRegistryPathConfigured (registryTable <> "config_path = '/other:/etc/containerd/certs.d'")
+        `shouldBe` False
+      kindRegistryPathConfigured (configured <> registryTable <> "config_path = '/other'")
+        `shouldBe` False
+      kindRegistryPathConfigured "[foreign.registry]\nconfig_path = '/etc/containerd/certs.d'"
+        `shouldBe` False
+      let remainder = "\n[plugins.'io.containerd.cri.v1.images'.pinned_images]\n  sandbox = 'retained-image'\n"
+      enableKindRegistryPath (registryTable <> "    config_path = ''\n" <> remainder)
+        `shouldBe` Right (configured <> remainder)
+      enableKindRegistryPath configured `shouldBe` Right configured
+      enableKindRegistryPath (registryTable <> "    config_path = '/foreign'\n")
+        `shouldBe` Left KindRegistryPathConflicts
+      fmap registryMirrorHosts (mkIpLiteral "172.30.0.2") `shouldBe` Right expected
+      published <- newIORef False
+      let runtime entries contents _ arguments input = case arguments of
+            ["network", "inspect", "--format", "{{.Id}}", observedNetwork]
+              | observedNetwork == networkName ->
+                  pure (Right (0, network ++ "\n", ""))
+            ["inspect", "--type=container", "--format", _, observedNode] | observedNode == node -> pure (Right (0, entries, ""))
+            ["exec", observedNode, "containerd", "config", "dump"] | observedNode == node -> pure (Right (0, Text.unpack configured, ""))
+            "exec" : "-i" : observedNode : _ | observedNode == node && input == expected -> do
+              writeIORef published True
+              pure (Right (0, "", ""))
+            ["exec", observedNode, "cat", _] | observedNode == node -> do
+              sent <- readIORef published
+              pure (if sent then Right (0, contents, "") else Left "missing publication")
+            _ -> pure (Left "unexpected runtime request")
+          binding = network ++ " " ++ bridgeIp ++ "\n"
+      configurePlatformRegistryMirror
+        (runtime (replicate 64 'c' ++ " " ++ bridgeIp ++ "\n") readback)
+        node
+        networkName
+        `shouldReturn` Left "the kind node has no address on the selected Docker network"
+      readIORef published `shouldReturn` False
+      configurePlatformRegistryMirror (runtime binding "different") node networkName
+        `shouldReturn` Left "the registry mirror read-back differs from the selected route"
+      configurePlatformRegistryMirror (runtime binding readback) node networkName `shouldReturn` Right ()
  where
   fromStringGeneration = Text.pack
   bootstrapDocument anchor environment generation api http =

@@ -1,3 +1,5 @@
+{-# LANGUAGE OverloadedStrings #-}
+
 -- | Shared Model-B object-store value types, shared by the native SigV4 client
 -- ("Prodbox.Minio.ObjectStoreNative") and its facade ("Prodbox.Minio.ObjectStore")
 -- without a circular import.
@@ -8,6 +10,7 @@ module Prodbox.Minio.ObjectStoreTypes
   , ConditionalPutResult (..)
   , ConditionalDeleteResult (..)
   , defaultObjectStoreBucket
+  , gatewayObjectStorePolicy
   , minioClusterServiceEndpoint
   , minioClusterServiceName
   , minioClusterServiceNamespace
@@ -16,6 +19,7 @@ module Prodbox.Minio.ObjectStoreTypes
   )
 where
 
+import Data.Aeson (Value, object, (.=))
 import Data.ByteString (ByteString)
 import Data.ByteString.Char8 qualified as BS8
 import Data.Text (Text)
@@ -96,3 +100,19 @@ data ConditionalDeleteResult
 
 defaultObjectStoreBucket :: String
 defaultObjectStoreBucket = "prodbox-state"
+
+-- | Gateway's application object-store user can operate in its own bucket.
+gatewayObjectStorePolicy :: Value
+gatewayObjectStorePolicy =
+  object
+    [ "Version" .= ("2012-10-17" :: String)
+    , "Statement"
+        .= [ statement ["s3:GetObject", "s3:PutObject", "s3:DeleteObject"] (bucket ++ "/*")
+           , statement ["s3:ListBucket"] bucket
+           ]
+    ]
+ where
+  bucket = "arn:aws:s3:::" ++ defaultObjectStoreBucket
+  statement :: [String] -> String -> Value
+  statement actions resource =
+    object ["Effect" .= ("Allow" :: String), "Action" .= actions, "Resource" .= [resource]]

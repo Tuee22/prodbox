@@ -244,7 +244,7 @@ settingsExtractionAwsCaseArrayDataBytes usage =
   arrays n = (n + 1) * (16 * n + 48)
 
 instance RawData Settings.ConfigFile
-instance RawData Settings.AwsCredentialsRef
+instance RawData Settings.AwsRegionSection
 instance RawData Settings.Route53Section
 instance RawData Settings.AwsSubstrateSection
 instance RawData Settings.SesSection

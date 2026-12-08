@@ -30,9 +30,11 @@ spec:
           port: {{ .Values.ports.dns }}
         - protocol: TCP
           port: {{ .Values.ports.dns }}
+    {{- if not .Values.local.enabled }}
     - to:
         - ipBlock:
             cidr: 0.0.0.0/0
       ports:
         - protocol: TCP
           port: {{ .Values.ports.publicHttps }}
+    {{- end }}

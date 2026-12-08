@@ -206,8 +206,8 @@ can write or that the data generation has survived node recreation.
 from the same projection used by the operation intent. It does not inspect
 root ownership, retained artifacts, ports, runtime, CNI or cluster state and
 does not create resources.
-`config schema` also generates `prodbox-bootstrap-types.dhall`, with Version1,
-Version2 and Version3 field types derived from the corresponding runtime
+`config schema` also generates `prodbox-bootstrap-types.dhall`, with Version1
+through Version4 field types derived from the corresponding runtime
 decoders. These types do not enforce semantic bounds; selected validation does.
 The selected-source lane currently refuses imports, so the generated schema is
 an authoring reference and an inline type annotation may be used in a selected
@@ -232,6 +232,14 @@ requires observation; setup can compare an existing destination against the
 re-entered exact draft when no pending file is present. A match reports the
 observed content only, with publication origin unverified. Setup does not
 overwrite a competing specification.
+Selected setup with `--registry-host-port PORT` authors version 4. That
+reserves `127.0.0.1:PORT` on the host for the registry and fixes its node
+port at `30080/TCP`. Give HTTP and HTTPS ingress their own node ports.
+All three host publication ports must be distinct from one another and from
+the Kubernetes API host port. The prompted publication listen address
+continues to apply to HTTP and HTTPS ingress. Versions 1 through 3 retain
+their original mappings. A selected version 4 document requires the
+separate registry port and both retained artifact declarations.
 For isolated test automation, `prodbox --config PATH config setup --fresh-test`
 accepts the same non-secret prompted coordinates but enrolls only a fresh test
 root. It refuses production, existing roots and incomplete enrollments without
@@ -280,6 +288,17 @@ legacy configuration it validates parameters and context, plus a bootstrap
 field when present; absence remains valid for legacy configurations. A partial
 legacy record is not treated as bootstrap-only. This validation does not
 establish root ownership.
+For a selected record with `bootstrap` and `platform`, validation reads both
+from the same source and checks the selected component names and dependency
+closure against the platform catalog.
+A selected kind record may carry `deployment.api_scaling` and
+`deployment.websocket_scaling` using the existing per-substrate policy type.
+The `home_local` policy for each workload is `Fixed` with a positive replica
+count. A selected bootstrap record that omits `deployment` uses one replica
+per selected workload. The Authority's accepted local configuration binds
+the supplied policies. Reconcile checks the namespace quota and current kind
+allocation before admitting a replica change and reads back the Deployment's
+fixed count after rollout.
 When both `bootstrap` and the legacy `context` are present, the bootstrap
 `deployment_id` must equal `context.cluster_id`; a mismatch is refused before
 the control diagnostic contacts Docker. A bootstrap-only diagnostic does not
@@ -291,6 +310,12 @@ use the explicit migration path owned by Phase 10.
 A context binds production/test environment, installation/run ID, root generation, control endpoints and selected application targets. AWS additionally binds the independently verified account and explicit regions. Local and AWS are explicit target constructors; checkpoint presence does not select a substrate or EKS drain target.
 
 Production uses `.data`; tests use isolated `.test-data` contexts with unique kind names, mounts, kubeconfigs, ports, object namespaces, credentials and ownership. Test generation calls the production builder with its own inputs and output path. It never rewrites or borrows the operator's production sibling.
+
+The generated `aws` section holds the non-secret `region` coordinate. The
+retained original-install reader projects the region from the previous exact
+AWS record and validates its retired reference fields without resolving them.
+The Provider Worker obtains its own deployment-scoped credential from the
+registered Target.
 
 ## Publication and component changes
 

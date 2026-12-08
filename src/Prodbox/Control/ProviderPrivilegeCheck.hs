@@ -18,24 +18,99 @@ module Prodbox.Control.ProviderPrivilegeCheck
   , privilegeHolds
   , renderPrivilegeResult
   , observeProviderPrivileges
+  , observeProviderPolicies
   ) where
 
+import Control.Concurrent.Async (concurrently)
+import Control.Monad (unless)
+import Data.Aeson qualified as Aeson
 import Data.Text (Text)
 import Data.Text qualified as Text
-import Prodbox.Aws.AdminCredentials (acquireAdminAwsCredentials)
-import Prodbox.Aws.CredentialHandle (baseCredentialHandleFromSettings)
+import Data.Text.Encoding (encodeUtf8)
 import Prodbox.Aws.Native.Iam
-  ( PolicyDecision (..)
+  ( IamRoleObservation (..)
+  , IamRolePolicyObservation (..)
+  , IamUserPolicyObservation (..)
+  , PolicyDecision (..)
+  , newIamClient
+  , observeRole
+  , observeRoleInlinePolicy
+  , observeUserInlinePolicy
   , simulatePrincipalPolicy
   )
-import Prodbox.Aws.Native.Sts qualified as NativeSts
 import Prodbox.Aws.Native.Wire (httpSend)
-import Prodbox.ControlPlane.ProviderAssumedRoleSession (lifecycleProviderRoleName)
+import Prodbox.Control.ProviderIamVerifier (withVerifiedProviderIamProgram)
+import Prodbox.Lifecycle.CredentialProvisioner.AwsAdminPermit (CredentialIamParameters)
 import Prodbox.Lifecycle.CredentialProvisioner.ProductionIam
-  ( credentialIamProgramPrincipal
-  , mkScopedLifecycleProviderIamProgram
+  ( credentialIamProgramPolicyDocument
+  , credentialIamProgramPolicyName
+  , credentialIamProgramPrincipal
+  , credentialIamProgramRoleName
+  , credentialIamProgramRolePolicyDocument
+  , credentialIamProgramRolePolicyName
+  , credentialIamProgramRoleTrustPolicy
+  , trustPoliciesEqual
   )
-import Prodbox.Vault.Host (TestSecrets (..), loadTestSecrets)
+import Prodbox.Settings (Credentials)
+
+-- | Confirm the exact persisted policies after verifying the operator's
+-- account and region against the selected Authority's credential install.
+observeProviderPolicies :: Credentials -> CredentialIamParameters -> IO (Either String Aeson.Value)
+observeProviderPolicies credentials parameters =
+  withVerifiedProviderIamProgram credentials parameters observePolicy
+ where
+  observePolicy handle account program =
+    case ( credentialIamProgramRoleName program
+         , credentialIamProgramRolePolicyName program
+         , credentialIamProgramRolePolicyDocument program
+         , credentialIamProgramRoleTrustPolicy program
+         ) of
+      (Just role, Just policy, Just expectedRole, Just expectedTrust) -> do
+        let client = newIamClient handle httpSend
+            user = credentialIamProgramPrincipal program
+        (observedUser, (observedRolePolicy, observedRole)) <-
+          concurrently
+            (observeUserInlinePolicy client user (credentialIamProgramPolicyName program))
+            (concurrently (observeRoleInlinePolicy client role policy) (observeRole client role))
+        pure $ do
+          userRead <- either (const (Left "the provider identity policy is unobservable")) Right observedUser
+          roleRead <-
+            either (const (Left "the provider role policy is unobservable")) Right observedRolePolicy
+          trustRead <- either (const (Left "the provider role is unobservable")) Right observedRole
+          case (userRead, roleRead, trustRead) of
+            ( IamUserPolicyPresent identityText
+              , IamRolePolicyPresent roleText
+              , IamRolePresent {iamRoleAssumePolicyDocument = observedTrust}
+              ) -> do
+                identityPolicy <- matchPolicy identityText (credentialIamProgramPolicyDocument program)
+                rolePolicy <- matchPolicy roleText expectedRole
+                unless
+                  (trustPoliciesEqual observedTrust expectedTrust)
+                  (Left "AWS role trust differs from the selected Provider install")
+                trustPolicy <- decodePolicy observedTrust
+                pure $
+                  Aeson.object
+                    [ "account" Aeson..= account
+                    , "identity" Aeson..= user
+                    , "role" Aeson..= role
+                    , "identity_policy" Aeson..= identityPolicy
+                    , "role_policy" Aeson..= rolePolicy
+                    , "role_trust_policy" Aeson..= trustPolicy
+                    ]
+            _ -> Left "the selected Provider identity or policy is absent"
+      _ -> pure (Left "the selected Provider install has no recorded role policy")
+
+  matchPolicy :: Text -> Text -> Either String Aeson.Value
+  matchPolicy observed expected = do
+    actual <- decodePolicy observed
+    bound <- decodePolicy expected
+    unless (actual == bound) (Left "AWS policy read-back differs from the selected Provider install")
+    pure actual
+
+  decodePolicy =
+    either (const (Left "AWS returned an invalid policy document")) Right
+      . Aeson.eitherDecodeStrict'
+      . encodeUtf8
 
 data PrivilegeExpectation = MustAllow | MustDeny
   deriving (Eq, Show)
@@ -62,8 +137,8 @@ privilegeHolds expectation decision = case expectation of
 
 -- | The user may only assume the one provider role; the role may do the
 -- registered compute, DNS and role work and nothing about users or keys.
-privilegeProbes :: Text -> Text -> [PrivilegeProbe]
-privilegeProbes account userName =
+privilegeProbes :: Text -> Text -> Text -> [PrivilegeProbe]
+privilegeProbes account userName roleName =
   [ PrivilegeProbe userArn "sts:AssumeRole" roleArn MustAllow
   , PrivilegeProbe userArn "sts:AssumeRole" (rolePrefix <> "some-other-role") MustDeny
   , PrivilegeProbe userArn "iam:CreateUser" "*" MustDeny
@@ -73,11 +148,12 @@ privilegeProbes account userName =
   , PrivilegeProbe roleArn "route53:ListHostedZones" "*" MustAllow
   , PrivilegeProbe roleArn "iam:CreateUser" "*" MustDeny
   , PrivilegeProbe roleArn "iam:CreateAccessKey" "*" MustDeny
+  , PrivilegeProbe roleArn "iam:ListUsers" "*" MustDeny
   , PrivilegeProbe roleArn "organizations:DeleteOrganization" "*" MustDeny
   ]
  where
   rolePrefix = "arn:aws:iam::" <> account <> ":role/"
-  roleArn = rolePrefix <> lifecycleProviderRoleName
+  roleArn = rolePrefix <> roleName
   userArn = "arn:aws:iam::" <> account <> ":user/" <> userName
 
 renderPrivilegeResult :: PrivilegeResult -> String
@@ -98,33 +174,18 @@ renderPrivilegeResult (PrivilegeResult probe decision) =
   lastSegment = Text.takeWhileEnd (/= ':')
 
 -- | Ask IAM. A failed simulation is a failure of the check, never a verdict.
-observeProviderPrivileges :: FilePath -> IO (Either String [PrivilegeResult])
-observeProviderPrivileges repoRoot = do
-  secrets <- loadTestSecrets repoRoot
-  admin <- acquireAdminAwsCredentials repoRoot
-  case (secrets, admin) of
-    (Nothing, _) -> pure (Left "the check needs the test-secrets.dhall fixture")
-    (Just (Left refusal), _) -> pure (Left refusal)
-    (_, Left refusal) -> pure (Left refusal)
-    (Just (Right fixture), Right credentials) ->
-      case baseCredentialHandleFromSettings credentials of
-        Left failure -> pure (Left ("elevated credential refused: " ++ show failure))
-        Right handle -> do
-          identity <- NativeSts.getCallerIdentity (NativeSts.newStsClient handle httpSend)
-          case identity of
-            Left failure -> pure (Left ("STS identity read failed: " ++ show failure))
-            Right who ->
-              case mkScopedLifecycleProviderIamProgram
-                (Text.strip (pulumi_state_backend_region fixture))
-                (NativeSts.callerIdentityAccount who)
-                lifecycleProviderRoleName
-                Nothing of
-                Left failure -> pure (Left ("the provider IAM program is invalid: " ++ show failure))
-                Right program -> do
-                  let probes = privilegeProbes (NativeSts.callerIdentityAccount who) (credentialIamProgramPrincipal program)
-                  decided <- mapM (simulateGroup handle probes) (probeGroups probes)
-                  pure (concat <$> sequence decided)
+observeProviderPrivileges
+  :: Credentials -> CredentialIamParameters -> IO (Either String [PrivilegeResult])
+observeProviderPrivileges credentials parameters =
+  withVerifiedProviderIamProgram credentials parameters simulateProgram
  where
+  simulateProgram handle account program =
+    case credentialIamProgramRoleName program of
+      Nothing -> pure (Left "the recorded Provider IAM program has no role")
+      Just roleName -> do
+        let probes = privilegeProbes account (credentialIamProgramPrincipal program) roleName
+        decided <- mapM (simulateGroup handle probes) (probeGroups probes)
+        pure (concat <$> sequence decided)
   simulateGroup handle probes (principalArn, resource) = do
     let group = [p | p <- probes, probePrincipalArn p == principalArn, probeResource p == resource]
     answer <-

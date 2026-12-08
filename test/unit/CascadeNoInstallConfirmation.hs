@@ -43,7 +43,7 @@ import Prodbox.Lifecycle.TagSweep
   )
 import Prodbox.Result (Result (..))
 import Prodbox.Settings
-  ( AwsCredentialsRef (..)
+  ( AwsRegionSection (..)
   , AwsSubstrateSection (..)
   , ConfigFile (..)
   , PulumiStateBackendSection (..)
@@ -170,7 +170,7 @@ singleFieldConfigs =
     )
   ,
     ( "aws.region"
-    , base {aws = (aws base) {awsCredentialRegion = regionText FixtureEuWest2}}
+    , base {aws = (aws base) {awsOperationalRegion = regionText FixtureEuWest2}}
     )
   ,
     ( "pulumi_state_backend.region"

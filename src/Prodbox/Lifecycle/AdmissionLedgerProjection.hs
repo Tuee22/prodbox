@@ -10,7 +10,9 @@
 -- projection of what the ledger holds; it never invents absence.
 module Prodbox.Lifecycle.AdmissionLedgerProjection
   ( ledgerJournalObservation
+  , ledgerOperationName
   , providerCredentialOperations
+  , providerCredentialOperationName
   ) where
 
 import Data.Map.Strict qualified as Map
@@ -23,6 +25,7 @@ import Prodbox.Lifecycle.Authority.Submission
   ( ClientId (..)
   , ClientSequence (..)
   , ClientSubmissions (..)
+  , OperationId (operationIdClient, operationIdSequence)
   , SubmissionLedger (..)
   , SubmissionRecord (..)
   )
@@ -32,10 +35,10 @@ ledgerJournalObservation ledger =
   JournalRead (concatMap clientOperations (Map.toList (submissionClients ledger)))
 
 clientOperations :: (ClientId, ClientSubmissions) -> [(Text, OperationState)]
-clientOperations (ClientId client, ClientSubmissions floorSequence records) =
+clientOperations (identifier@(ClientId client), ClientSubmissions floorSequence records) =
   compacted
-    ++ [ (label sequenceNumber, stateOf record)
-       | (ClientSequence sequenceNumber, record) <- Map.toAscList records
+    ++ [ (ledgerSubmissionName identifier sequenceNumber, stateOf record)
+       | (sequenceNumber, record) <- Map.toAscList records
        ]
  where
   ClientSequence floorValue = floorSequence
@@ -44,10 +47,15 @@ clientOperations (ClientId client, ClientSubmissions floorSequence records) =
   compacted
     | floorValue > 0 = [(client <> ":compacted-through-" <> naturalText floorValue, OperationSettled)]
     | otherwise = []
-  label sequenceNumber = client <> ":" <> naturalText sequenceNumber
   stateOf record = case record of
     SubmissionInFlight _ -> OperationUnresolved
     SubmissionSettled _ _ -> OperationSettled
+
+ledgerOperationName :: OperationId -> Text
+ledgerOperationName operation = ledgerSubmissionName (operationIdClient operation) (operationIdSequence operation)
+
+ledgerSubmissionName :: ClientId -> ClientSequence -> Text
+ledgerSubmissionName (ClientId client) (ClientSequence sequenceNumber) = client <> ":" <> naturalText sequenceNumber
 
 naturalText :: Natural -> Text
 naturalText = Text.pack . show

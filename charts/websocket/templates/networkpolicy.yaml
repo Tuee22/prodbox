@@ -22,16 +22,25 @@ spec:
           port: {{ .Values.websocket.port }}
   egress:
     - to:
+        {{- if .Values.local.enabled }}
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: {{ required "local Redis namespace is required" .Values.local.redisNamespace | quote }}
+          podSelector:
+            matchLabels:
+              app: redis
+        {{- else }}
         - podSelector:
             matchLabels:
               app.kubernetes.io/name: redis
+        {{- end }}
       ports:
         - protocol: TCP
           port: {{ .Values.redis.port }}
     - to:
         - namespaceSelector:
             matchLabels:
-              kubernetes.io/metadata.name: vscode
+              kubernetes.io/metadata.name: {{ if .Values.local.enabled }}{{ required "local Keycloak namespace is required" .Values.local.keycloakNamespace | quote }}{{ else }}vscode{{ end }}
           podSelector:
             matchLabels:
               app.kubernetes.io/name: keycloak
@@ -45,10 +54,14 @@ spec:
     - to:
         - namespaceSelector:
             matchLabels:
-              kubernetes.io/metadata.name: vault
+              kubernetes.io/metadata.name: {{ if .Values.local.enabled }}{{ required "local Vault namespace is required" .Values.local.vaultNamespace | quote }}{{ else }}vault{{ end }}
           podSelector:
             matchLabels:
+              {{- if .Values.local.enabled }}
+              app: vault
+              {{- else }}
               app.kubernetes.io/name: prodbox-vault
+              {{- end }}
       ports:
         - protocol: TCP
           port: {{ .Values.ports.vault }}
@@ -61,3 +74,27 @@ spec:
           port: {{ .Values.ports.dns }}
         - protocol: TCP
           port: {{ .Values.ports.dns }}
+{{- if .Values.local.enabled }}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: vault-local-websocket
+  namespace: {{ .Values.local.vaultNamespace | quote }}
+spec:
+  podSelector:
+    matchLabels: {app: vault}
+  policyTypes: [Ingress]
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: {{ .Release.Namespace | quote }}
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: websocket
+              app.kubernetes.io/instance: {{ .Release.Name | quote }}
+      ports:
+        - protocol: TCP
+          port: {{ .Values.ports.vault }}
+{{- end }}

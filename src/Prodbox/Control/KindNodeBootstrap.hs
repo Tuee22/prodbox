@@ -34,6 +34,7 @@ import Data.ByteString qualified as ByteString
 import Data.ByteString.Char8 qualified as ByteString8
 import Data.ByteString.Lazy qualified as LazyByteString
 import Data.Char (chr)
+import Data.Maybe (isJust)
 import Data.Text qualified as Text
 import Data.Text.Encoding qualified as TextEncoding
 import Data.Text.Encoding.Error qualified as TextError
@@ -41,10 +42,17 @@ import Data.Vector qualified as Vector
 import Prodbox.Aws.SigV4 (hexSha256)
 import Prodbox.Config.BootstrapProjection
   ( BootstrapProjection
+  , bootstrapKindPlan
   , bootstrapRuntimeSocket
   , bootstrapScope
   )
 import Prodbox.Config.DeploymentScope (scopeKindName, withScopeRootDescriptor)
+import Prodbox.Config.KindPlan (kindPlanRegistryMapping)
+import Prodbox.Config.KindRegistry
+  ( enableKindRegistryPath
+  , kindRegistryHostsDirectory
+  , kindRegistryPathConfigured
+  )
 import Prodbox.Control.KindDockerReadGate (KindDockerReply (..))
 import Prodbox.Control.KindKubeconfigYaml (decodeBoundedYamlDocuments)
 import Prodbox.Subprocess
@@ -69,6 +77,7 @@ data BootstrapStep
   | StepLabel
   | StepCniCreate
   | StepStorageApply
+  | StepRegistryConfig
   deriving (Eq, Show, Enum, Bounded)
 
 data BootstrapRequest
@@ -85,6 +94,7 @@ bootstrapStepSlug step = case step of
   StepLabel -> "label"
   StepCniCreate -> "cni"
   StepStorageApply -> "storage"
+  StepRegistryConfig -> "registry-config"
 
 admin :: String
 admin = "--kubeconfig=/etc/kubernetes/admin.conf"
@@ -163,13 +173,18 @@ data StepState
   deriving (Eq, Show)
 
 -- The step that must have succeeded before this one may start.
-prerequisite :: BootstrapStep -> Maybe BootstrapStep
-prerequisite step = case step of
+prerequisite :: BootstrapProjection -> BootstrapStep -> Maybe BootstrapStep
+prerequisite bootstrap step = case step of
+  StepInit | registryConfigurationRequired bootstrap -> Just StepRegistryConfig
   StepInit -> Nothing
   StepTaint -> Just StepInit
   StepLabel -> Just StepTaint
   StepCniCreate -> Just StepLabel
   StepStorageApply -> Just StepLabel
+  StepRegistryConfig -> Nothing
+
+registryConfigurationRequired :: BootstrapProjection -> Bool
+registryConfigurationRequired = isJust . kindPlanRegistryMapping . bootstrapKindPlan
 
 attemptName, resultName :: BootstrapStep -> FilePath
 attemptName step = "kind-node-bootstrap-" ++ bootstrapStepSlug step ++ "-attempt.json"
@@ -380,6 +395,46 @@ innerCommand step = case step of
     ]
   StepCniCreate -> ["kubectl", "create", admin, "-f", "-"]
   StepStorageApply -> ["kubectl", admin, "apply", "-f", "-"]
+  StepRegistryConfig -> ["sh", "-eu", "-c", registryConfigurationInstall]
+
+registryConfigurationInstall :: String
+registryConfigurationInstall =
+  unlines
+    [ "config=/etc/containerd/config.toml"
+    , "directory=" ++ kindRegistryHostsDirectory
+    , "test -f \"$config\" && test ! -L \"$config\" || exit 1"
+    , "test ! -L \"$directory\""
+    , "install -m 0755 -d -- \"$directory\""
+    , "temporary=$(mktemp /etc/containerd/.prodbox-config.XXXXXXXX)"
+    , "trap 'rm -f -- \"$temporary\"' EXIT"
+    , "cat > \"$temporary\""
+    , "containerd --config \"$temporary\" config dump >/dev/null"
+    , "if ! cmp -s \"$config\" \"$temporary\"; then"
+    , "  chown --reference=\"$config\" -- \"$temporary\""
+    , "  chmod --reference=\"$config\" -- \"$temporary\""
+    , "  sync -f -- \"$temporary\""
+    , "  mv -T -- \"$temporary\" \"$config\""
+    , "  sync -f -- \"$config\""
+    , "  systemctl restart containerd.service"
+    , "fi"
+    , "systemctl is-active --quiet containerd.service"
+    ]
+
+registryConfigurationRead :: BootstrapProjection -> String -> IO (Maybe Text.Text)
+registryConfigurationRead bootstrap identifier = do
+  result <- execInside bootstrap identifier ["containerd", "config", "dump"] False ByteString.empty
+  pure $ case result of
+    Just (0, output, _) -> either (const Nothing) Just (TextEncoding.decodeUtf8' output)
+    _ -> Nothing
+
+prepareRegistryConfiguration :: BootstrapProjection -> String -> String -> IO KindDockerReply
+prepareRegistryConfiguration bootstrap operation identifier = do
+  observed <- registryConfigurationRead bootstrap identifier
+  case observed of
+    Nothing -> pure (refusedReply "kind node registry configuration was unobservable")
+    Just source -> case enableKindRegistryPath source of
+      Left failure -> pure (refusedReply ("kind node registry configuration refused: " ++ show failure))
+      Right selected -> runStep bootstrap operation identifier StepRegistryConfig (TextEncoding.encodeUtf8 selected)
 
 manifestPath :: BootstrapStep -> FilePath
 manifestPath step = case step of
@@ -395,8 +450,14 @@ bootstrapReadReply bootstrap operation request verified = do
   container <- verified
   case (container, request) of
     (Nothing, _) -> pure (refusedReply "kind node observation unavailable")
+    (Just identifier, RequestStep StepInit)
+      | registryConfigurationRequired bootstrap -> do
+          configured <- prepareRegistryConfiguration bootstrap operation identifier
+          case configured of
+            KindDockerReply 0 _ _ -> runStep bootstrap operation identifier StepInit ByteString.empty
+            failure -> pure failure
     (Just identifier, RequestStep step)
-      | step `notElem` [StepCniCreate, StepStorageApply] ->
+      | step `notElem` [StepCniCreate, StepStorageApply, StepRegistryConfig] ->
           runStep bootstrap operation identifier step ByteString.empty
     (Just _, RequestStep _) -> pure (refusedReply "kind request requires input")
     (Just identifier, RequestReadManifest step) -> gated step (readFile' identifier (manifestPath step))
@@ -412,7 +473,7 @@ bootstrapReadReply bootstrap operation request verified = do
     let before = case request of
           RequestReadAdmin -> [StepStorageApply]
           RequestInspect _ -> [StepStorageApply]
-          _ -> maybe [] pure (prerequisite step)
+          _ -> maybe [] pure (prerequisite bootstrap step)
     states <- mapM (observeStep bootstrap) before
     if all (== StepSucceeded) states
       then action
@@ -461,7 +522,10 @@ runStep
 runStep bootstrap operation identifier step payload = do
   before <- observeStep bootstrap step
   ordered <-
-    maybe (pure True) (\p -> (== StepSucceeded) <$> observeStep bootstrap p) (prerequisite step)
+    maybe
+      (pure True)
+      (\p -> (== StepSucceeded) <$> observeStep bootstrap p)
+      (prerequisite bootstrap step)
   case (before, ordered) of
     (StepMissing, True) -> do
       let argv = innerCommand step
@@ -479,7 +543,21 @@ runStep bootstrap operation identifier step payload = do
       if not recorded
         then pure (refusedReply "kind step attempt record refused")
         else do
-          ran <- execInside bootstrap identifier argv (step `elem` [StepCniCreate, StepStorageApply]) payload
+          reply <-
+            execInside
+              bootstrap
+              identifier
+              argv
+              (step `elem` [StepCniCreate, StepStorageApply, StepRegistryConfig])
+              payload
+          ran <- case (step, reply) of
+            (StepRegistryConfig, Just (0, out, _)) -> do
+              observed <- registryConfigurationRead bootstrap identifier
+              pure $
+                if maybe False kindRegistryPathConfigured observed
+                  then reply
+                  else Just (1, out, "kind node registry configuration read-back failed")
+            _ -> pure reply
           case ran of
             Nothing -> pure (refusedReply "kind step outcome unconfirmed; attempt retained")
             Just (code, out, err) -> do

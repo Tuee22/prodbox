@@ -23,7 +23,7 @@ import Control.Exception (IOException, bracket, try)
 import Control.Monad (forM, forM_)
 import Data.Bits ((.&.))
 import Data.Either (isRight)
-import Data.List (isPrefixOf, nub, stripPrefix)
+import Data.List (isPrefixOf, nub, sort, stripPrefix)
 import Data.Maybe (isJust, mapMaybe)
 import Foreign.C.Error (throwErrnoIfMinus1_)
 import Foreign.C.String (CString, withCString)
@@ -111,6 +111,7 @@ import Prodbox.Control.KindNetworkRecovery
   )
 import Prodbox.Control.KindNodeBootstrap
   ( JournalRecordObservation (..)
+  , bootstrapStepSlug
   , observeJournalRecord
   , writeJournalRecord
   )
@@ -779,7 +780,7 @@ ownerArchiveRecords operation =
   , "node-image-result.json"
   ]
     ++ [ "kind-node-bootstrap-" ++ stage ++ "-" ++ record ++ ".json"
-       | stage <- ["cni", "init", "label", "storage", "taint"]
+       | stage <- sort (map bootstrapStepSlug [minBound .. maxBound])
        , record <- ["attempt", "result"]
        ]
     ++ [ "kind-network-probe-prodbox-netcheck-" ++ take 12 operation ++ "-" ++ record ++ ".json"

@@ -1,3 +1,4 @@
+{{- if not .Values.localRoleConfig }}
 {{- /*
 NodePort exposing the gateway daemon's REST port to the operator host on a
 stable port. The host CLI calls the gateway via 127.0.0.1:<nodePort> per
@@ -25,3 +26,4 @@ spec:
       targetPort: rest
       nodePort: {{ .Values.nodePort.rest }}
       protocol: TCP
+{{- end }}

@@ -83,13 +83,13 @@ import Data.Aeson
 import Data.Aeson.Encode.Pretty qualified as AesonPretty
 import Data.Aeson.Key qualified as Key
 import Data.Aeson.KeyMap qualified as KeyMap
+import Data.Bifunctor (first)
 import Data.ByteString.Lazy.Char8 qualified as BL8
 import Data.Char (isAlphaNum, isAsciiLower, isAsciiUpper, isSpace, toLower)
 import Data.List
   ( findIndex
   , intercalate
   , isPrefixOf
-  , transpose
   )
 import Data.Set qualified as Set
 import Data.Text (Text)
@@ -104,6 +104,9 @@ import Prodbox.Aws.AdminCredentials
   , sessionTokenPromptShape
   , validateAdminCredentialsInput
   )
+import Prodbox.Aws.CredentialHandle (baseCredentialHandleFromSettings)
+import Prodbox.Aws.Native.ServiceQuotas qualified as NativeQuota
+import Prodbox.Aws.Native.Wire (httpSend)
 import Prodbox.Aws.StsIdentity
   ( StsPrincipal (..)
   , parseStsIdentityArn
@@ -124,9 +127,7 @@ import Prodbox.CLI.Command
   , runPlanWithOptions
   )
 import Prodbox.CLI.Interactive
-  ( awsCheckQuotasGuard
-  , awsRequestQuotasGuard
-  , configSetupGuard
+  ( configSetupGuard
   , requireInteractiveTty
   )
 import Prodbox.CLI.Output
@@ -217,7 +218,7 @@ import Prodbox.Scaling.Spot
   )
 import Prodbox.Settings
   ( AcmeSection (..)
-  , AwsCredentialsRef (..)
+  , AwsRegionSection (..)
   , AwsSubstrateSection (..)
   , CapacitySection (..)
   , ConfigFile (..)
@@ -234,8 +235,6 @@ import Prodbox.Settings
   , defaultConfigFile
   , loadConfigFile
   , parsePublicEdgeAdvertisementMode
-  , requireSesCaptureBucket
-  , validateAndLoadBootstrapSettings
   , validateAndLoadSettings
   , validateAwsBootstrapConfig
   , validateConfigWithContext
@@ -410,12 +409,6 @@ longLivedResourceNames = ResourceClass.resourceNamesOfClass ResourceClass.LongLi
 
 data AwsCheckQuotasInput = AwsCheckQuotasInput
   { awsCheckQuotasAdminCredentials :: Credentials
-  }
-  deriving (Eq, Show)
-
-data AwsRequestQuotasInput = AwsRequestQuotasInput
-  { awsRequestQuotasAdminCredentials :: Credentials
-  , awsRequestQuotasPolicyTierInput :: PolicyTier
   }
   deriving (Eq, Show)
 
@@ -641,33 +634,6 @@ runInteractiveConfigSetupWithPlan repoRoot planOptions = do
 executeAwsCommand :: FilePath -> AwsCommand -> IO ExitCode
 executeAwsCommand repoRoot command =
   case command of
-    AwsPolicy policyTier -> do
-      -- Sprint 1.91: the printed grant names the configured capture bucket or
-      -- is not printed at all. Substituting a compiled name here would produce
-      -- a valid-looking policy for the wrong bucket.
-      --
-      -- The Tier-0 bootstrap loader, not the in-force one: this command prints
-      -- the grant an operator installs in order to *create* the identity the
-      -- Lifecycle Authority later runs as, so it must not require a reachable
-      -- Authority to answer.
-      settingsResult <- validateAndLoadBootstrapSettings repoRoot
-      case settingsResult >>= requireSesCaptureBucket of
-        Left err -> do
-          writeError (fatalError (Text.pack err))
-          pure (ExitFailure 1)
-        Right captureBucket -> do
-          writeOutput (buildIamPolicyJson captureBucket policyTier)
-          pure ExitSuccess
-    AwsCheckQuotas -> do
-      input <- interactiveAwsCheckQuotasInput repoRoot
-      statuses <- applyAwsCheckQuotas repoRoot input
-      writeOutput (renderQuotaTable "Supported AWS Quotas" statuses)
-      pure ExitSuccess
-    AwsRequestQuotas policyTier -> do
-      input <- interactiveAwsRequestQuotasInput repoRoot policyTier
-      statuses <- applyAwsRequestQuotas repoRoot input
-      writeOutput (renderQuotaTable "Requested AWS Quotas" statuses)
-      pure ExitSuccess
     AwsReapTestEbs confirmed -> do
       if confirmed
         then runAwsReapTestEbs repoRoot
@@ -973,24 +939,6 @@ interactiveConfigSetupInput repoRoot = do
     websocketReplicas
     manualPvHostRootRaw
     (if policyIndex == 0 then PolicyFull else PolicyCore)
-
-interactiveAwsCheckQuotasInput :: FilePath -> IO AwsCheckQuotasInput
-interactiveAwsCheckQuotasInput repoRoot = do
-  requireInteractiveTty awsCheckQuotasGuard
-  writeOutputLine "AWS quota inspection reads the supported Service Quotas targets without changing"
-  writeOutputLine "the Dhall config or creating IAM users."
-  writeOutputLine ""
-  credentials <- promptAdminCredentialsWithRegionChoice repoRoot
-  AwsCheckQuotasInput <$> validateAdminCredentialsInput credentials
-
-interactiveAwsRequestQuotasInput :: FilePath -> PolicyTier -> IO AwsRequestQuotasInput
-interactiveAwsRequestQuotasInput repoRoot policyTier = do
-  requireInteractiveTty awsRequestQuotasGuard
-  writeOutputLine "AWS quota requests submit increases only for supported targets that are still"
-  writeOutputLine "below the required threshold."
-  writeOutputLine ""
-  credentials <- promptAdminCredentialsWithRegionChoice repoRoot
-  AwsRequestQuotasInput <$> validateAdminCredentialsInput credentials <*> pure policyTier
 
 showAwsAccountGuidance :: IO ()
 showAwsAccountGuidance = do
@@ -1510,10 +1458,8 @@ clearOperationalAwsConfig _repoRoot _adminCreds =
     "Lifecycle-provider credential revocation requires the authenticated Credential Provisioner; host Target-material deletion is disabled"
 
 applyAwsCheckQuotas :: FilePath -> AwsCheckQuotasInput -> IO [QuotaStatus]
-applyAwsCheckQuotas repoRoot input =
-  mapM
-    (\spec -> ensureServiceQuota repoRoot (awsCheckQuotasAdminCredentials input) spec False)
-    fullQuotaSpecs
+applyAwsCheckQuotas _repoRoot input =
+  traverse (observeQuotaStatus (awsCheckQuotasAdminCredentials input)) fullQuotaSpecs
 
 applyAwsRegionQuotaPreflight
   :: FilePath -> AwsCheckQuotasInput -> IO (Either StorageCapacityRefusal ())
@@ -1615,12 +1561,6 @@ quotaStatusRegionObservation status =
     , regionQuotaMeetsTarget = quotaStatusMeetsTarget status
     }
 
-applyAwsRequestQuotas :: FilePath -> AwsRequestQuotasInput -> IO [QuotaStatus]
-applyAwsRequestQuotas repoRoot input =
-  mapM
-    (\spec -> ensureServiceQuota repoRoot (awsRequestQuotasAdminCredentials input) spec True)
-    (quotaSpecsForTier (awsRequestQuotasPolicyTierInput input))
-
 -- | The single pure builder that interprets a 'ConfigSetupInput' into the
 -- updated non-secret 'ConfigFile' — the @demoInit@ analog (Sprint 1.50). Both
 -- production @config setup@ ('applyConfigSetup') and the test harness
@@ -1635,7 +1575,7 @@ configFromSetupInput currentConfig input =
   currentConfig
     { aws =
         (aws currentConfig)
-          { awsCredentialRegion = region (configSetupAdminCredentialsInput input)
+          { awsOperationalRegion = region (configSetupAdminCredentialsInput input)
           }
     , route53 = Route53Section {zone_id = configSetupRoute53ZoneIdInput input}
     , domain =
@@ -2088,7 +2028,7 @@ existingHarnessConfigDisposition repoRoot config projectConfig tier0Exists subst
     , ("ses.capture_bucket", capture_bucket (ses config))
     , ("pulumi_state_backend.bucket_name", psbBucketName (pulumi_state_backend config))
     , ("pulumi_state_backend.region", psbRegion (pulumi_state_backend config))
-    , ("aws.region", awsCredentialRegion (aws config))
+    , ("aws.region", awsOperationalRegion (aws config))
     , ("aws_substrate.subzone_name", subzone_name (aws_substrate config))
     ]
   isHarnessOwnedConfig candidate =
@@ -2178,97 +2118,34 @@ nonEmptyText value =
   let stripped = Text.strip value
    in if Text.null stripped then Nothing else Just stripped
 
-ensureServiceQuota :: FilePath -> Credentials -> QuotaSpec -> Bool -> IO QuotaStatus
-ensureServiceQuota repoRoot adminCredentials spec requestIfNeeded = do
-  primaryOutput <-
-    runAwsCliCompleted
-      repoRoot
-      adminCredentials
-      [ "service-quotas"
-      , "get-service-quota"
-      , "--service-code"
-      , Text.unpack (quotaServiceCode spec)
-      , "--quota-code"
-      , Text.unpack (quotaCode spec)
-      ]
-  (quotaObject, sourceLabel) <-
-    if processExitCode primaryOutput == ExitSuccess
-      then do
-        value <-
-          liftAwsEither
-            (decodeJsonPayload (Text.unpack (quotaDisplayName spec)) (processStdout primaryOutput))
-        payload <- liftAwsEither (requireObject (Text.unpack (quotaDisplayName spec)) value)
-        quotaPayload <-
-          liftAwsEither (requireObjectField (Text.unpack (quotaDisplayName spec)) "Quota" payload)
-        pure (quotaPayload, "current")
-      else do
-        fallbackOutput <-
-          runAwsCliCompleted
-            repoRoot
-            adminCredentials
-            [ "service-quotas"
-            , "get-aws-default-service-quota"
-            , "--service-code"
-            , Text.unpack (quotaServiceCode spec)
-            , "--quota-code"
-            , Text.unpack (quotaCode spec)
-            ]
-        fallbackPayloadText <-
-          liftAwsEither (requireCommandSuccess (Text.unpack (quotaDisplayName spec)) fallbackOutput)
-        value <- liftAwsEither (decodeJsonPayload (Text.unpack (quotaDisplayName spec)) fallbackPayloadText)
-        payload <- liftAwsEither (requireObject (Text.unpack (quotaDisplayName spec)) value)
-        quotaPayload <-
-          liftAwsEither (requireObjectField (Text.unpack (quotaDisplayName spec)) "Quota" payload)
-        pure (quotaPayload, "default")
-  currentValue <-
-    liftAwsEither (requireNumberField (Text.unpack (quotaDisplayName spec)) "Value" quotaObject)
-  let meetsTarget = currentValue >= quotaTargetValue spec
-      baseStatus =
-        QuotaStatus
-          { quotaStatusDisplayName = quotaDisplayName spec
-          , quotaStatusServiceCode = quotaServiceCode spec
-          , quotaStatusQuotaCode = quotaCode spec
-          , quotaStatusCurrentValue = currentValue
-          , quotaStatusTargetValue = quotaTargetValue spec
-          , quotaStatusSource = sourceLabel
-          , quotaStatusMeetsTarget = meetsTarget
-          , quotaStatusRequestStatus = Nothing
-          , quotaStatusNote = Nothing
-          }
-  if meetsTarget || not requestIfNeeded
-    then pure baseStatus
-    else do
-      requestOutput <-
-        runAwsCliCompleted
-          repoRoot
-          adminCredentials
-          [ "service-quotas"
-          , "request-service-quota-increase"
-          , "--service-code"
-          , Text.unpack (quotaServiceCode spec)
-          , "--quota-code"
-          , Text.unpack (quotaCode spec)
-          , "--desired-value"
-          , formatDouble (quotaTargetValue spec)
-          ]
-      if processExitCode requestOutput /= ExitSuccess
-        then
-          pure
-            baseStatus
-              { quotaStatusRequestStatus = Just "error"
-              , quotaStatusNote = Just (Text.pack (errorDetail requestOutput))
-              }
-        else do
-          requestValue <-
-            liftAwsEither
-              (decodeJsonPayload (Text.unpack (quotaDisplayName spec)) (processStdout requestOutput))
-          requestPayload <- liftAwsEither (requireObject (Text.unpack (quotaDisplayName spec)) requestValue)
-          requestedQuota <-
-            liftAwsEither
-              (requireObjectField (Text.unpack (quotaDisplayName spec)) "RequestedQuota" requestPayload)
-          requestStatus <-
-            liftAwsEither (requireTextField (Text.unpack (quotaDisplayName spec)) "Status" requestedQuota)
-          pure baseStatus {quotaStatusRequestStatus = Just requestStatus}
+observeQuotaStatus :: Credentials -> QuotaSpec -> IO QuotaStatus
+observeQuotaStatus adminCredentials spec = do
+  handle <-
+    liftAwsEither
+      ( first
+          (const "Cannot sign a quota observation with the selected credential.")
+          (baseCredentialHandleFromSettings adminCredentials)
+      )
+  observed <-
+    NativeQuota.getServiceQuotaWithDefault handle httpSend (quotaServiceCode spec) (quotaCode spec)
+  (quota, source) <-
+    liftAwsEither $
+      first
+        (const ("Cannot independently observe the AWS quota " ++ Text.unpack (quotaDisplayName spec)))
+        observed
+  let value = NativeQuota.serviceQuotaValue quota
+  pure
+    QuotaStatus
+      { quotaStatusDisplayName = quotaDisplayName spec
+      , quotaStatusServiceCode = quotaServiceCode spec
+      , quotaStatusQuotaCode = quotaCode spec
+      , quotaStatusCurrentValue = value
+      , quotaStatusTargetValue = quotaTargetValue spec
+      , quotaStatusSource = source
+      , quotaStatusMeetsTarget = value >= quotaTargetValue spec
+      , quotaStatusRequestStatus = Nothing
+      , quotaStatusNote = Nothing
+      }
 
 listAwsRegions :: FilePath -> Credentials -> IO [RegionChoice]
 listAwsRegions repoRoot adminCredentials = do
@@ -2533,12 +2410,6 @@ operationalIdentityFromArn arn =
     Just (StsAssumedRole role session) -> OperationalIdentityAssumedRole role session
     _ -> OperationalIdentityNonUserArn arn
 
-quotaSpecsForTier :: PolicyTier -> [QuotaSpec]
-quotaSpecsForTier policyTier =
-  case policyTier of
-    PolicyCore -> baselineQuotaSpecs
-    PolicyFull -> fullQuotaSpecs
-
 renderConfigSetupResult :: ConfigSetupResult -> String
 renderConfigSetupResult result =
   unlines
@@ -2567,28 +2438,6 @@ validateHostedZoneAlignment fqdn zoneName
   lowerZone = Text.toLower (Text.strip zoneName)
   normalizedZone = Text.unpack lowerZone
 
-renderQuotaTable :: String -> [QuotaStatus] -> String
-renderQuotaTable title statuses =
-  unlines
-    ([title, renderRow widths headerRow, renderSeparator widths] ++ map (renderRow widths) bodyRows)
- where
-  headerRow = ["Quota", "Current", "Target", "Meets Target", "Request Status", "Note"]
-  bodyRows = map quotaStatusRow statuses
-  widths = map maximum (transpose (map (map length) (headerRow : bodyRows)))
-  renderRow columnWidths columns = intercalate " | " (zipWith padRight columnWidths columns)
-  renderSeparator columnWidths = intercalate "-+-" (map (`replicate` '-') columnWidths)
-  padRight width value = value ++ replicate (width - length value) ' '
-
-quotaStatusRow :: QuotaStatus -> [String]
-quotaStatusRow status =
-  [ Text.unpack (quotaStatusDisplayName status)
-  , formatDouble (quotaStatusCurrentValue status)
-  , formatDouble (quotaStatusTargetValue status)
-  , if quotaStatusMeetsTarget status then "yes" else "no"
-  , maybe "" Text.unpack (quotaStatusRequestStatus status)
-  , maybe "" Text.unpack (quotaStatusNote status)
-  ]
-
 renderPolicyTier :: PolicyTier -> String
 renderPolicyTier policyTier =
   case policyTier of
@@ -2607,7 +2456,7 @@ renderPolicyTier policyTier =
 currentRegionDefault :: FilePath -> IO (Maybe AwsRegion)
 currentRegionDefault repoRoot = do
   config <- loadConfigForWrite repoRoot
-  pure (either (const Nothing) Just (mkAwsRegion (awsCredentialRegion (aws config))))
+  pure (either (const Nothing) Just (mkAwsRegion (awsOperationalRegion (aws config))))
 
 loadConfigForWrite :: FilePath -> IO ConfigFile
 loadConfigForWrite repoRoot = do
@@ -2680,12 +2529,6 @@ requireArrayField context fieldName objectValue =
     Just (Array arrayValue) -> Right arrayValue
     _ -> Left (context ++ " missing required array field " ++ fieldName)
 
-requireObjectField :: String -> String -> Object -> Either String Object
-requireObjectField context fieldName objectValue =
-  case KeyMap.lookup (Key.fromString fieldName) objectValue of
-    Just (Object nestedObject) -> Right nestedObject
-    _ -> Left (context ++ " missing required object field " ++ fieldName)
-
 requireTextField :: String -> String -> Object -> Either String Text
 requireTextField context fieldName objectValue =
   case KeyMap.lookup (Key.fromString fieldName) objectValue of
@@ -2697,12 +2540,6 @@ optionalTextField fieldName objectValue =
   case KeyMap.lookup (Key.fromString fieldName) objectValue of
     Just (String textValue) | Text.strip textValue /= "" -> Just textValue
     _ -> Nothing
-
-requireNumberField :: String -> String -> Object -> Either String Double
-requireNumberField context fieldName objectValue =
-  case KeyMap.lookup (Key.fromString fieldName) objectValue of
-    Just (Number numericValue) -> Right (realToFrac numericValue)
-    _ -> Left (context ++ " missing required numeric field " ++ fieldName)
 
 normalizeOptionalText :: Text -> Maybe Text
 normalizeOptionalText value =
@@ -2754,12 +2591,6 @@ trim :: String -> String
 trim = dropWhileEnd isSpace . dropWhile isSpace
  where
   dropWhileEnd predicate = reverse . dropWhile predicate . reverse
-
-formatDouble :: Double -> String
-formatDouble value =
-  if fromInteger (round value) == value
-    then show (round value :: Integer)
-    else show value
 
 errorDetail :: ProcessOutput -> String
 errorDetail output =

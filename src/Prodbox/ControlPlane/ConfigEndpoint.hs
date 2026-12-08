@@ -76,6 +76,7 @@ import Prodbox.Lifecycle.Authority.Config
   , InForceConfig (..)
   , SchemaValidity (..)
   )
+import Prodbox.Lifecycle.Authority.Submission (OperationId)
 import Prodbox.Runtime.Role (RuntimeRole (..))
 
 -- | A caller may request exactly its own compiled projection.  Keeping this
@@ -173,6 +174,7 @@ data ConfigProposeCasResponse
   | ConfigProposalInvalid !Text
   | ConfigProposalConflict !ConfigObservation
   | ConfigProposalUnavailable !Text
+  | ConfigProposalLocalOperationPending !OperationId
   deriving stock (Eq, Show, Generic)
   deriving anyclass (Serialise)
 
@@ -186,7 +188,8 @@ data ConfigEndpointResult response
 -- aggregate repository remain independent of Dhall and filesystem layout.
 data ConfigPayloadCompiler m = ConfigPayloadCompiler
   { compileCanonicalConfig
-      :: ByteString
+      :: ConfigSchemaVersion
+      -> ByteString
       -> m (Either Text ByteString)
   , compileConfigProjection
       :: ConfigProjectionScope
@@ -249,14 +252,18 @@ aggregateConfigAuthorityRepository
   :: (Monad m)
   => AuthorityAdmissionRepository m revision
   -> ConfigBlobStore m
+  -> ConfigBlobStore m
   -> ConfigPayloadCompiler m
   -> ConfigAuthorityRepository m
-aggregateConfigAuthorityRepository authorityRepository blobStore compiler =
+aggregateConfigAuthorityRepository authorityRepository cloudStore localStore compiler =
   ConfigAuthorityRepository
     { observeAuthorityConfig = observeCurrent
     , proposeAuthorityConfig = propose
     }
  where
+  store (ConfigSchemaVersion 2) = localStore
+  store _ = cloudStore
+
   observeCurrent scope = do
     observed <- readAuthorityAdmission authorityRepository
     case observed of
@@ -290,7 +297,7 @@ aggregateConfigAuthorityRepository authorityRepository blobStore compiler =
   observeReferenced current = do
     observed <-
       observeConfigBlob
-        blobStore
+        (store (inForceSchema current))
         (inForceDigest current)
         (inForceReference current)
     pure $ case observed of
@@ -305,7 +312,7 @@ aggregateConfigAuthorityRepository authorityRepository blobStore compiler =
     | ByteString.length proposedBytes > configPayloadMaximumBytes =
         pure (ConfigProposalInvalid "config proposal exceeds the compiled bound")
     | otherwise = do
-        compiled <- compileCanonicalConfig compiler proposedBytes
+        compiled <- compileCanonicalConfig compiler (configProposeSchema request) proposedBytes
         case compiled of
           Left detail -> pure (ConfigProposalInvalid detail)
           Right canonicalBytes
@@ -325,6 +332,8 @@ aggregateConfigAuthorityRepository authorityRepository blobStore compiler =
           case decideAuthorityConfigProposal schemaValidity current preliminary of
             AuthorityConfigProposalRefusedByGate refusal ->
               pure (ConfigProposalRefusedByGate refusal)
+            AuthorityConfigProposalLocalOperationPending operation ->
+              pure (ConfigProposalLocalOperationPending operation)
             AuthorityConfigProposalDecided decision -> case decision of
               ConfigProposeRefused refusal -> pure (ConfigProposalRefused refusal)
               ConfigProposeNoop inForce -> confirmNoop inForce
@@ -343,7 +352,7 @@ aggregateConfigAuthorityRepository authorityRepository blobStore compiler =
         ConfigBlobUnobservable detail -> ConfigProposalUnavailable detail
 
     publishAndPromote snapshot digest canonicalBytes = do
-      replicated <- replicateConfigBlob blobStore digest canonicalBytes
+      replicated <- replicateConfigBlob (store (configProposeSchema request)) digest canonicalBytes
       case replicated of
         Left detail -> pure (ConfigProposalUnavailable detail)
         Right reference -> do
@@ -354,6 +363,8 @@ aggregateConfigAuthorityRepository authorityRepository blobStore compiler =
           case decision of
             AuthorityConfigProposalRefusedByGate refusal ->
               pure (ConfigProposalRefusedByGate refusal)
+            AuthorityConfigProposalLocalOperationPending operation ->
+              pure (ConfigProposalLocalOperationPending operation)
             AuthorityConfigProposalDecided (ConfigProposeRefused refusal) ->
               pure (ConfigProposalRefused refusal)
             AuthorityConfigProposalDecided decided -> do
@@ -408,6 +419,7 @@ aggregateConfigAuthorityRepository authorityRepository blobStore compiler =
 
     schemaValidity = case configProposeSchema request of
       ConfigSchemaVersion 1 -> SchemaSupported
+      ConfigSchemaVersion 2 -> SchemaSupported
       ConfigSchemaVersion _ -> SchemaUnsupported
 
   responseForDecision decision actual = case decision of

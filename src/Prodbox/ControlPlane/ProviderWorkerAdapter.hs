@@ -29,6 +29,7 @@ module Prodbox.ControlPlane.ProviderWorkerAdapter
   , ProviderMutation (..)
   , ProviderReadOnly (..)
   , ProviderIntentCapabilities (..)
+  , ProviderIntentOperation (..)
   , ProviderNarrowSessionRunner (..)
   , ProviderWorkCompletion (..)
   , ProviderWorkDurableState
@@ -165,6 +166,7 @@ import Prodbox.Lifecycle.ProviderWorker.ProviderWork
   , validateProviderStackConfig
   , validateTestVpcCanaryRef
   )
+import Prodbox.Lifecycle.StorageCanary qualified as Canary
 import Prodbox.Lifecycle.Teardown.ResourceScopeBindings
 
 -- | Authoritative observation of one mutation's exact postcondition.
@@ -335,7 +337,13 @@ data ProviderIntentCapabilities m session = ProviderIntentCapabilities
       -> InviteMailPublicKey
       -> ProviderReadOnly m session
   , plantTestVpcCanaryCapability
-      :: ProviderNativeStackFamilyRef -> TestVpcCanaryRequest -> ProviderMutation m session
+      :: ProviderNativeStackFamilyRef
+      -> TestVpcCanaryRequest
+      -> ProviderMutation m session
+  , storageCanaryCapability
+      :: Canary.StorageCanaryAction
+      -> Canary.StorageCanaryScope
+      -> ProviderIntentOperation m session
   , ensureRetainedEbsVolumesCapability
       :: Text
       -> Text
@@ -553,6 +561,7 @@ validateProviderIntent intent = case intent of
   ObserveProviderAwsScope -> Right ()
   ObserveProviderReadiness probe -> case probe of
     ProviderReadinessStsIdentity -> Right ()
+    ProviderReadinessDeniedIamRead -> Right ()
     ProviderReadinessRoute53Zone zoneId -> validateTextRef "route53-zone" zoneId
   IssueEksClientAuth request ->
     case mkEksClientAuthRequest
@@ -615,6 +624,11 @@ validateProviderIntent intent = case intent of
     case testVpcCanaryRequestFromWireText (testVpcCanaryRequestWireText request) of
       Right rebuilt | rebuilt == request -> Right ()
       _ -> Left (ProviderWorkStateIntentInvalid "test-vpc-canary-request")
+  StorageCanaryIntent _ scope ->
+    validateRef
+      "storage-canary-scope"
+      (Canary.parseStorageCanaryScopeWire (Canary.storageCanaryScopeWire scope))
+      scope
   ObserveNativeStackFamily ref config -> do
     validateNativeStackFamilyRef ref
     validateStackConfig (providerNativeStackFamilyStackRef ref) config
@@ -1059,6 +1073,7 @@ operationForIntent capabilities intent = case intent of
   ReapTestEbsVolumes clusterName ->
     IntentMutation (reapTestEbsVolumesCapability capabilities clusterName)
   PlantTestVpcCanary ref request -> IntentMutation (plantTestVpcCanaryCapability capabilities ref request)
+  StorageCanaryIntent action scope -> storageCanaryCapability capabilities action scope
   ObserveGlobalOwnedResourceTags query -> IntentReadOnly (observeGlobalOwnedResourceTagsCapability capabilities query)
   ObserveOwnedResourceTags query ->
     IntentReadOnly (observeOwnedResourceTagsCapability capabilities query)

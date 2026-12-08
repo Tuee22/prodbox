@@ -125,6 +125,15 @@ newCredentialWireFixture originalDeadline directory metadata fault = do
   frames <- newIORef (0 :: Int)
   agentReads <- newIORef (0 :: Int)
   let resolve operation = Right (authorityRepository outbox operation)
+      unusedBackup = pure (Left "unexpected backup retirement in the credential fixture")
+      backupRetirementLifecycle =
+        AwsAdminBackupRetirementBoundary
+          { admitAwsAdminBackupRetirement = unusedBackup
+          , admitAwsAdminLegacyBackupRetirement = \_ _ -> unusedBackup
+          , confirmAwsAdminBackupWriterSettlement = unusedBackup
+          , validateAwsAdminBackupRetirement = const unusedBackup
+          , settleAwsAdminBackupRetirement = \_ _ -> unusedBackup
+          }
       fallback = AuthenticatedRoleHandler noRoleReadinessContribution (\_ _ _ -> pure Nothing)
       authority =
         awsAdminProvisionerAuthenticatedHandler
@@ -134,6 +143,7 @@ newCredentialWireFixture originalDeadline directory metadata fault = do
           resolve
           preparedLifecycle
           providerLifecycle
+          backupRetirementLifecycle
           manifestSigner
           fallback
       agent =

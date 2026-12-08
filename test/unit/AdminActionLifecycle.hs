@@ -9,10 +9,17 @@ import Control.Exception
   , try
   )
 import Control.Monad (forM_, when)
+import Data.Aeson (withObject, (.:))
+import Data.Aeson.Types (Parser, Value, parseEither)
+import Data.Bifunctor qualified as Bifunctor
 import Data.ByteString qualified as ByteString
 import Data.IORef (IORef, modifyIORef', newIORef, readIORef, writeIORef)
+import Data.Map.Strict (Map)
+import Data.Map.Strict qualified as Map
 import Data.Text (Text)
 import Data.Text qualified as Text
+import Data.Text.Encoding (encodeUtf8)
+import Data.Yaml qualified as Yaml
 import Prodbox.ControlPlane.AdminActionClient
   ( AdminActionClient
   , mkAdminActionClient
@@ -27,6 +34,7 @@ import Prodbox.Lifecycle.AdminAction.Authority
   , AdminActionAuthoritySnapshot (..)
   , AdminActionPrepareRequest (..)
   , completeAdminActionForPermit
+  , observeAdminAction
   )
 import Prodbox.Lifecycle.AdminAction.Coordinator
   ( AdminActionCleanupBinding (..)
@@ -38,6 +46,8 @@ import Prodbox.Lifecycle.AdminAction.Kubernetes
   ( AdminActionAttestationError (..)
   , RawAdminActionPodObservation (..)
   , attestAdminActionPod
+  , mkAdminActionJobIntent
+  , renderAdminActionJob
   )
 import Prodbox.Lifecycle.AdminAction.Protocol
 import Prodbox.Lifecycle.AdminAction.Runner
@@ -67,6 +77,42 @@ data LifecycleEvent
 adminActionLifecycleSuite :: SuiteBuilder ()
 adminActionLifecycleSuite =
   describe "Sprint 4.50 Admin Action exception-safe lifecycle" $ do
+    it "renders Kubernetes string fields and an explicit non-root runner identity" $ do
+      let intent = mustRight (mkAdminActionJobIntent now 30 core imageReference)
+          manifest = Yaml.decodeEither' (encodeUtf8 (renderAdminActionJob intent))
+          parsed = Bifunctor.first show manifest >>= parseEither jobFields
+          heartbeat = "1000000"
+          deadline = "10000000"
+          readTimes annotations = traverse (`Map.lookup` annotations) timeFields
+          timeFields = ["admin.prodbox.dev/host-heartbeat-micros", "admin.prodbox.dev/deadline-micros"]
+      case parsed of
+        Left err -> expectationFailure err
+        Right (jobAnnotations, podAnnotations, labels, arguments, runnerUser) -> do
+          readTimes jobAnnotations `shouldBe` Just [heartbeat, deadline]
+          readTimes podAnnotations `shouldBe` Just [heartbeat, deadline]
+          Map.lookup "prodbox.dev/operation-id" labels `shouldBe` Just operationId
+          take 2 (dropWhile (/= "--deadline-micros") arguments)
+            `shouldBe` ["--deadline-micros", deadline]
+          runnerUser `shouldBe` 65532
+    it "observes a fresh operation before preparation and distinguishes foreign or unavailable state" $ do
+      let repository
+            :: Either Text (AdminActionAuthoritySnapshot Int) -> AdminActionAuthorityRepository IO Int
+          repository observed =
+            AdminActionAuthorityRepository
+              { readAdminActionAuthority = pure observed
+              , compareAndSwapAdminActionAuthority = \_ _ -> fail "read-only Admin Action observation wrote state"
+              }
+          exact = adminActionPrepareOperationId prepareRequest
+          snapshot = Right . AdminActionAuthoritySnapshot 1
+      observeAdminAction (repository (snapshot AdminActionExecutionIdle)) exact
+        `shouldReturn` Right AdminActionExecutionIdle
+      observeAdminAction
+        (repository (snapshot (AdminActionExecutionAuthorized permit)))
+        "foreign-operation"
+        `shouldReturn` Left AdminActionAuthorityOperationMismatch
+      observeAdminAction (repository (Left "unanswered")) exact
+        `shouldReturn` Left (AdminActionAuthorityUnavailable "unanswered")
+
     forM_
       [ CancelAfterCreate
       , CancelAfterAttestation
@@ -302,6 +348,24 @@ adminActionLifecycleSuite =
         `shouldReturn` [ RevokedInvalidAuditor "leaked-accessor-1"
                        , ProvedAuditorRoleEmpty ["leaked-accessor-1"]
                        ]
+
+jobFields :: Value -> Parser (Map Text Text, Map Text Text, Map Text Text, [Text], Int)
+jobFields = withObject "Job" $ \job -> do
+  metadata <- job .: "metadata"
+  jobAnnotations <- metadata .: "annotations"
+  spec <- job .: "spec"
+  pod <- spec .: "template"
+  podMetadata <- pod .: "metadata"
+  podAnnotations <- podMetadata .: "annotations"
+  labels <- podMetadata .: "labels"
+  podSpec <- pod .: "spec"
+  securityContext <- podSpec .: "securityContext"
+  runnerUser <- securityContext .: "runAsUser"
+  containers <- podSpec .: "containers"
+  arguments <- case containers of
+    [container] -> container .: "args"
+    _ -> fail "expected exactly one Admin Action runner container"
+  pure (jobAnnotations, podAnnotations, labels, arguments, runnerUser)
 
 runFixture
   :: CancelPoint

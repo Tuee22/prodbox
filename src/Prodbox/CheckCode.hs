@@ -235,6 +235,7 @@ import Data.List
 import Data.Text qualified as Text
 import Data.Time.Clock.POSIX (getPOSIXTime)
 import Numeric.Natural (Natural)
+import Prodbox.Aws.Native.Iam (iamListUsersAction)
 import Prodbox.Bootstrap.Broker.ChartStatics qualified as BrokerChartStatics
 import Prodbox.BuildSupport
   ( addBuildSupportEnvironment
@@ -818,7 +819,42 @@ runFileLint repoRoot = do
           trackedExit <- runTrackedGeneratedPathLint repoRoot
           case trackedExit of
             ExitFailure _ -> pure trackedExit
-            ExitSuccess -> runConformanceTier repoRoot
+            ExitSuccess -> do
+              hostCurlFindings <- checkHostCurlSubprocesses repoRoot
+              case hostCurlFindings of
+                [] -> runConformanceTier repoRoot
+                _ -> failWith (unlines ("Host curl subprocess gate failed:" : hostCurlFindings))
+
+-- Compatibility limits belong to the numerical removal owners. Count exact
+-- executable literals in application and library source so adding a new call
+-- inside an existing compatibility module also trips the gate.
+checkHostCurlSubprocesses :: FilePath -> IO [String]
+checkHostCurlSubprocesses repoRoot = do
+  paths <- listRepoOwnedPaths repoRoot
+  findings <- forM (filter isHaskellSource paths) $ \path -> do
+    contents <- readFileStrict (repoRoot </> path)
+    let count = length (filter isCurlExecutable (extractStringLiterals contents))
+        allowance = maybe 0 id (lookup path compatibleLiteralLimits)
+    pure
+      [ path ++ " adds a curl executable literal. Use the native HTTP client for host calls."
+      | count > allowance
+      ]
+  pure (concat findings)
+ where
+  isHaskellSource path =
+    ".hs" `isSuffixOf` path
+      && any (`isPrefixOf` path) ["src/", "app/"]
+      && path /= "src/Prodbox/CheckCode.hs"
+  isCurlExecutable literal =
+    literal == "curl"
+      || ("/curl" `isSuffixOf` literal && any (`isPrefixOf` literal) ["/", "./", "../"])
+  compatibleLiteralLimits =
+    [ ("src/Prodbox/Keycloak/InviteHttp.hs", 1) -- L13
+    , ("src/Prodbox/CLI/Cluster.hs", 3) -- L14 and L18
+    , ("src/Prodbox/Lib/RegistryProbe.hs", 1) -- L14 and L18
+    , ("src/Prodbox/Config/LocalRke2RecoveryState/Internal.hs", 4) -- L18
+    , ("src/Prodbox/Prerequisite.hs", 1) -- Final L18 tool prerequisite
+    ]
 
 runGeneratedArtifactLint :: FilePath -> Bool -> IO ExitCode
 runGeneratedArtifactLint repoRoot writeEnabled = do
@@ -3146,7 +3182,8 @@ controlPlaneListenPortOwnerPaths = ["src/Prodbox/ControlPlane/ListenPort.hs"]
 -- time, which is why a site that chooses its verb dynamically must be listed in
 -- 'providerCliDynamicVerbSites' with the verbs it may choose. Pulumi programs
 -- and the native clients the Credential Provisioner runs under the admin
--- credential authorize through other policies and are not described here.
+-- credential authorize through other policies. The fixed native IAM probe
+-- separately requires ListUsers to be absent from the Provider's role grants.
 checkProviderCliIamCoverage :: FilePath -> IO [String]
 checkProviderCliIamCoverage repoRoot = do
   sources <-
@@ -3168,9 +3205,18 @@ providerCliIamCoverageViolations granted sources =
   nub
     ( concatMap moduleFindings sources
         ++ concatMap dynamicSiteFindings providerCliDynamicVerbSites
+        ++ nativeProbeFindings
     )
  where
   knownServices = nub (map providerCliService providerCliActionTable)
+  normalizedActions = map Text.toCaseFold granted
+  nativeProbeFindings =
+    [ "The Provider role policy grants "
+        ++ Text.unpack iamListUsersAction
+        ++ ", which is denied by design for the native Provider permissions probe."
+    | Text.singleton '*' `elem` normalizedActions
+        || policyGrantsAction normalizedActions (Text.toCaseFold iamListUsersAction)
+    ]
 
   moduleFindings (path, exists, contents)
     | not exists =
@@ -4092,7 +4138,7 @@ tier0CoordinateReadRegistry =
   [ ("zone_id", "route53")
   , ("hosted_zone_id", "aws_substrate")
   , ("subzone_name", "aws_substrate")
-  , ("awsCredentialRegion", "aws")
+  , ("awsOperationalRegion", "aws")
   , ("psbRegion", "pulumi_state_backend")
   , ("psbBucketName", "pulumi_state_backend")
   , ("psbKeyPrefix", "pulumi_state_backend")
@@ -5077,19 +5123,6 @@ wireFidelityExemptions =
              ++ "before its object-store credential exists -- is the one arm that "
              ++ "differs. Role identity is carried injectively by the sibling "
              ++ "`runtimeRoleName`."
-         )
-       ,
-         ( "src/Prodbox/ControlPlane/TargetSecretWorkerRuntime.hs"
-         , "renderTargetSecretWorkerRuntimeRefusal"
-         , "A real defect, deferred rather than exempted on its merits: twenty "
-             ++ "of twenty-eight runtime failures reach the coordinator as one "
-             ++ "token, and the provisional frame carries no sibling field that "
-             ++ "could distinguish them. Widening the token set changes the "
-             ++ "refusal vocabulary the standing Target Agent parses and the "
-             ++ "protected Target log records, which is a deployed-protocol change "
-             ++ "Sprint `5.47` is forbidden to make. Owned by the deletion-ledger "
-             ++ "row \"Twenty of the Target Secret Worker's twenty-eight runtime "
-             ++ "failures reach the coordinator as one refusal token\"."
          )
        ,
          ( "src/Prodbox/ControlPlane/TargetSecretWorkerRuntime.hs"

@@ -6,7 +6,7 @@
 
 module Prodbox.Settings
   ( AcmeSection (..)
-  , AwsCredentialsRef (..)
+  , AwsRegionSection (..)
   , AwsSubstrateSection (..)
   , AwsSubstrateProfile
   , CapacityBudget (..)
@@ -52,6 +52,7 @@ module Prodbox.Settings
   , configGenerationTemplate
   , defaultTestTopology
   , decodeConfigDhallBytes
+  , matchesInForceConfigEncoding
   , loadConfigFile
   , loadConfigFileAtPath
   , loadTestTopology
@@ -63,7 +64,6 @@ module Prodbox.Settings
   , renderSeedInForceOutcome
   , reconcileInForceConfigFromFile
   , renderSettingsDisplay
-  , resolveLifecycleProviderCredentials
   , zeroSslAcmeDirectory
   , renderTestTopologyError
   , validateAwsBootstrapConfig
@@ -85,7 +85,7 @@ module Prodbox.Settings
   , ValidatedPublicEdge (..)
   , validatedPublicEdgeFor
   , substrateServedHost
-  , validateOperationalAwsCredentials
+  , validateOperationalAwsRegion
   , PublicEdgeAdvertisementMode (..)
   , parsePublicEdgeAdvertisementMode
   , renderPublicEdgeAdvertisementMode
@@ -157,6 +157,7 @@ import Prodbox.Config.ComponentGraph
   , validateComponentGraph
   )
 import Prodbox.Config.FloorDhall (loadUnencryptedBasics, loadUnencryptedBasicsAtPath)
+import Prodbox.Config.LocalPlatformSpec (decodeLocalPlatformSpec)
 import Prodbox.Config.RetainedArtifacts
   ( RetainedArtifactsSection
   , declaredRetainedArtifacts
@@ -164,6 +165,7 @@ import Prodbox.Config.RetainedArtifacts
   , renderRetainedArtifactDeclarationError
   )
 import Prodbox.Config.SelectedDhall qualified as SelectedDhall
+import Prodbox.Control.PlatformSelection (decodePlatformSelectionSource, renderSelectionError)
 import Prodbox.ControlPlane.ConfigClient
   ( ConfigClient (..)
   , ConfigClientError
@@ -184,11 +186,6 @@ import Prodbox.ControlPlane.LifecycleAuthorityAuthentication
   , withLifecycleAuthorityAuthenticatedTransport
   )
 import Prodbox.ControlPlane.RpcAdmissionBirthConfig (RpcBirthConfig (..), validateRpcBirthConfig)
-import Prodbox.ControlPlane.TargetMaterialRegistry
-  ( AwsCredentialIdentity (..)
-  , TargetSecretId (TargetAwsCredential)
-  , targetSecretIdVaultLogicalPath
-  )
 import Prodbox.Lifecycle.Authority.Config
   ( ConfigSchemaVersion (ConfigSchemaVersion)
   , inForceGeneration
@@ -283,35 +280,20 @@ data Credentials = Credentials
   }
   deriving (Eq, Show, Generic, FromDhall, ToDhall)
 
-data AwsCredentialsRef = AwsCredentialsRef
-  { awsCredentialAccessKeyId :: SecretRef
-  , awsCredentialSecretAccessKey :: SecretRef
-  , awsCredentialSessionToken :: Maybe SecretRef
-  , awsCredentialRegion :: Text
+newtype AwsRegionSection = AwsRegionSection
+  { awsOperationalRegion :: Text
   }
   deriving (Eq, Show, Generic)
 
-instance FromDhall AwsCredentialsRef where
+instance FromDhall AwsRegionSection where
   autoWith _ =
     genericAutoWith
-      defaultInterpretOptions {fieldModifier = awsCredentialFieldModifier}
-   where
-    awsCredentialFieldModifier :: Text -> Text
-    awsCredentialFieldModifier value =
-      case Text.stripPrefix "awsCredential" value of
-        Just stripped -> haskellCamelToDhallSnake stripped
-        Nothing -> value
+      defaultInterpretOptions {fieldModifier = const "region"}
 
-instance ToDhall AwsCredentialsRef where
+instance ToDhall AwsRegionSection where
   injectWith _ =
     genericToDhallWith
-      defaultInterpretOptions {fieldModifier = awsCredentialFieldModifier}
-   where
-    awsCredentialFieldModifier :: Text -> Text
-    awsCredentialFieldModifier value =
-      case Text.stripPrefix "awsCredential" value of
-        Just stripped -> haskellCamelToDhallSnake stripped
-        Nothing -> value
+      defaultInterpretOptions {fieldModifier = const "region"}
 
 data Route53Section = Route53Section
   { zone_id :: Text
@@ -466,7 +448,7 @@ haskellCamelToDhallSnake value =
     )
 
 data ConfigFile = ConfigFile
-  { aws :: AwsCredentialsRef
+  { aws :: AwsRegionSection
   , route53 :: Route53Section
   , aws_substrate :: AwsSubstrateSection
   , ses :: SesSection
@@ -701,7 +683,10 @@ validateAndLoadSettingsAtPath configPath repoRoot = do
 -- the Authority's accepted generation and does not authorize mutations. The
 -- current selected-source lane refuses imports until they can be resolved
 -- without ambient configuration or a second, unbound file read.
-data SelectedSettingsValidation = SelectedBootstrapOnly | SelectedLegacySettings
+data SelectedSettingsValidation
+  = SelectedBootstrapOnly
+  | SelectedPlatformSettings
+  | SelectedLegacySettings
   deriving (Eq, Show)
 
 validateSelectedSettingsAtPath :: FilePath -> IO (Either String SelectedSettingsValidation)
@@ -717,12 +702,20 @@ validateSelectedSettingsAtPath configPath = do
           configPath
           source
       case shape of
-        Right (Just (["bootstrap"], _)) -> do
-          bootstrap <- BootstrapProjection.decodeOptionalBootstrapSource configPath source
-          pure $ case bootstrap of
-            Left failure -> Left ("Selected configuration bootstrap is invalid: " ++ show failure)
-            Right (Just _) -> Right SelectedBootstrapOnly
-            Right Nothing -> Left "Selected configuration bootstrap is missing."
+        Right (Just (fields, _))
+          | "bootstrap" `elem` fields && all (`elem` ["bootstrap", "platform", "deployment"]) fields -> do
+              bootstrap <- BootstrapProjection.decodeOptionalBootstrapSource configPath source
+              case bootstrap of
+                Left failure -> pure (Left ("Selected configuration bootstrap is invalid: " ++ show failure))
+                Right Nothing -> pure (Left "Selected configuration bootstrap is missing.")
+                Right (Just _)
+                  | "deployment" `elem` fields ->
+                      either (Left . show) (const (Right SelectedPlatformSettings))
+                        <$> decodeLocalPlatformSpec configPath source
+                  | "platform" `elem` fields ->
+                      either (Left . renderSelectionError) (const (Right SelectedPlatformSettings))
+                        <$> decodePlatformSelectionSource configPath source
+                  | otherwise -> pure (Right SelectedBootstrapOnly)
         _ -> validateLegacy source
  where
   validateLegacy source = do
@@ -887,6 +880,8 @@ reconcileInForceConfigFromFile caller repoRoot = do
       Right (ConfigProposalInvalid detail) -> Left (Text.unpack detail)
       Right (ConfigProposalConflict _) -> Left "Lifecycle Authority config generation CAS conflict"
       Right (ConfigProposalUnavailable detail) -> Left (Text.unpack detail)
+      Right (ConfigProposalLocalOperationPending operation) ->
+        Left ("Lifecycle Authority has a pending local platform operation: " ++ show operation)
 
 runHostConfigClient
   :: ExternalLifecycleAuthorityCaller
@@ -911,66 +906,10 @@ callerProjectionScope caller = case caller of
   LifecycleAuthorityOperator -> ConfigProjectionOperator
   LifecycleAuthorityTestHarness -> ConfigProjectionTestHarness
 
--- | Resolve the root operational credential through the exact registered
--- Lifecycle-provider Target Agent object.
---
--- LEGACY-ESCAPE[tier0-generic-aws-credential-aggregate]: the general-purpose
--- Tier-0 @aws.*@ aggregate and this resolver still represent the registered
--- Lifecycle-provider identity outside its fenced Provider-Worker ownership.
--- Registered in "Prodbox.Legacy.EscapeRegistry"; owned by Sprint @4.50@.  The Tier-0 SecretRefs remain a
--- non-secret schema assertion; no supported host path reads Vault KV fields.
-resolveLifecycleProviderCredentials
-  :: FilePath -> String -> AwsCredentialsRef -> IO (Either String Credentials)
-resolveLifecycleProviderCredentials _repoRoot label refs =
-  case validateRegisteredAwsRefs AwsLifecycleProvider refs of
-    Left err -> pure (Left (label ++ ": " ++ err))
-    Right () ->
-      pure
-        ( Left
-            ( label
-                ++ ": lifecycle-provider credentials are consumer-owned; host plaintext materialization is disabled"
-            )
-        )
-
-validateRegisteredAwsRefs
-  :: AwsCredentialIdentity -> AwsCredentialsRef -> Either String ()
-validateRegisteredAwsRefs identity refs = do
-  validateField "access_key_id" (awsCredentialAccessKeyId refs)
-  validateField "secret_access_key" (awsCredentialSecretAccessKey refs)
-  case awsCredentialSessionToken refs of
-    Nothing -> Right ()
-    Just ref -> validateField "session_token" ref
- where
-  expectedPath = targetSecretIdVaultLogicalPath (TargetAwsCredential identity)
-  validateField expectedField ref = case ref of
-    SecretRefVault registeredVaultRef
-      | vaultSecretMount registeredVaultRef == "secret"
-          && vaultSecretPath registeredVaultRef == expectedPath
-          && vaultSecretField registeredVaultRef == expectedField ->
-          Right ()
-      | otherwise ->
-          Left
-            ( "expected SecretRef.Vault secret/"
-                ++ Text.unpack expectedPath
-                ++ "#"
-                ++ Text.unpack expectedField
-            )
-    SecretRefTestPlaintext _ -> Left "plaintext AWS credential references are forbidden"
-    SecretRefTransitKey _ -> Left "TransitKey is not an AWS credential target"
-    SecretRefPrompt spec ->
-      Left
-        ( "prompted secret `"
-            ++ Text.unpack (promptSpecName spec)
-            ++ "` cannot be a runtime AWS credential target"
-        )
-
 renderSettingsDisplay :: ValidatedSettings -> String
 renderSettingsDisplay settings =
   unlines
-    [ "aws.region=" ++ renderText (awsCredentialRegion (aws config))
-    , "aws.access_key_id=" ++ renderSecretRefDisplay (awsCredentialAccessKeyId (aws config))
-    , "aws.secret_access_key=" ++ renderSecretRefDisplay (awsCredentialSecretAccessKey (aws config))
-    , "aws.session_token=" ++ renderMaybeSecretRefDisplay (awsCredentialSessionToken (aws config))
+    [ "aws.region=" ++ renderText (awsOperationalRegion (aws config))
     , "route53.zone_id=" ++ renderText (zone_id (route53 config))
     , "aws_substrate.hosted_zone_id=" ++ renderText (hosted_zone_id (aws_substrate config))
     , "aws_substrate.subzone_name=" ++ renderText (subzone_name (aws_substrate config))
@@ -1226,7 +1165,7 @@ validateConfigProjection contextInput config = do
   -- Local commands (cluster, charts, host, config, gateway) decode and
   -- validate config WITHOUT requiring operational AWS credentials or the
   -- Route 53 / ACME public-edge fields. Those belong to the AWS / edge
-  -- tier ('validateAwsBootstrapConfig' / 'validateOperationalAwsCredentials')
+  -- tier ('validateAwsBootstrapConfig' / 'validateOperationalAwsRegion')
   -- and are validated lazily only when a command actually reaches AWS.
   LocalConfigProjection publicEdge coordinates topology <- localConfigProjection config
   allocatedPlan <-
@@ -1337,7 +1276,7 @@ validatedCoordinatesFor config = do
     pulumiStateBackendCoordinatesFor (pulumi_state_backend config)
   homeZoneId <- homeZoneIdCoordinateFor (route53 config)
   acmeAccount <- acmeAccountCoordinateFor (acme config)
-  operationalRegion <- awsRegionCoordinateFor "aws.region" (aws config)
+  operationalRegion <- awsRegionCoordinateFor (aws config)
   Right
     ValidatedCoordinates
       { coordinateHomeZoneId = homeZoneId
@@ -1579,19 +1518,10 @@ acmeAccountCoordinateFor section = do
           (mkAcmeDirectoryUrl zeroSslAcmeDirectory)
       Right (Just (AcmeAccount parsed directory))
 
--- | Sprint 1.89: @aws.region@ gains a shape rule.
---
--- 'validateAwsCredentialsRef' checks the three 'SecretRef' fields beside this
--- one and has never touched the region; 'validateOperationalAwsCredentials'
--- checks it for emptiness on AWS-touching flows only. So on every local load the
--- region was entirely undecided, and the first thing to notice a typo was the
--- AWS endpoint resolver.
--- The field name is a parameter because 'validateAwsCredentialsRef' is
--- prefix-parameterised; passing @\"aws.region\"@ from here and @prefix ++
--- \".region\"@ from there would be two names for one field waiting to disagree.
-awsRegionCoordinateFor :: String -> AwsCredentialsRef -> Either String (Maybe AwsRegion)
-awsRegionCoordinateFor fieldName refs =
-  optionalCoordinateField fieldName mkAwsRegion (awsCredentialRegion refs)
+-- | An optional non-secret region on local-only configurations.
+awsRegionCoordinateFor :: AwsRegionSection -> Either String (Maybe AwsRegion)
+awsRegionCoordinateFor =
+  optionalCoordinateField "aws.region" mkAwsRegion . awsOperationalRegion
 
 -- | Purely-local config invariants. No operational AWS credentials, Route 53
 -- zone, or ACME account are required here, so a host with an empty @aws.*@
@@ -1658,7 +1588,7 @@ localConfigProjection
     ) = do
     publicEdge <- validatedPublicEdgeFor domainSection awsSubstrateSection
     demoTtl <- demoTtlCoordinateFor domainSection
-    operationalRegion <- validatedAwsCredentialsRegion "aws" awsSection
+    operationalRegion <- awsRegionCoordinateFor awsSection
     substrateZoneId <- awsSubstrateZoneIdCoordinateFor awsSubstrateSection
     let substrateSubzone = servedHostFqdn <$> validatedAwsServedHost publicEdge
     (senderDomain, receiveSubdomain, captureBucket) <- sesCoordinatesFor sesSection
@@ -1758,15 +1688,12 @@ validateAwsBootstrapConfig config = do
   -- empty `subzone_name` is the correct state for a home-only host.
   requireNonEmpty "aws_substrate.subzone_name" (subzone_name (aws_substrate config))
 
--- | Operational AWS credentials gate. Local commands never call this;
--- AWS-credential-consuming flows (edge reconcile, the Route 53 checks,
--- the @AwsCredentialsValid@ prerequisite) call it so an empty @aws.*@
--- block fails fast with a remedy ("Run @prodbox aws setup@") instead of
--- an opaque AWS-CLI error.
-validateOperationalAwsCredentials :: ConfigFile -> Either String ()
-validateOperationalAwsCredentials config = do
-  validateAwsCredentialsRef "aws" (aws config)
-  requireNonEmpty "aws.region" (awsCredentialRegion (aws config))
+-- | AWS operations require an authored region. The operation selects its own
+-- credential by capability.
+validateOperationalAwsRegion :: ConfigFile -> Either String ()
+validateOperationalAwsRegion config = do
+  _ <- awsRegionCoordinateFor (aws config)
+  requireNonEmpty "aws.region" (awsOperationalRegion (aws config))
 
 validatePublicEdgeDeployment :: DeploymentSection -> Either String ()
 validatePublicEdgeDeployment = void . validatedDeploymentBootstrap
@@ -1971,11 +1898,10 @@ parentZoneName name = Text.drop 1 (Text.dropWhile (/= '.') (Text.strip name))
 
 -- | Sprint 7.15: the ZeroSSL external-account-binding (EAB) key ID and HMAC
 -- key are no longer plaintext @Optional Text@; they are @SecretRef.Vault@
--- references into @secret/acme/eab@ (fields @key_id@ / @hmac_key@), resolved
--- through Vault exactly like the operational @aws.*@ credentials. ZeroSSL
+-- references into @secret/acme/eab@ (fields @key_id@ / @hmac_key@). ZeroSSL
 -- still requires both present; non-ZeroSSL servers may omit both; one without
 -- the other is rejected; and a plaintext (non-@Vault@) reference is rejected
--- through the same 'validateVaultRef' discipline used for @aws.*@.
+-- by 'validateVaultRef'.
 validateAcmeBinding :: AcmeSection -> Either String ()
 validateAcmeBinding acmeSection
   | eab_key_id acmeSection == Nothing || eab_hmac_key acmeSection == Nothing =
@@ -1983,20 +1909,6 @@ validateAcmeBinding acmeSection
   | otherwise = do
       mapM_ (validateVaultRef "acme.eab_key_id") (eab_key_id acmeSection)
       mapM_ (validateVaultRef "acme.eab_hmac_key") (eab_hmac_key acmeSection)
-
-validateAwsCredentialsRef :: String -> AwsCredentialsRef -> Either String ()
-validateAwsCredentialsRef prefix = void . validatedAwsCredentialsRegion prefix
-
-validatedAwsCredentialsRegion :: String -> AwsCredentialsRef -> Either String (Maybe AwsRegion)
-validatedAwsCredentialsRegion prefix refs = do
-  validateVaultRef (prefix ++ ".access_key_id") (awsCredentialAccessKeyId refs)
-  validateVaultRef (prefix ++ ".secret_access_key") (awsCredentialSecretAccessKey refs)
-  mapM_ (validateVaultRef (prefix ++ ".session_token")) (awsCredentialSessionToken refs)
-  -- Sprint 1.89: the fourth field. This function checked the three 'SecretRef's
-  -- and skipped the region beside them, so on a local load the region was
-  -- decided by nothing at all — the AWS tier's 'validateOperationalAwsCredentials'
-  -- checks only that it is non-empty, and only when an AWS flow runs.
-  awsRegionCoordinateFor (prefix ++ ".region") refs
 
 validateVaultRef :: String -> SecretRef -> Either String ()
 validateVaultRef fieldName ref =
@@ -2133,25 +2045,6 @@ maskSecret value =
     then "****" <> Text.takeEnd 4 value
     else "****"
 
--- | Sprint 1.91: the generated @aws.*@ block, with @region@ emitted __empty__.
---
--- It took a 'Text' argument and 'defaultConfigFile' passed a literal region, so
--- every @prodbox config generate@ output arrived pre-filled with a region
--- nobody chose and the three refusals written against an absent one
--- ('requireOperationalAwsRegion', 'validateOperationalAwsCredentials', and
--- @validateLifecycleProviderAwsRegion@) were unreachable code. The argument is
--- gone rather than passed empty, so a seeded region is not expressible here at
--- all — the shape @config_doctrine.md at 583443f, section 0 names under "a seeded non-empty
--- default is a compiled default".
-operationalAwsCredentialsRef :: AwsCredentialsRef
-operationalAwsCredentialsRef =
-  AwsCredentialsRef
-    { awsCredentialAccessKeyId = vaultRef "aws/lifecycle-provider" "access_key_id"
-    , awsCredentialSecretAccessKey = vaultRef "aws/lifecycle-provider" "secret_access_key"
-    , awsCredentialSessionToken = Nothing
-    , awsCredentialRegion = Text.empty
-    }
-
 vaultRef :: Text -> Text -> SecretRef
 vaultRef path field =
   SecretRefVault
@@ -2164,7 +2057,7 @@ vaultRef path field =
 defaultConfigFile :: ConfigFile
 defaultConfigFile =
   ConfigFile
-    { aws = operationalAwsCredentialsRef
+    { aws = AwsRegionSection Text.empty
     , route53 = Route53Section {zone_id = ""}
     , aws_substrate =
         AwsSubstrateSection
@@ -2254,11 +2147,19 @@ configGenerationTemplate = defaultConfigFile
 --   * The bytes change. That is the fix, not a regression: what must be stable
 --     is the /record/, and the round-trip assertion pins exactly that.
 renderConfigDhall :: ConfigFile -> String
-renderConfigDhall config =
-  Text.unpack (Core.pretty injected) ++ "\n"
- where
-  injected :: Core.Expr Src Void
-  injected = Core.denote (Dhall.embed (Dhall.inject @ConfigFile) config)
+renderConfigDhall config = Text.unpack (Core.pretty (configDhallExpression config)) ++ "\n"
+
+-- | Admit the exact current or retired canonical representation of an
+-- already digest-bound projection. Writers always emit the current form.
+matchesInForceConfigEncoding :: ConfigFile -> ByteString -> IO Bool
+matchesInForceConfigEncoding config bytes = case TextEncoding.decodeUtf8' bytes of
+  Left _ -> pure False
+  Right supplied
+    | supplied == Text.pack (renderConfigDhall config) -> pure True
+    | otherwise -> LegacyCapacity.matchesRetainedAwsEncoding (configDhallExpression config) supplied
+
+configDhallExpression :: ConfigFile -> Core.Expr Src Void
+configDhallExpression config = Core.denote (Dhall.embed (Dhall.inject @ConfigFile) config)
 
 missingConfigMessage :: FilePath -> String
 missingConfigMessage configPath =

@@ -25,9 +25,12 @@ module Prodbox.Lifecycle.AdminAction.Kubernetes
 where
 
 import Codec.Serialise (Serialise)
+import Data.Aeson qualified as Aeson
+import Data.ByteString.Lazy qualified as LazyByteString
 import Data.Char (isAlphaNum, isControl, isSpace)
 import Data.Text (Text)
 import Data.Text qualified as Text
+import Data.Text.Encoding (decodeUtf8)
 import GHC.Generics (Generic)
 import Numeric.Natural (Natural)
 import Prodbox.Lifecycle.AdminAction.Authority
@@ -218,13 +221,13 @@ renderAdminActionJob intent =
     , "  namespace: " <> adminActionRunnerNamespace
     , "  labels:"
     , "    app.kubernetes.io/name: prodbox-admin-action-runner"
-    , "    prodbox.dev/operation-id: " <> adminActionPermitOperationId core
+    , "    prodbox.dev/operation-id: " <> yamlString (adminActionPermitOperationId core)
     , "  annotations:"
     , "    admin.prodbox.dev/action: " <> adminActionToken (adminActionPermitAction core)
     , "    admin.prodbox.dev/deadline-micros: "
-        <> naturalText (authorityTimeMicros (adminActionPermitDeadline core))
+        <> yamlString deadline
     , "    admin.prodbox.dev/host-heartbeat-micros: "
-        <> naturalText (authorityTimeMicros (adminActionIntentHeartbeat intent))
+        <> yamlString heartbeat
     , "    admin.prodbox.dev/image-digest: " <> adminActionPermitImageDigest core
     , "spec:"
     , "  backoffLimit: 0"
@@ -234,34 +237,41 @@ renderAdminActionJob intent =
     , "    metadata:"
     , "      labels:"
     , "        app.kubernetes.io/name: prodbox-admin-action-runner"
-    , "        prodbox.dev/operation-id: " <> adminActionPermitOperationId core
+    , "        prodbox.dev/operation-id: " <> yamlString (adminActionPermitOperationId core)
     , "      annotations:"
     , "        admin.prodbox.dev/action: " <> adminActionToken (adminActionPermitAction core)
     , "        admin.prodbox.dev/deadline-micros: "
-        <> naturalText (authorityTimeMicros (adminActionPermitDeadline core))
+        <> yamlString deadline
     , "        admin.prodbox.dev/host-heartbeat-micros: "
-        <> naturalText (authorityTimeMicros (adminActionIntentHeartbeat intent))
+        <> yamlString heartbeat
     , "        admin.prodbox.dev/image-digest: " <> adminActionPermitImageDigest core
     , "    spec:"
     , "      restartPolicy: Never"
     , "      automountServiceAccountToken: false"
     , "      serviceAccountName: " <> adminActionRunnerServiceAccount
     , "      enableServiceLinks: false"
+    , "      securityContext:"
+    , "        runAsNonRoot: true"
+    , "        runAsUser: 65532"
+    , "        runAsGroup: 65532"
+    , "        fsGroup: 65532"
+    , "        fsGroupChangePolicy: OnRootMismatch"
     , "      containers:"
     , "        - name: admin-action-runner"
     , "          image: " <> adminActionIntentImageReference intent
     , "          imagePullPolicy: IfNotPresent"
     , "          stdin: true"
     , "          stdinOnce: true"
+    , "          resources: {requests: {cpu: 50m, memory: 64Mi}, limits: {cpu: 500m, memory: 256Mi}}"
     , "          args:"
     , "            - admin-action"
     , "            - run"
     , "            - --action"
     , "            - " <> adminActionToken (adminActionPermitAction core)
     , "            - --operation-id"
-    , "            - " <> adminActionPermitOperationId core
+    , "            - " <> yamlString (adminActionPermitOperationId core)
     , "            - --deadline-micros"
-    , "            - " <> naturalText (authorityTimeMicros (adminActionPermitDeadline core))
+    , "            - " <> yamlString deadline
     , "            - --pod-name-file"
     , "            - /var/run/prodbox/pod/name"
     , "            - --pod-uid-file"
@@ -273,7 +283,6 @@ renderAdminActionJob intent =
     , "            capabilities:"
     , "              drop: [\"ALL\"]"
     , "            readOnlyRootFilesystem: true"
-    , "            runAsNonRoot: true"
     , "            seccompProfile:"
     , "              type: RuntimeDefault"
     , "          volumeMounts:"
@@ -285,7 +294,12 @@ renderAdminActionJob intent =
     , "              readOnly: true"
     , "            - name: memory"
     , "              mountPath: /run/prodbox"
+    , "            - name: config"
+    , "              mountPath: /etc/prodbox-admin-action"
+    , "              readOnly: true"
     , "      volumes:"
+    , "        - name: config"
+    , "          configMap: {name: prodbox-admin-action-runner}"
     , "        - name: pod-identity"
     , "          downwardAPI:"
     , "            items:"
@@ -310,19 +324,28 @@ renderAdminActionJob intent =
     ]
  where
   core = adminActionIntentCore intent
+  deadline = naturalText (authorityTimeMicros (adminActionPermitDeadline core))
+  heartbeat = naturalText (authorityTimeMicros (adminActionIntentHeartbeat intent))
+
+  -- JSON strings are valid YAML quoted scalars, including digit-only values.
+  yamlString = decodeUtf8 . LazyByteString.toStrict . Aeson.encode
 
 validateImageReference
   :: AdminActionPermitCore
   -> Text
   -> Either AdminActionJobIntentError ()
-validateImageReference _core reference
+validateImageReference core reference
   | Text.null reference = invalid
   | Text.length reference > 512 = invalid
   | Text.any (\character -> isControl character || isSpace character) reference = invalid
   | not (Text.all validImageCharacter reference) = invalid
-  | "@" `Text.isInfixOf` reference = invalid
-  | not (hasDeclaredTag reference) = invalid
-  | otherwise = Right ()
+  | otherwise = case Text.splitOn "@" reference of
+      [tagged] | hasDeclaredTag tagged -> Right ()
+      [repository, digest]
+        | not (Text.null repository)
+        , digest == adminActionPermitImageDigest core ->
+            Right ()
+      _ -> invalid
  where
   invalid = Left AdminActionJobImageReferenceInvalid
   validImageCharacter character =

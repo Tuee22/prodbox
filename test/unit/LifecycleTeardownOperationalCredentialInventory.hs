@@ -80,6 +80,7 @@ import Prodbox.Lifecycle.ProviderWorker.ProviderWork
   , productionRegisteredProviderResources
   , providerIntentResourceKey
   )
+import Prodbox.Lifecycle.StorageCanary qualified as StorageCanary
 import Prodbox.Lifecycle.Teardown.OperationalCredentialCoverage
   ( cascadeTerminalAuditNodeName
   , coverageRegressionAncestryIsDiscriminating
@@ -330,6 +331,8 @@ lifecycleTeardownOperationalCredentialInventorySuite =
                    , ObserveProviderAdmissionRecoveryTag
                    , ObserveProviderBootstrapPredecessorTag
                    , ObserveAuthorityEpochPromotionTag
+                   , ObserveAuthorityBackupRetirementTag
+                   , ObserveAuthorityStorageCanaryTag
                    ]
 
     it "keeps the pre-cutover identity distinct and names what supersedes it" $ do
@@ -400,6 +403,7 @@ freezeBinding =
 providerIntents :: [ProviderIntent]
 providerIntents =
   [ PlantTestVpcCanary fixtureCanaryReference fixtureCanaryRequest
+  , StorageCanaryIntent StorageCanary.CanaryDelete fixtureStorageCanaryScope
   , ReconcileRegisteredStack stackRef revision stackConfig fixtureProviderRunMarker
   , DestroyRegisteredStack stackRef revision stackConfig
   , ObserveRegisteredStack stackRef
@@ -416,6 +420,7 @@ providerIntents =
   , ObserveSpotPrice spotPrice
   , ObserveOperationalIdentity
   , ObserveProviderReadiness ProviderReadinessStsIdentity
+  , ObserveProviderReadiness ProviderReadinessDeniedIamRead
   , IssueEksClientAuth eksClientAuth
   , ObserveTestEbsVolumes "prodbox-test"
   , ObserveEksClusterIdentity eksIdentity

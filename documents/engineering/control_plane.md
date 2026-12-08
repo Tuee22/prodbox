@@ -109,3 +109,7 @@ obligations remain open.
 ## Implemented through Phase 2
 
 `control services` deploys, from locally imported pinned artifacts and with every container's pull policy `Never`, a source-built MinIO, Vault and the MinIO client in the management namespace plus the Bootstrap Broker (Deployment, Service and RBAC in its own namespace, with a ServiceAccount for the Broker and another for its one-shot secret worker). Vault runs as its own ServiceAccount bound to `system:auth-delegator`, which is what lets its Kubernetes authentication validate the Broker's tokens. `control status` reads each component directly and names an unobservable one as such. The Broker mutations the public surface drives are `control broker-init`, `broker-unseal` and `broker-baseline`; the post-unseal handoff needs the control-plane Authority and is a Phase 3 consumer.
+
+## Retained Authority runtime refresh
+
+The published test-kind refresh stages the exact runtime tag in the selected node's containerd before applying the Authority's `PullNever` Deployment. It records the published image after the Authority and Target Agent are Ready. The Authority rollout reconciles the namespaced backup observer Role, which lists Deployments, ReplicaSets and Pods so the same Authority can confirm writer settlement during deletion. [Phase 4 implementation and recovery](../../DEVELOPMENT_PLAN/phase_04_ephemeral_credentials.md)

@@ -39,6 +39,11 @@ import Prodbox.Subprocess
   , captureSubprocessBounded
   )
 import Prodbox.Test.MutationDependencies (PreparedMutationDependencies (..))
+import Prodbox.Test.MutationDependencyPlan
+  ( MutationDependency (..)
+  , MutationDependencyPlan (..)
+  , selectMutationDependencyPlan
+  )
 import Prodbox.Test.MutationExecutor
   ( MutationBindingObservation (..)
   , MutationContainerIdObservation (..)
@@ -134,6 +139,59 @@ import TestSupport
 
 scenarioEvidenceSuite :: SuiteBuilder ()
 scenarioEvidenceSuite = describe "scenario evidence comparison" $ do
+  it "includes setup and library dependencies from a grouped Cabal component plan" $ do
+    let repository =
+          Aeson.object
+            [ "type" .= ("repo-tar" :: String)
+            , "repo"
+                .= Aeson.object
+                  ["type" .= ("secure-repo" :: String), "uri" .= ("https://hackage.haskell.org/" :: String)]
+            ]
+        global name fields =
+          Aeson.object $
+            [ "type" .= ("configured" :: String)
+            , "style" .= ("global" :: String)
+            , "id" .= name
+            , "pkg-name" .= (name :: String)
+            , "pkg-src" .= repository
+            , "pkg-src-sha256" .= replicate 64 'a'
+            ]
+              ++ fields
+        local identifiers =
+          Aeson.object
+            [ "type" .= ("configured" :: String)
+            , "style" .= ("local" :: String)
+            , "id" .= ("prodbox-test" :: String)
+            , "pkg-name" .= ("prodbox" :: String)
+            , "component-name" .= ("test:prodbox-unit" :: String)
+            , "depends" .= (identifiers :: [String])
+            ]
+        plan additional =
+          LazyBytes.toStrict $
+            Aeson.encode $
+              Aeson.object
+                [ "compiler-id" .= ("ghc-9.12.4" :: String)
+                , "compiler-abi" .= ("5301" :: String)
+                , "install-plan"
+                    .= ( [ local ["xml-custom"]
+                         , global "Cabal" ["component-name" .= ("lib" :: String)]
+                         , global
+                             "xml-custom"
+                             [ "components"
+                                 .= Aeson.object
+                                   [ "lib" .= Aeson.object ["depends" .= (["xml-library-helper"] :: [String])]
+                                   , "setup" .= Aeson.object ["depends" .= (["xml-setup-helper"] :: [String])]
+                                   ]
+                             ]
+                         , global "xml-library-helper" []
+                         ]
+                           ++ additional
+                       )
+                ]
+        complete = selectMutationDependencyPlan (plan [global "xml-setup-helper" []])
+    fmap (map dependencyUnitId . dependencyUnits) complete
+      `shouldBe` Right ["Cabal", "xml-custom", "xml-library-helper", "xml-setup-helper"]
+    isRight (selectMutationDependencyPlan (plan [])) `shouldBe` False
   it "retains a mutation test outcome and cleanup failure without exposing subprocess text" $ do
     let assertion = "delete.rejects_failed_removal"
         transcript = "prodbox-mutation-test-v1:assertion-failed\n"
@@ -867,7 +925,7 @@ scenarioEvidenceSuite = describe "scenario evidence comparison" $ do
             (body : _) -> body
             _ -> ""
           _ -> ""
-    forM_ [M06IntentOmitted, M06RetireBeforeDependants, M06RetirementUnverified] $ \mutation -> do
+    forM_ [M06IntentOmitted, M06RetireBeforeDependants, M06RetirementUnverified, M06BackupWriterActive] $ \mutation -> do
       source <- captureSourceCandidate "." [] (reviewedSourcePath mutation) >>= either (fail . show) pure
       prepared <-
         either (fail . show) pure (prepareReviewedMutation mutation (sourceCandidateBytes source))

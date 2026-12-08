@@ -2,6 +2,7 @@
 {-# LANGUAGE DeriveGeneric #-}
 {-# LANGUAGE DerivingStrategies #-}
 {-# LANGUAGE ImportQualifiedPost #-}
+{-# LANGUAGE LambdaCase #-}
 {-# LANGUAGE OverloadedStrings #-}
 
 module LifecycleAuthorityProviderAdmissionEpoch
@@ -33,6 +34,10 @@ import Prodbox.ControlPlane.AuthorityAdmissionEndpoint
   , authorityTransitionResponseBody
   , serveAuthorityControlRequest
   )
+import Prodbox.ControlPlane.AuthorityBackupWriterInventory
+  ( decodeAuthorityBackupWriter
+  , decodeEmptyAuthorityBackupInventory
+  )
 import Prodbox.ControlPlane.AuthorityControlClient
   ( AuthorityControlClientError (..)
   , decodeAuthorityControlTextResponse
@@ -51,24 +56,39 @@ import Prodbox.Http.ReplyStatus (ReplyStatus (..))
 import Prodbox.Lifecycle.Authority.Admission
   ( AuthorityAdmissionAggregate
   , AuthorityAdmissionCommand (..)
+  , AuthorityAdmissionCommandRefusal (AuthorityBackupMutationDuringRetirement)
   , AuthorityAdmissionCommandTag (..)
   , AuthorityAdmissionDecision (..)
+  , AuthorityConfigProposalDecision (..)
   , AuthorityControlRoute (..)
   , AuthorityProviderSettlementDecision (..)
   , AuthorityProviderSubmissionDecision (..)
+  , AuthoritySubmissionGateRefusal (AuthorityBackupRetirementFenced)
   , ProviderOperationCleanupOwner (ProviderOperationUnownedByCleanupRun)
+  , activeAuthorityEpoch
+  , authorityAggregateBackupRetirement
   , authorityAggregateCascadeTerminalAuditReceipt
+  , authorityAggregatePhase04AwsRetired
   , authorityAggregateProviderAdmissionEpochView
   , authorityAggregateProviderOperations
   , authorityControlRouteIssuedCommandTag
   , authorityControlRouteTag
+  , completeAuthorityBackupRetirementStage
   , confirmAggregateCascadeTerminalAuditReceipt
+  , decideAuthorityConfigProposal
   , initialCleanInstallAuthority
   , initialCleanInstallAuthorityWithRegisteredClients
   , providerOperationKey
+  , reserveAuthorityBackupRetirement
   , stepAuthorityAdmission
   , stepRegisteredProviderSettlement
   , stepRegisteredProviderSubmission
+  )
+import Prodbox.Lifecycle.Authority.BackupRetirement
+  ( BackupRetirementEvidence (..)
+  , BackupRetirementRefusal (..)
+  , backupRetirementComplete
+  , mkBackupRetirementBinding
   )
 import Prodbox.Lifecycle.Authority.ClientRegistry
   ( ClientSubmissionKey
@@ -80,6 +100,14 @@ import Prodbox.Lifecycle.Authority.ClientRegistry
   , mkRegisteredClientSlot
   , mkRegisteredClientSpec
   , mkRegisteredClientTable
+  )
+import Prodbox.Lifecycle.Authority.Config
+  ( ConfigDigest (..)
+  , ConfigProposal (..)
+  , ConfigProposeDecision (..)
+  , ConfigReference (..)
+  , ConfigSchemaVersion (..)
+  , SchemaValidity (..)
   )
 import Prodbox.Lifecycle.Authority.Genesis
   ( AuthorityGenesisCommand (..)
@@ -104,6 +132,7 @@ import Prodbox.Lifecycle.CleanupRun
   , mkCleanupOperationId
   , mkCleanupRunId
   )
+import Prodbox.Lifecycle.Decommission.Frame (FrameDigest (FrameDigest))
 import Prodbox.Lifecycle.ProviderWorker.ProviderWork
   ( ProviderIntent (IssueEksClientAuth, ObserveOperationalIdentity, ObserveOwnedResourceTags)
   , ProviderOwnedTagQuery (ProviderOwnedTagKeyQuery)
@@ -432,14 +461,98 @@ lifecycleAuthorityProviderAdmissionEpochSuite =
       encodeModelBValue fixtureCodec initial `shouldBe` Right encoded
       decodeModelBValue fixtureCodec (replaceByte 2 0x05 legacyV6Fixture)
         `shouldSatisfy` isUnsupportedVersion 5
+      decodeModelBValue fixtureCodec (replaceByte 2 0x0a legacyV6Fixture)
+        `shouldSatisfy` isUnsupportedVersion 10
       decodeModelBValue fixtureCodec (replaceByte 2 0x09 legacyV6Fixture)
-        `shouldSatisfy` isUnsupportedVersion 9
+        `shouldBe` Left "AuthorityAdmissionInvalid"
       decodeModelBValue fixtureCodec (replaceByte 2 0x08 legacyV6Fixture)
         `shouldBe` Left "AuthorityAdmissionInvalid"
       decodeModelBValue fixtureCodec (ByteString.snoc encoded 0)
         `shouldSatisfy` isLeft
       decodeModelBValue (authorityAdmissionStateCodec 1 1 1) legacyV6Fixture
         `shouldSatisfy` isLeft
+
+    it "Phase 4 retains backup deletion on the Authority and fences fresh genesis and submissions" $ do
+      initial <- expectRightIO (initialCleanInstallAuthority 1 1)
+      let ready = openAdmission initial
+          exactDigest n = FrameDigest (ByteString.replicate 32 n)
+          operation = "genesis-" <> Text.replicate 48 "a"
+          binding =
+            expectRight
+              (mkBackupRetirementBinding operation (exactDigest 1) (exactDigest 6) 1 (Just "backup-instance"))
+          sibling =
+            expectRight
+              (mkBackupRetirementBinding operation (exactDigest 1) (exactDigest 6) 1 (Just "different-instance"))
+          writer = BackupWriterSettled (exactDigest 2)
+          backing = BackupBackingAbsent (exactDigest 3)
+          access = BackupAccessRetired (exactDigest 4)
+          record evidence actual = completeAuthorityBackupRetirementStage actual binding evidence
+          proposal schema =
+            ConfigProposal
+              Nothing
+              (ConfigSchemaVersion schema)
+              (ConfigDigest (Text.replicate 64 "a"))
+              (ConfigReference "local")
+          propose schema aggregate = decideAuthorityConfigProposal SchemaSupported aggregate (proposal schema)
+      reserveAuthorityBackupRetirement initial binding `shouldBe` Left BackupRetirementPrerequisiteMissing
+      record writer ready `shouldBe` Left BackupRetirementUncommitted
+      admitted <- expectRightIO (reserveAuthorityBackupRetirement ready binding)
+      activeAuthorityEpoch admitted `shouldBe` Left AuthorityBackupRetirementFenced
+      propose 2 admitted `shouldBe` AuthorityConfigProposalRefusedByGate AuthorityBackupRetirementFenced
+      stepAuthorityAdmission
+        admitted
+        (ApplyAuthorityGenesis (ObserveBackupReceipt (BackupReceipt "late")))
+        `shouldBe` (AuthorityAdmissionCommandRefused AuthorityBackupMutationDuringRetirement, admitted)
+      reserveAuthorityBackupRetirement admitted binding `shouldBe` Right admitted
+      reserveAuthorityBackupRetirement admitted sibling `shouldBe` Left BackupRetirementAlreadyBound
+      record backing admitted `shouldBe` Left BackupRetirementPrerequisiteMissing
+      stopped <- expectRightIO (record writer admitted)
+      authorityAggregatePhase04AwsRetired stopped `shouldBe` False
+      record access stopped `shouldBe` Left BackupRetirementPrerequisiteMissing
+      empty <- expectRightIO (record backing stopped)
+      terminal <- expectRightIO (record access empty)
+      authorityAggregatePhase04AwsRetired terminal `shouldBe` True
+      propose 1 terminal `shouldBe` AuthorityConfigProposalRefusedByGate AuthorityBackupRetirementFenced
+      propose 2 terminal `shouldSatisfy` \case
+        AuthorityConfigProposalDecided (ConfigSeeded _) -> True
+        _ -> False
+      record writer terminal `shouldBe` Right terminal
+      record (BackupBackingAbsent (exactDigest 5)) terminal
+        `shouldBe` Left BackupRetirementEvidenceConflict
+      let progress = authorityAggregateBackupRetirement terminal
+      fmap backupRetirementComplete progress `shouldBe` Just True
+      encoded <- expectRightIO (encodeModelBValue fixtureCodec terminal)
+      ByteString.take 3 encoded `shouldBe` ByteString.pack [0x83, 0, 9]
+      decodeModelBValue fixtureCodec encoded `shouldBe` Right terminal
+      decodeModelBValue fixtureCodec (replaceByte 2 0x07 encoded)
+        `shouldBe` Left "AuthorityAdmissionInvalid"
+      (observed, writes) <- observeControlFixture (Right terminal) AuthorityControlObserveBackupRetirement
+      writes `shouldBe` 0
+      authorityTransitionHttpStatus observed `shouldBe` ReplyOk
+      decodeControlPlaneResponse 4096 (authorityTransitionResponseBody observed) `shouldBe` Right progress
+
+    it "Phase 4 distinguishes exact backup workload absence from unknown and surviving inventories" $ do
+      let deployment items continuation =
+            "{\"apiVersion\":\"apps/v1\",\"kind\":\"DeploymentList\",\"metadata\":{\"resourceVersion\":\"7\",\"continue\":\""
+              <> continuation
+              <> "\"},\"items\":"
+              <> items
+              <> "}"
+          writer =
+            "[{\"metadata\":{\"uid\":\"backup-instance\",\"name\":\"authority-backup\",\"namespace\":\"authority-backup\",\"labels\":{\"app.kubernetes.io/name\":\"prodbox-authority-backup\",\"app.kubernetes.io/part-of\":\"prodbox\"}},\"spec\":{\"template\":{\"spec\":{\"serviceAccountName\":\"prodbox-authority-backup\",\"containers\":[{\"name\":\"authority-backup\",\"args\":[\"authority-backup\",\"start\",\"--config\",\"/etc/authority-backup/config/config.dhall\"]}]}}}}]"
+          pods items =
+            "{\"apiVersion\":\"v1\",\"kind\":\"PodList\",\"metadata\":{\"resourceVersion\":\"8\"},\"items\":"
+              <> items
+              <> "}"
+          isPodInventory = decodeEmptyAuthorityBackupInventory "v1" "PodList"
+      decodeAuthorityBackupWriter (deployment writer "") `shouldBe` Right (Just "backup-instance")
+      decodeAuthorityBackupWriter (deployment "[]" "") `shouldBe` Right Nothing
+      decodeAuthorityBackupWriter (deployment "[]" "page-two") `shouldSatisfy` isLeft
+      decodeAuthorityBackupWriter (deployment "[{}]" "") `shouldSatisfy` isLeft
+      decodeAuthorityBackupWriter "{\"kind\":\"Status\",\"reason\":\"Forbidden\"}" `shouldSatisfy` isLeft
+      isPodInventory (pods "[]") `shouldBe` Right True
+      isPodInventory (pods "[{}]") `shouldBe` Right False
+      isPodInventory (deployment "[]" "") `shouldSatisfy` isLeft
 
     it "CASCADE-FENCED-AUDIT-REPLAY-2026-10-20 cannot reuse a completed unfenced query" $ do
       closed <- expectRightIO (initialCleanInstallAuthorityWithRegisteredClients 4 4 registry)

@@ -240,6 +240,7 @@ import Prodbox.ControlPlane.AuthenticationRegistry
   )
 import Prodbox.ControlPlane.AuthorityAdmissionEndpoint
   ( AuthorityAdmissionRepository (..)
+  , AuthorityAdmissionSnapshot (authorityAdmissionRevision, authorityAdmissionSnapshotState)
   , AuthorityOperationSubmitResult (..)
   , authorityAdmissionMaximumEncodedBytes
   , authorityAdmissionMigrationImportApplicator
@@ -258,6 +259,13 @@ import Prodbox.ControlPlane.AuthorityBackupEndpoint
   ( AuthorityBackupReceipt (..)
   , authorityBackupDigestText
   )
+import Prodbox.ControlPlane.AuthorityBackupRetirementProduction
+  ( confirmRetainedBackupWriterSettlement
+  , reserveRetainedBackupDeletion
+  , reserveRetainedLegacyBackupDeletion
+  , settleRetainedBackupAccess
+  , validateRetainedBackupRetirementIntent
+  )
 import Prodbox.ControlPlane.AuthorityControlProtocol (isEpochPromotionObservationForRole)
 import Prodbox.ControlPlane.AuthorityJournalReadServer
   ( journalReadAudience
@@ -273,7 +281,9 @@ import Prodbox.ControlPlane.AuthorityProviderEndpoint
   , authorityProviderDispatchAuthenticatedHandler
   )
 import Prodbox.ControlPlane.AwsAdminAuthorizedRecoveryProduction
-  ( productionObserveCredentialWorkerQuiescence
+  ( productionObserveAuthorityBackupWriter
+  , productionObserveAuthorityBackupWriterAbsence
+  , productionObserveCredentialWorkerQuiescence
   , productionObserveExpiredAwsAdminAttemptAbsence
   , productionProveAwsAdminAttestedRecovery
   , productionProveAwsAdminAuthorizedRecovery
@@ -282,7 +292,8 @@ import Prodbox.ControlPlane.AwsAdminPreparedTargetProduction
   ( productionAwsAdminPreparedTargetLifecycle
   )
 import Prodbox.ControlPlane.AwsAdminProvisionerEndpoint
-  ( awsAdminProvisionerAuthenticatedHandler
+  ( AwsAdminBackupRetirementBoundary (..)
+  , awsAdminProvisionerAuthenticatedHandler
   , awsAdminProvisionerMaximumBytes
   )
 import Prodbox.ControlPlane.AwsAdminTargetRevokeEndpoint
@@ -355,6 +366,7 @@ import Prodbox.ControlPlane.ConfigPayload
   )
 import Prodbox.ControlPlane.ConfigProductionStore
   ( productionConfigBlobStore
+  , productionLocalConfigBlobStore
   )
 import Prodbox.ControlPlane.ControllerOwnerRepository
   ( controllerOwnerModelBCodec
@@ -467,6 +479,10 @@ import Prodbox.ControlPlane.ProjectionImportRegistration
   , projectionImportRegistrationCoordinate
   , projectionImportRegistrationLeaseKey
   , projectionImportRegistrationModelBCodec
+  )
+import Prodbox.ControlPlane.ProviderAssumedRoleSession
+  ( ProviderIamIdentity (..)
+  , scopedProviderWorkerConfigVersion
   )
 import Prodbox.ControlPlane.ProviderAwsScopeReceipt.Internal
   ( lifecycleAuthorityProviderAwsScopeReaderInternal
@@ -692,12 +708,14 @@ import Prodbox.ControlPlane.TargetMaterialEndpoint
   , vaultTargetMaterialRepository
   )
 import Prodbox.ControlPlane.TargetMaterialRegistry
-  ( TargetSecretId
-      ( TargetAcmeEab
-      , TargetFederationCustody
-      , TargetPublicEdgeTls
-      , TargetSesSmtp
-      )
+  ( AwsCredentialIdentity (AwsAuthorityBackupStore, AwsLifecycleProvider)
+  , TargetSecretId
+    ( TargetAcmeEab
+    , TargetAwsCredential
+    , TargetFederationCustody
+    , TargetPublicEdgeTls
+    , TargetSesSmtp
+    )
   , allTargetMaterialIds
   , compiledTargetSecretSink
   , targetSecretIdToken
@@ -844,6 +862,7 @@ import Prodbox.Lifecycle.Authority.Admission
   , authorityAggregateRegisteredClients
   , initialCleanInstallAuthorityWithRegisteredClients
   , initialMigratingAuthorityWithRegisteredClients
+  , settleInterruptedStorageCanaryObservations
   )
 import Prodbox.Lifecycle.Authority.ClientRegistry
   ( RegisteredClientTable
@@ -914,6 +933,7 @@ import Prodbox.Lifecycle.CredentialProvisioner.AwsAdminExecution
   )
 import Prodbox.Lifecycle.CredentialProvisioner.AwsAdminExecutionVault
   ( observeAwsAdminCompletedExecutionReceipt
+  , observeCompletedAwsAdminCreationKey
   )
 import Prodbox.Lifecycle.CredentialProvisioner.ExternalIngress
   ( externalMaterialIngressStateCodec
@@ -1123,7 +1143,7 @@ data ValidatedRoleStore
   = ValidatedPrimaryStore !InClusterAuthorityStoreConfig
   | ValidatedAuthorityBackupStore !AuthorityBackupStoreConfig
   | ValidatedTlsRetentionStore !TlsRetentionStoreConfig
-  | ValidatedProviderWorkerStore
+  | ValidatedProviderWorkerStore !ProviderIamIdentity
   | ValidatedTargetSecretAgentStore
   | ValidatedNoStore
   deriving (Show)
@@ -2614,7 +2634,8 @@ lifecycleAuthorityRuntimeInterpreter vaultConfig vaultSession store coordinates 
                 | otherwise -> plainAdmissionRepository
             admissionRepository =
               authorityAdmissionWithRetainedEpoch vaultSession baseAdmissionRepository
-            birthAuthenticationEpoch = do
+        reconcileInterruptedStorageCanaryObservations authorityScope admissionRepository
+        let birthAuthenticationEpoch = do
               observed <- rpcBirthNativeAuthenticationAdmission birthBackend birthMode
               case observed of
                 Left cause -> pure (Left cause)
@@ -2726,7 +2747,8 @@ lifecycleAuthorityRuntimeInterpreter vaultConfig vaultSession store coordinates 
                         backupTransport
                     )
                 )
-                productionConfigPayloadCompiler
+                (productionLocalConfigBlobStore store journalCustodyMountDirectory)
+                (productionConfigPayloadCompiler authorityScope)
             cleanupRunProvider =
               CleanupRunRepositoryProvider
                 { cleanupRunRepositoryFor = cleanupRunRepositoryForId
@@ -3448,6 +3470,7 @@ lifecycleAuthorityRuntimeInterpreter vaultConfig vaultSession store coordinates 
                   controlPlaneMaximumBodyBytes
                   AuthorityProviderDispatchBoundary
                     { authorityProviderAdmissionRepository = admissionRepository
+                    , authorityProviderDispatchScope = authorityScope
                     , authorityProviderSigningCapability = runtimeRpcSigner
                     , authorityProviderNow = currentAuthorityTime
                     , authorityProviderIntentLifetime = providerIntentLifetime
@@ -3479,8 +3502,64 @@ lifecycleAuthorityRuntimeInterpreter vaultConfig vaultSession store coordinates 
                           productionObserveCredentialWorkerQuiescence
                       )
                   )
+                  backupRetirementBoundary
                   manifestSigner
                   providerHandler
+              backupRetirementBoundary =
+                AwsAdminBackupRetirementBoundary
+                  { admitAwsAdminBackupRetirement =
+                      reserveRetainedBackupDeletion
+                        (checkpointAuthorityClusterId authority)
+                        admissionRepository
+                        awsAdminRepositoryResolver
+                        observeBackupTarget
+                        productionObserveAuthorityBackupWriter
+                  , admitAwsAdminLegacyBackupRetirement =
+                      reserveRetainedLegacyBackupDeletion
+                        (checkpointAuthorityClusterId authority)
+                        admissionRepository
+                        awsAdminRepositoryResolver
+                        observeBackupTarget
+                        productionObserveAuthorityBackupWriter
+                        (observeCompletedAwsAdminCreationKey vaultSession)
+                  , confirmAwsAdminBackupWriterSettlement = confirmRetainedBackupWriterSettlement admissionRepository
+                  , validateAwsAdminBackupRetirement = \intent -> do
+                      observed <- readAuthorityAdmission admissionRepository
+                      case observed of
+                        Left detail -> pure (Left detail)
+                        Right snapshot -> do
+                          validated <-
+                            validateRetainedBackupRetirementIntent
+                              (checkpointAuthorityClusterId authority)
+                              awsAdminRepositoryResolver
+                              (authorityAdmissionSnapshotState snapshot)
+                              intent
+                          case validated of
+                            Left detail -> pure (Left detail)
+                            Right () -> do
+                              provider <- observeProviderTarget
+                              case provider of
+                                Left detail -> pure (Left detail)
+                                Right (Just _) -> pure (Left "the Lifecycle-provider Target is still present")
+                                Right Nothing -> productionObserveAuthorityBackupWriterAbsence
+                  , settleAwsAdminBackupRetirement = \permit receipt -> do
+                      provider <- observeProviderTarget
+                      case provider of
+                        Left detail -> pure (Left detail)
+                        Right (Just _) -> pure (Left "the Lifecycle-provider Target is still present")
+                        Right Nothing ->
+                          settleRetainedBackupAccess admissionRepository observeBackupTarget permit receipt
+                  }
+              observeBackupTarget =
+                fmap (mapLeft (Text.pack . show)) $
+                  observeRegisteredTargetMaterial
+                    (targetMaterialClient targetTransport)
+                    (TargetAwsCredential AwsAuthorityBackupStore)
+              observeProviderTarget =
+                fmap (mapLeft (Text.pack . show)) $
+                  observeRegisteredTargetMaterial
+                    (targetMaterialClient targetTransport)
+                    (TargetAwsCredential AwsLifecycleProvider)
               adminActionHandler =
                 adminActionAuthenticatedHandler
                   adminActionEndpointMaximumBytes
@@ -4597,6 +4676,23 @@ lifecycleAuthorityExternalMaterialCasAttempts = 8
 adminActionStateMaximumEncodedBytes :: Int
 adminActionStateMaximumEncodedBytes = 256 * 1024
 
+reconcileInterruptedStorageCanaryObservations
+  :: Coordinate.AuthorityScope -> AuthorityAdmissionRepository IO revision -> IO ()
+reconcileInterruptedStorageCanaryObservations scope repository = do
+  retained <- readAuthorityAdmission repository
+  case retained of
+    Right snapshot
+      | let before = authorityAdmissionSnapshotState snapshot
+      , Right after <- settleInterruptedStorageCanaryObservations scope before
+      , after /= before -> do
+          _ <- compareAndSwapAuthorityAdmission repository (authorityAdmissionRevision snapshot) after
+          confirmed <- readAuthorityAdmission repository
+          let outcome = case confirmed of
+                Right current | authorityAdmissionSnapshotState current == after -> "settled"
+                _ -> "unconfirmed"
+          writeDiagnosticLine ("authority/storage-canary-observations recovery=" ++ outcome)
+    _ -> pure ()
+
 freshAdminActionNonceProduction :: Text -> IO (Either Text Text)
 freshAdminActionNonceProduction _operationId = do
   attempted <-
@@ -4723,7 +4819,7 @@ validateControlPlaneConfig
   -> ControlPlaneConfig
   -> Either ControlPlaneConfigError ValidatedRoleStore
 validateControlPlaneConfig role config
-  | schema_version config /= 8 = Left ControlPlaneConfigVersionUnsupported
+  | schema_version config /= 8 && not scopedProviderConfig = Left ControlPlaneConfigVersionUnsupported
   | runtime_role config /= Text.pack (runtimeRoleName role) =
       Left ControlPlaneConfigRoleMismatch
   | otherwise = do
@@ -4732,7 +4828,7 @@ validateControlPlaneConfig role config
       -- whether that identifier is admissible for this runtime role; allowing
       -- the Target Agent projection to fail first hides the exact closed-store
       -- error (for example an empty primary-store cluster id).
-      validatedStore <- validateStore role (cluster_id config) (role_store config)
+      validatedStore <- validateStore scopedProviderConfig role (cluster_id config) (role_store config)
       agentIdentity <-
         mapLeft
           (const ControlPlaneConfigTargetAgentIdentityInvalid)
@@ -4753,13 +4849,17 @@ validateControlPlaneConfig role config
           ControlPlaneConfigAuthenticationInvalid
           (validateControlPlaneAuthenticationWire role (request_authentication config))
       pure validatedStore
+ where
+  scopedProviderConfig =
+    role == ProviderWorkerRuntime && schema_version config == scopedProviderWorkerConfigVersion
 
 validateStore
-  :: RuntimeRole
+  :: Bool
+  -> RuntimeRole
   -> Text
   -> ControlPlaneRoleStore
   -> Either ControlPlaneConfigError ValidatedRoleStore
-validateStore role clusterId store = case (role, store) of
+validateStore scopedProvider role clusterId store = case (role, store) of
   (LifecycleAuthorityRuntime, RoleStorePrimary wire) ->
     ValidatedPrimaryStore
       <$> mapLeft
@@ -4789,7 +4889,13 @@ validateStore role clusterId store = case (role, store) of
             (tls_retention_scope_key wire)
             (tls_retention_prefix wire)
         )
-  (ProviderWorkerRuntime, RoleStoreProviderWorker) -> Right ValidatedProviderWorkerStore
+  (ProviderWorkerRuntime, RoleStoreProviderWorker)
+    | scopedProvider ->
+        ValidatedProviderWorkerStore . DeploymentProviderIamIdentity
+          <$> mapLeft
+            (const (ControlPlaneConfigRpcBirthInvalid RpcBirthConfigScopeInvalid))
+            (mkAuthorityScope clusterId)
+    | otherwise -> Right (ValidatedProviderWorkerStore LegacyProviderIamIdentity)
   (TargetSecretAgentRuntime, RoleStoreTargetSecretAgent) -> Right ValidatedTargetSecretAgentStore
   (BootstrapBroker, RoleStoreNone) -> Right ValidatedNoStore
   (GatewayRuntime, RoleStoreNone) -> Right ValidatedNoStore
@@ -5075,8 +5181,9 @@ runRoleServerOnce role vaultConfig vaultSession validatedStore clusterId agentId
             standardAuthenticatedResponseMaximumBytes
             tlsRetentionAdapterReplayCapacity
             tlsRetentionAdapterReplayMaximumEncodedBytes
-    (ProviderWorkerRuntime, ValidatedProviderWorkerStore) ->
+    (ProviderWorkerRuntime, ValidatedProviderWorkerStore iamIdentity) ->
       case providerWorkerRuntimeHandler
+        iamIdentity
         vaultSession
         clusterId
         (resolvedAuthenticationTrustRegistry authentication)
@@ -5165,12 +5272,13 @@ runRoleServerOnce role vaultConfig vaultSession validatedStore clusterId agentId
 -- is then checked against the same pinned Authority Transit generation before
 -- a rank-2 session reads the one Provider credential object.
 providerWorkerRuntimeHandler
-  :: VaultSession
+  :: ProviderIamIdentity
+  -> VaultSession
   -> Text
   -> RouteTrustRegistry
   -> RequestSigningCapability IO
   -> Either Text (IO (AuthenticatedRoleHandler IO, RoleReadinessObserver))
-providerWorkerRuntimeHandler vaultSession clusterId trustRegistry clientSigner = do
+providerWorkerRuntimeHandler iamIdentity vaultSession clusterId trustRegistry clientSigner = do
   scope <- mapLeft (Text.pack . show) (mkAuthorityScope clusterId)
   transportBounds <-
     mapLeft
@@ -5250,6 +5358,7 @@ providerWorkerRuntimeHandler vaultSession clusterId trustRegistry clientSigner =
           trustRepository
           currentAuthorityTime
           ( providerProductionNarrowSession
+              iamIdentity
               vaultSession
               authorityTransport
               (readRetainedAuthorityEpoch vaultSession)
@@ -5265,7 +5374,7 @@ providerWorkerRuntimeHandler vaultSession clusterId trustRegistry clientSigner =
       -- and folds it.
       observePass = do
         trusted <- acceptedAuthority
-        providerReady <- providerProductionReady vaultSession
+        providerReady <- providerProductionReady iamIdentity vaultSession
         pure
           [
             ( "accepted-provider-authority"

@@ -654,7 +654,23 @@ chartSecretPolicy :: VaultSecretConsumer -> VaultPolicySpec
 chartSecretPolicy consumer =
   VaultPolicySpec
     (vaultSecretConsumerPolicyName consumer)
-    (vaultSecretConsumerPolicyDocument consumer)
+    (vaultSecretConsumerPolicyDocument consumer <> continuityPolicy)
+ where
+  continuityPolicy
+    | vaultSecretConsumerRoleName consumer == "local-gateway" =
+        Text.unlines
+          [ ""
+          , "path \"secret/data/prodbox/gateway/continuity-admission/node-a\" {"
+          , "  capabilities = [\"create\", \"read\", \"update\"]"
+          , "}"
+          , "path \"transit/encrypt/prodbox-pulumi-state\" {"
+          , "  capabilities = [\"update\"]"
+          , "}"
+          , "path \"transit/decrypt/prodbox-pulumi-state\" {"
+          , "  capabilities = [\"update\"]"
+          , "}"
+          ]
+    | otherwise = ""
 
 chartSecretRole :: VaultSecretConsumer -> VaultKubernetesRoleSpec
 chartSecretRole consumer =

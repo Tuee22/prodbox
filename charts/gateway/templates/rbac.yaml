@@ -28,7 +28,7 @@ a current Kubernetes Lease incarnation. The gateway ServiceAccount is granted
 exactly the `coordination.k8s.io` Lease verbs the emitter-persistence contract
 declares (`.Values.emitterPersistence.lease`) — namespace-scoped, no cluster
 role, no other resource. The legacy Model-B emitter does not exercise it.
-*/ -}}
+*/}}
 apiVersion: rbac.authorization.k8s.io/v1
 kind: Role
 metadata:

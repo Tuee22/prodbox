@@ -212,9 +212,6 @@ commandPrerequisites command =
     NativeAdminAction _ -> []
     NativeAws awsCommand ->
       case awsCommand of
-        AwsPolicy _ -> []
-        AwsCheckQuotas -> [AwsCredentialsValid]
-        AwsRequestQuotas _ -> [AwsCredentialsValid]
         AwsReapTestEbs _ -> [AwsCredentialsValid]
         AwsAudit _ _ -> []
     NativeBootstrapBroker brokerCommand ->
@@ -347,13 +344,14 @@ targetSecretWorkerPlan =
 runConfigCommand :: FilePath -> ConfigCommand -> IO ExitCode
 runConfigCommand repoRoot configCommand =
   case configCommand of
-    ConfigSetup planOptions -> do
+    ConfigSetup _ (Just _) -> failWith "A separate registry port requires an explicit --config path."
+    ConfigSetup planOptions Nothing -> do
       -- Sprint 7.17: ensure the operator's `import ./prodbox-config-types.dhall`
       -- always resolves to the in-sync, Haskell-generated schema before
       -- `config setup` authors (and re-decodes) `prodbox.dhall`.
       materializeSchemaFilesIfStale repoRoot
       runInteractiveConfigSetupWithPlan repoRoot planOptions
-    ConfigSetupFreshTest _ -> failWith "Fresh test setup requires an explicit --config path."
+    ConfigSetupFreshTest {} -> failWith "Fresh test setup requires an explicit --config path."
     ConfigShow -> do
       result <- validateAndLoadSettings repoRoot
       case result of

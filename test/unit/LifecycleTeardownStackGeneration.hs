@@ -68,6 +68,7 @@ import Prodbox.ControlPlane.ProviderNarrowSession
   ( ApplyFailure (ApplyFailed)
   , ProviderEffectObservation (ProviderEffectUnobservable)
   , ProviderIntentCapabilities (..)
+  , ProviderIntentOperation (ProviderIntentMutation)
   , ProviderMutation (..)
   , ProviderNarrowSessionRunner (..)
   , ProviderReadOnly (..)
@@ -1357,6 +1358,7 @@ scopeCapabilities =
     , reconcilePublicARecordCapability = const unavailableMutation
     , reapTestEbsVolumesCapability = const unavailableMutation
     , plantTestVpcCanaryCapability = \_ _ -> unavailableMutation
+    , storageCanaryCapability = \_ _ -> ProviderIntentMutation unavailableMutation
     , observeTestEbsVolumesCapability = const unavailableReadOnly
     , observeValidationHostedZonesCapability = const unavailableReadOnly
     , reapValidationHostedZonesCapability = const unavailableMutation

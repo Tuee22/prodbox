@@ -1238,6 +1238,28 @@ nodeRegistryPreparationSuite = describe "test node artifact preparation" $ do
       removeFile checkpoint
       createSymbolicLink (root </> "missing-admission") checkpoint
       admitKindTeardown projection >>= (`shouldSatisfy` isLeft)
+  it "recovers only the exact empty early teardown publication after fresh admission" $
+    withFixture $ \_ projection _ _ _ -> do
+      let operation = replicate 32 'c'
+          root = scopeRoot (bootstrapScope projection)
+          checkpoint = root </> "kind-teardown-admission.json"
+          localJournal = root </> "authority"
+      withNewKindOwnerFamilyOperation projection operation (const (pure ()))
+        `shouldReturn` KindOperationCallbackReturned ()
+      BS.writeFile checkpoint "{"
+      setFileMode checkpoint 0o600
+      observeKindTeardownAdmission projection `shouldReturn` KindIntentInvalid
+      admitKindTeardown projection >>= (`shouldSatisfy` isLeft)
+      BS.readFile checkpoint `shouldReturn` "{"
+      BS.writeFile checkpoint BS.empty
+      createSymbolicLink (root </> "unknown-local-journal") localJournal
+      admitKindTeardown projection >>= (`shouldSatisfy` isLeft)
+      BS.readFile checkpoint `shouldReturn` BS.empty
+      removeFile localJournal
+      admitKindTeardown projection `shouldReturn` Right ()
+      observeKindTeardownAdmission projection `shouldReturn` KindIntentMatches operation
+      BS.readFile (checkpoint ++ ".interrupted") `shouldReturn` BS.empty
+      admitKindTeardown projection `shouldReturn` Right ()
   it "prepares an owner-first operation before any prerequisite intent" $
     withFixture $ \_ projection _ _ _ -> do
       result <- prepareNewOwnerFamilyOperation (pure Nothing) projection
@@ -1934,7 +1956,7 @@ nodeRegistryPreparationSuite = describe "test node artifact preparation" $ do
           _ -> Right (0, "ok")
     result <- observeNetworkEnforcementWith execute (const (pure ())) "prodbox-test-probe"
     enforcementObservation result `shouldBe` Nothing
-    enforcementFailure result `shouldBe` Just "policy or restored connection observation unavailable"
+    enforcementFailure result `shouldBe` Just "pol-other socket result unobservable"
   it "waits for both exact probe clients before reading connection logs" $ do
     let uid = "12345678-1234-1234-1234-123456789abc"
         namespace = "prodbox-test-probe"
@@ -1942,12 +1964,16 @@ nodeRegistryPreparationSuite = describe "test node artifact preparation" $ do
         runProbe canFinish = do
           finished <- newIORef ([] :: [String])
           logReads <- newIORef ([] :: [String])
-          let execute arguments _ = case arguments of
+          socketReadiness <- newIORef False
+          let execute arguments input = case arguments of
                 "create" : _ -> pure (Right (0, uid))
                 "get" : "namespace" : _ -> pure (Right (0, uid))
                 ["get", "namespaces", "--field-selector", _, "-o", "json"] -> pure (Right (0, empty))
+                "apply" : _ | "name: server," `BS.isInfixOf` input -> do
+                  writeIORef socketReadiness ("readinessProbe: {tcpSocket: {port: 5353}" `BS.isInfixOf` input)
+                  pure (Right (0, "applied"))
                 "-n" : _ : "get" : "pod" : _ -> pure (Right (0, "10.2.3.4"))
-                ["-n", name, "wait", "--for=jsonpath={.status.phase}=Succeeded", first, second, "--timeout=30s"]
+                ["-n", name, "wait", "--for=jsonpath={.status.phase}=Succeeded", first, second, "--timeout=45s"]
                   | name == namespace && canFinish -> do
                       modifyIORef' finished (++ [first, second])
                       pure (Right (0, "completed"))
@@ -1962,12 +1988,14 @@ nodeRegistryPreparationSuite = describe "test node artifact preparation" $ do
                 _ -> pure (Right (0, "ok"))
           result <- observeNetworkEnforcementWith execute (const (pure ())) namespace
           logs <- readIORef logReads
-          pure (result, logs)
-    (completed, logs) <- runProbe True
+          readiness <- readIORef socketReadiness
+          pure (result, logs, readiness)
+    (completed, logs, readiness) <- runProbe True
     enforcementComplete completed `shouldBe` True
+    readiness `shouldBe` True
     logs
       `shouldBe` ["base-allowed", "base-other", "pol-allowed", "pol-other", "off-allowed", "off-other"]
-    (pending, unavailableLogs) <- runProbe False
+    (pending, unavailableLogs, _) <- runProbe False
     enforcementObservation pending `shouldBe` Nothing
     enforcementCleanup pending `shouldBe` EnforcementCleanupConfirmed
     unavailableLogs `shouldBe` []
@@ -2996,6 +3024,7 @@ withFixture action = withSystemTempDirectory "prodbox-node-preparation-test" $ \
           , draftHttpNodePort = 30080
           , draftHttpsHostPort = 28443
           , draftHttpsNodePort = 30443
+          , draftRegistryHostPort = Nothing
           , draftListenAddress = "127.0.0.1"
           , draftNodePath = "artifacts/node.tar"
           , draftNodeDigest = archiveDigest

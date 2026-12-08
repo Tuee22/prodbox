@@ -82,7 +82,7 @@ import Prodbox.Settings
   , loadConfigFile
   , validateAndLoadSettings
   , validateAwsBootstrapConfig
-  , validateOperationalAwsCredentials
+  , validateOperationalAwsRegion
   , validatedCoordinates
   )
 import Prodbox.Settings.Coordinate (route53ZoneIdText)
@@ -512,7 +512,7 @@ runValidation context awsCredentialBoundary validation =
         -- credentials are present before spending an STS round trip. The
         -- node's remedy hint ("Run `prodbox aws setup`") is appended by
         -- the interpreter on failure.
-        case validateOperationalAwsCredentials (validatedConfig settings) of
+        case validateOperationalAwsRegion (validatedConfig settings) of
           Left err -> pure (Failure err)
           Right () ->
             runAwsCredentialValidationWithRetry awsValidationRetryAttempts awsCredentialBoundary

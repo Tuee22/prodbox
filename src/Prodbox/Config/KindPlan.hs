@@ -8,9 +8,12 @@ module Prodbox.Config.KindPlan
   , KindPlanError (..)
   , PublicationMapping (..)
   , kindPlan
+  , kindPlanWithRegistry
   , kindPlanScope
   , kindPlanNodeImage
   , kindPlanMappings
+  , kindPlanRegistryMapping
+  , platformRegistryNodePort
   , matchesObservedKindNodeRun
   , KindNodeRuntimeMode (..)
   , kindNodeRunArguments
@@ -33,8 +36,9 @@ import Data.Aeson (Value, encode, object, (.=))
 import Data.Aeson.Key qualified as Key
 import Data.ByteString.Lazy (ByteString)
 import Data.Char (isAsciiLower, isAsciiUpper, isDigit)
-import Data.List (isPrefixOf)
+import Data.List (isPrefixOf, nub)
 import Data.Map.Strict qualified as Map
+import Data.Maybe (maybeToList)
 import Data.Text qualified as Text
 import Prodbox.Config.DeploymentScope
   ( DeploymentScope
@@ -47,7 +51,7 @@ import Prodbox.Config.DeploymentScope
   )
 import Prodbox.Config.RetainedArtifacts (isCanonicalSha256Digest)
 import Prodbox.ContainerImage (ImageRef (..), parseImageRef)
-import Prodbox.Settings.Coordinate (IpLiteral, ipLiteralText, mkIpLiteral)
+import Prodbox.Settings.Coordinate (IpLiteral, ipLiteralText, ipv4Loopback, mkIpLiteral)
 
 data PublicationMapping = PublicationMapping
   { publicationHostPort :: !Int
@@ -70,6 +74,7 @@ data KindPlan = KindPlan
   , nodeImage :: !String
   , httpMapping :: !PublicationMapping
   , httpsMapping :: !PublicationMapping
+  , kindPlanRegistryMapping :: !(Maybe PublicationMapping)
   }
   deriving (Eq, Show)
 
@@ -78,6 +83,13 @@ kindPlanNodeImage = nodeImage
 
 kindPlanMappings :: KindPlan -> (PublicationMapping, PublicationMapping)
 kindPlanMappings plan = (httpMapping plan, httpsMapping plan)
+
+kindPublicationMappings :: KindPlan -> [PublicationMapping]
+kindPublicationMappings plan = [httpMapping plan, httpsMapping plan] ++ maybeToList (kindPlanRegistryMapping plan)
+
+-- | The NodePort reserved for the local registry and its node image references.
+platformRegistryNodePort :: Int
+platformRegistryNodePort = 30080
 
 -- | Match the observed v0.32.0 provider's exact Docker argv against this
 -- plan. The caller must independently verify the kind tool and image bytes,
@@ -142,10 +154,9 @@ kindNodeRunArgumentsFor runtime plan localImage = expected
     , "--cgroupns=private"
     ]
       ++ [part | runtime == KindNodeRootless, part <- ["--device", "/dev/fuse"]]
-      ++ [ "--volume=" ++ scopeRoot scope ++ ":/var/lib/prodbox"
-         , publish (httpMapping plan)
-         , publish (httpsMapping plan)
-         , "--publish=127.0.0.1:" ++ show (scopeApiPort scope) ++ ":6443/TCP"
+      ++ ["--volume=" ++ scopeRoot scope ++ ":/var/lib/prodbox"]
+      ++ map publish (kindPublicationMappings plan)
+      ++ [ "--publish=127.0.0.1:" ++ show (scopeApiPort scope) ++ ":6443/TCP"
          , "-e"
          , "KUBECONFIG=/etc/kubernetes/admin.conf"
          , localImage
@@ -241,7 +252,7 @@ kindNodeCreateBody plan input
   scope = kindPlanScope plan
   cluster = scopeKindName scope
   node = cluster ++ "-control-plane"
-  mappings = [httpMapping plan, httpsMapping plan]
+  mappings = kindPublicationMappings plan
   exposed mapping = Key.fromString (show (publicationNodePort mapping) ++ "/tcp") .= object []
   binding mapping =
     Key.fromString (show (publicationNodePort mapping) ++ "/tcp")
@@ -302,24 +313,31 @@ kindPlan
   -> PublicationMapping
   -> PublicationMapping
   -> Either KindPlanError KindPlan
-kindPlan scope image http https
-  | not (validPinnedImage image) = Left InvalidNodeImage
-  | not (all validPort ports) = Left InvalidPublicationPort
-  | not (all validNodePort [publicationNodePort http, publicationNodePort https]) =
-      Left InvalidPublicationNodePort
-  | publicationHostPort http == publicationHostPort https
-      || publicationHostPort http == scopeApiPort scope
-      || publicationHostPort https == scopeApiPort scope
-      || publicationNodePort http == publicationNodePort https =
-      Left DuplicatePublicationPort
-  | otherwise = Right (KindPlan scope image http https)
+kindPlan scope image http https = validateKindPlan (KindPlan scope image http https Nothing)
+
+kindPlanWithRegistry
+  :: DeploymentScope
+  -> String
+  -> PublicationMapping
+  -> PublicationMapping
+  -> Int
+  -> Either KindPlanError KindPlan
+kindPlanWithRegistry scope image http https registryHostPort =
+  validateKindPlan (KindPlan scope image http https (Just registry))
  where
-  ports =
-    [ publicationHostPort http
-    , publicationNodePort http
-    , publicationHostPort https
-    , publicationNodePort https
-    ]
+  registry = PublicationMapping registryHostPort platformRegistryNodePort ipv4Loopback
+
+validateKindPlan :: KindPlan -> Either KindPlanError KindPlan
+validateKindPlan plan
+  | not (validPinnedImage (nodeImage plan)) = Left InvalidNodeImage
+  | not (all validPort (map publicationHostPort mappings ++ nodePorts)) = Left InvalidPublicationPort
+  | not (all validNodePort nodePorts) = Left InvalidPublicationNodePort
+  | nub hostPorts /= hostPorts || nub nodePorts /= nodePorts = Left DuplicatePublicationPort
+  | otherwise = Right plan
+ where
+  mappings = kindPublicationMappings plan
+  hostPorts = kindPlanHostPorts plan
+  nodePorts = map publicationNodePort mappings
 
 validPort :: Int -> Bool
 validPort value = value > 0 && value <= 65535
@@ -429,19 +447,12 @@ requireDisjointKindPlans left right = do
     (Left . OverlappingKindScope)
     Right
     (requireDisjointScopes (kindPlanScope left) (kindPlanScope right))
-  if any (`elem` hostPorts right) (hostPorts left)
+  if any (`elem` kindPlanHostPorts right) (kindPlanHostPorts left)
     then Left OverlappingKindHostPort
     else Right ()
 
 kindPlanHostPorts :: KindPlan -> [Int]
-kindPlanHostPorts = hostPorts
-
-hostPorts :: KindPlan -> [Int]
-hostPorts plan =
-  [ scopeApiPort (kindPlanScope plan)
-  , publicationHostPort (httpMapping plan)
-  , publicationHostPort (httpsMapping plan)
-  ]
+kindPlanHostPorts plan = scopeApiPort (kindPlanScope plan) : map publicationHostPort (kindPublicationMappings plan)
 
 -- | kind accepts JSON as YAML. A structured encoder keeps host paths and
 -- addresses as values rather than embedding them in YAML or command syntax.
@@ -477,7 +488,7 @@ renderKindConfigWithImage plan image =
                  , "image" .= image
                  , "extraMounts"
                      .= [object ["hostPath" .= scopeRoot scope, "containerPath" .= ("/var/lib/prodbox" :: Text.Text)]]
-                 , "extraPortMappings" .= map renderMapping [httpMapping plan, httpsMapping plan]
+                 , "extraPortMappings" .= map renderMapping (kindPublicationMappings plan)
                  ]
              ]
       ]

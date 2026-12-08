@@ -17,11 +17,15 @@ module Prodbox.Lifecycle.CredentialProvisioner.ProductionIam
   , credentialIamProgramRoleName
   , credentialIamProgramRoleTrustPolicy
   , credentialIamProgramRolePolicyDocument
+  , credentialIamProgramRolePolicyName
   , lifecycleProviderRolePolicyDocument
   , lifecycleProviderRolePolicyActions
   , mkLifecycleProviderIamProgram
   , mkScopedLifecycleProviderIamProgram
+  , mkDeploymentLifecycleProviderIamProgram
   , mkAuthorityBackupIamProgram
+  , mkDeploymentSharedBackupIamProgram
+  , mkLegacyBackupRetirementIamProgram
   , mkTlsRetentionIamProgram
   , mkGatewayDnsIamProgram
   , mkHomeDns01IamProgram
@@ -29,6 +33,7 @@ module Prodbox.Lifecycle.CredentialProvisioner.ProductionIam
   , mkSesSmtpIamProgram
   , ProductionIamSession
   , ProductionIamError (..)
+  , ScopedIamMember (..)
   , ProductionIamAwsOperationCause (..)
   , ProductionIamAwsClientCause (..)
   , ProductionIamRoleReadBackCause (..)
@@ -46,12 +51,14 @@ module Prodbox.Lifecycle.CredentialProvisioner.ProductionIam
   , renderProductionIamErrorCause
   , openProductionIamSession
   , openProductionIamSessionWithSender
+  , verifyProductionIamSessionAccount
   , ensureProductionIamPrerequisites
   , ensureProductionIamPrerequisitesWith
   , observeProductionAccessKeyInventory
   , deleteProductionAccessKey
   , createProductionAccessKey
   , destroyProductionIamIdentity
+  , retireProductionBackupPrefix
   , observeProductionIamFamilyAbsent
   , productionIamJointAuthorization
   , waitProductionIamVisibilityGrace
@@ -60,7 +67,8 @@ module Prodbox.Lifecycle.CredentialProvisioner.ProductionIam
 where
 
 import Control.Concurrent (threadDelay)
-import Control.Monad (unless, void)
+import Control.Monad (unless, void, when)
+import Control.Monad.Trans.Except (ExceptT (..), runExceptT, throwE)
 import Data.Aeson
   ( Value (Array, Object, String)
   , eitherDecodeStrict'
@@ -73,10 +81,12 @@ import Data.Bifunctor (first)
 import Data.ByteString.Lazy qualified as LazyByteString
 import Data.Char (isAsciiLower, isAsciiUpper, isDigit)
 import Data.List (sort)
+import Data.Maybe (isJust)
 import Data.Text (Text)
 import Data.Text qualified as Text
 import Data.Text.Encoding (decodeUtf8, decodeUtf8', encodeUtf8)
 import Data.Vector qualified as Vector
+import Numeric.Natural (Natural)
 import Prodbox.Aws.CredentialHandle
   ( CredentialError
   , baseCredentialHandleFromSettings
@@ -85,7 +95,7 @@ import Prodbox.Aws.CredentialHandle
 import Prodbox.Aws.Native.Iam
   ( AccessKeyMetadata (accessKeyMetadataId)
   , CreateAccessKeyResult (..)
-  , CreateUserResult (createUserName)
+  , CreateUserResult (createUserArn, createUserId, createUserName)
   , IamClient (..)
   , IamRoleObservation (..)
   , IamRolePolicyObservation (..)
@@ -100,6 +110,17 @@ import Prodbox.Aws.Native.S3
   , expectedLongLivedBucketHardening
   , newS3Client
   )
+import Prodbox.Aws.Native.S3Versions
+  ( S3PrefixCleanup (s3PrefixReadBack)
+  , S3VersionedPrefix
+  , S3VersionedPrefixState (..)
+  , expectedBucketOwner
+  , mkS3VersionedPrefix
+  , observeS3VersionedPrefix
+  , removeS3VersionedPrefixBatch
+  , versionedBucket
+  )
+import Prodbox.Aws.Native.Sts qualified as NativeSts
 import Prodbox.Aws.Native.Wire
   ( AmbiguityCause (..)
   , AwsClientError (..)
@@ -107,9 +128,24 @@ import Prodbox.Aws.Native.Wire
   , NativeAwsSender
   , httpSend
   )
+import Prodbox.Aws.SigV4 (hexSha256)
+import Prodbox.ControlPlane.Coordinate (AuthorityScope, authorityScopeText)
+import Prodbox.ControlPlane.OperationBudget (declaredRoleMaximumSeconds)
+import Prodbox.ControlPlane.ProviderAssumedRoleSession
+  ( ProviderIamIdentity (DeploymentProviderIamIdentity)
+  , providerIamPrincipal
+  )
 import Prodbox.Infra.DedicatedAdapterIam
   ( validateDedicatedBucket
   , validateDedicatedPrefix
+  )
+import Prodbox.Lifecycle.Authority.BackupRetirement
+  ( LegacyBackupRetirementClaim
+  , digestLegacyBackupKeyId
+  , legacyBackupRetirementAccount
+  , legacyBackupRetirementKeyDigest
+  , legacyBackupRetirementScope
+  , legacyBackupRetirementUserId
   )
 import Prodbox.Lifecycle.CredentialProvisioner.Execution
   ( AccessKeyInventoryObservation (..)
@@ -129,8 +165,7 @@ import Prodbox.Lifecycle.CredentialProvisioner.JointIamDisposition
   , disposeJointIamFamily
   , jointIamDispositionOrder
   , jointIamDispositionPrincipal
-  , jointIamDispositionRole
-  , mkJointIamDispositionAuthorization
+  , mkJointIamDispositionAuthorizationFor
   )
 import Prodbox.Lifecycle.CredentialProvisioner.OperatorMaterial
   ( AwsCredentialClass (..)
@@ -145,7 +180,10 @@ import Prodbox.Lifecycle.CredentialProvisioner.TargetMaterial
   , TargetMaterialValueError
   , mkCreatedAwsAccessKey
   )
+import Prodbox.Lifecycle.DnsRecord (awsAccountIdText, mkAwsAccountId)
+import Prodbox.Lifecycle.StorageCanary (storageCanaryBucketName)
 import Prodbox.Settings (Credentials (region))
+import Prodbox.Settings.Coordinate (mkAwsRegion, mkS3BucketName, s3BucketNameText)
 
 data CredentialIamProgram = CredentialIamProgram
   { internalCredentialIamDescriptor :: !AwsCredentialDescriptor
@@ -153,12 +191,16 @@ data CredentialIamProgram = CredentialIamProgram
   , internalCredentialIamPolicyDocument :: !Text
   , internalCredentialIamBucket :: !(Maybe ProgramBucket)
   , internalCredentialIamRole :: !(Maybe ProgramRole)
+  , internalCredentialIamAccount :: !(Maybe Text)
+  , internalCredentialIamAuthority :: !(Maybe AuthorityScope)
+  , internalCredentialLegacyBackupRetirement :: !(Maybe LegacyBackupRetirementClaim)
   }
   deriving (Eq, Show)
 
 data ProgramBucket
   = CreateAndHardenBucket !Text
   | RequireHardenedBucket !Text
+  | RequireSharedBackupBucket !S3VersionedPrefix
   deriving (Eq, Show)
 
 data ProgramRole = ProgramRole
@@ -167,6 +209,7 @@ data ProgramRole = ProgramRole
   , programRolePolicyName :: !Text
   , programRoleTrustPolicy :: !Text
   , programRolePermissionsPolicy :: !Text
+  , programRoleMaxSessionDuration :: !Natural
   }
   deriving (Eq, Show)
 
@@ -196,6 +239,9 @@ credentialIamProgramRoleTrustPolicy = fmap programRoleTrustPolicy . internalCred
 
 credentialIamProgramRolePolicyDocument :: CredentialIamProgram -> Maybe Text
 credentialIamProgramRolePolicyDocument = fmap programRolePermissionsPolicy . internalCredentialIamRole
+
+credentialIamProgramRolePolicyName :: CredentialIamProgram -> Maybe Text
+credentialIamProgramRolePolicyName = fmap programRolePolicyName . internalCredentialIamRole
 
 -- | Canonical symbolic policy template used only for operation revision and
 -- action coverage. Opaque IAM programs render the validated capture bucket's
@@ -233,11 +279,32 @@ mkLifecycleProviderIamProgram rawRegion rawAccountId rawRoleName =
 
 mkScopedLifecycleProviderIamProgram
   :: Text -> Text -> Text -> Maybe Text -> Either ProductionIamError CredentialIamProgram
-mkScopedLifecycleProviderIamProgram rawRegion rawAccountId rawRoleName rawCaptureBucket = do
+mkScopedLifecycleProviderIamProgram =
+  compileLifecycleProviderIamProgram
+    Nothing
+    (awsCredentialDescriptorPrincipal (awsCredentialDescriptor LifecycleProviderCredential))
+
+mkDeploymentLifecycleProviderIamProgram
+  :: AuthorityScope -> Text -> Text -> Maybe Text -> Either ProductionIamError CredentialIamProgram
+mkDeploymentLifecycleProviderIamProgram scope regionValue account bucket =
+  compileLifecycleProviderIamProgram (Just scope) principal regionValue account principal bucket
+ where
+  principal = providerIamPrincipal (DeploymentProviderIamIdentity scope)
+
+compileLifecycleProviderIamProgram
+  :: Maybe AuthorityScope
+  -> Text
+  -> Text
+  -> Text
+  -> Text
+  -> Maybe Text
+  -> Either ProductionIamError CredentialIamProgram
+compileLifecycleProviderIamProgram authority principal rawRegion rawAccountId rawRoleName rawCaptureBucket = do
   captureBucket <- traverse validateBucket rawCaptureBucket
   regionValue <- validateRegion rawRegion
   accountId <- validateAccountId rawAccountId
   roleName <- validateIamName "provider role" rawRoleName
+  canaryBucket <- traverse (boundCanaryBucket accountId regionValue) authority
   iamProgram <-
     program
       LifecycleProviderCredential
@@ -250,8 +317,7 @@ mkScopedLifecycleProviderIamProgram rawRegion rawAccountId rawRoleName rawCaptur
           ]
       )
       Nothing
-  let principal = credentialIamProgramPrincipal iamProgram
-      trustPolicy =
+  let trustPolicy =
         statementPolicy
           [ object
               [ "Sid" .= ("TrustLifecycleProviderIdentity" :: Text)
@@ -266,16 +332,33 @@ mkScopedLifecycleProviderIamProgram rawRegion rawAccountId rawRoleName rawCaptur
           ]
   pure
     iamProgram
-      { internalCredentialIamRole =
+      { internalCredentialIamDescriptor =
+          (internalCredentialIamDescriptor iamProgram) {awsCredentialDescriptorPrincipal = principal}
+      , internalCredentialIamAuthority = authority
+      , internalCredentialIamAccount = Just accountId
+      , internalCredentialIamRole =
           Just
             ProgramRole
               { programRoleName = roleName
               , programRoleArn = "arn:aws:iam::" <> accountId <> ":role/" <> roleName
               , programRolePolicyName = "prodbox-lifecycle-provider-runtime"
               , programRoleTrustPolicy = renderPolicy trustPolicy
-              , programRolePermissionsPolicy = renderPolicy (lifecycleProviderRolePolicyFor captureBucket)
+              , programRolePermissionsPolicy =
+                  renderPolicy (lifecycleProviderRolePolicyFor captureBucket canaryBucket)
+              , programRoleMaxSessionDuration = declaredRoleMaximumSeconds
               }
       }
+
+boundCanaryBucket :: Text -> Text -> AuthorityScope -> Either ProductionIamError Text
+boundCanaryBucket account regionValue authority = do
+  scopeAccount <-
+    first (const (ProductionIamFieldInvalid "invalid S3 canary account")) (mkAwsAccountId account)
+  scopeRegion <-
+    first (const (ProductionIamFieldInvalid "invalid S3 canary region")) (mkAwsRegion regionValue)
+  bucket <-
+    first (const (ProductionIamFieldInvalid "invalid S3 canary bucket name")) $
+      storageCanaryBucketName (authorityScopeText authority) scopeAccount scopeRegion
+  pure (s3BucketNameText bucket)
 
 mkAuthorityBackupIamProgram
   :: Text -> Text -> [Text] -> Either ProductionIamError CredentialIamProgram
@@ -288,6 +371,59 @@ mkAuthorityBackupIamProgram rawRegion rawBucket rawPrefixes = do
     regionValue
     (s3AdapterPolicy bucket prefixes)
     (Just (CreateAndHardenBucket bucket))
+
+-- | The selected deployment consumes only its own prefix in a configured
+-- shared bucket. This program has no bucket creation or configuration effect.
+mkDeploymentSharedBackupIamProgram
+  :: AuthorityScope -> Text -> Text -> Text -> Either ProductionIamError CredentialIamProgram
+mkDeploymentSharedBackupIamProgram scope rawRegion rawAccount rawBucket = do
+  regionValue <- validateRegion rawRegion
+  account <-
+    first (const (ProductionIamFieldInvalid "backup bucket owner")) (mkAwsAccountId rawAccount)
+  bucket <- first (const (ProductionIamFieldInvalid "backup bucket")) (mkS3BucketName rawBucket)
+  let prefix = "authority-backup-store/" <> authorityScopeText scope
+  coordinate <-
+    first (ProductionIamFieldInvalid . Text.pack) (mkS3VersionedPrefix account bucket prefix)
+  compiled <-
+    program
+      AuthorityBackupStoreCredential
+      regionValue
+      (s3AdapterPolicyForOwner (Just (awsAccountIdText account)) (s3BucketNameText bucket) [prefix])
+      (Just (RequireSharedBackupBucket coordinate))
+  let descriptor = internalCredentialIamDescriptor compiled
+      principal = awsCredentialDescriptorPrincipal descriptor <> "-" <> Text.take 32 (authorityScopeDigest scope)
+  pure
+    compiled
+      { internalCredentialIamDescriptor = descriptor {awsCredentialDescriptorPrincipal = principal}
+      , internalCredentialIamAccount = Just (awsAccountIdText account)
+      , internalCredentialIamAuthority = Just scope
+      }
+
+-- | Give the historic program an owner-bound retirement coordinate. The
+-- shared bucket is never created, hardened or removed by this operation.
+mkLegacyBackupRetirementIamProgram
+  :: AuthorityScope
+  -> LegacyBackupRetirementClaim
+  -> Text
+  -> Text
+  -> Either ProductionIamError CredentialIamProgram
+mkLegacyBackupRetirementIamProgram scope claim regionValue rawBucket = do
+  unless (legacyBackupRetirementScope (authorityScopeText scope)) $
+    Left (ProductionIamFieldInvalid "legacy backup retirement test scope")
+  account <-
+    first (const (ProductionIamFieldInvalid "backup bucket owner")) $
+      mkAwsAccountId (legacyBackupRetirementAccount claim)
+  bucket <- first (const (ProductionIamFieldInvalid "backup bucket")) (mkS3BucketName rawBucket)
+  let prefix = "authority-backup-store/" <> authorityScopeText scope
+  coordinate <-
+    first (ProductionIamFieldInvalid . Text.pack) (mkS3VersionedPrefix account bucket prefix)
+  legacy <- mkAuthorityBackupIamProgram regionValue rawBucket [prefix]
+  pure
+    legacy
+      { internalCredentialIamBucket = Just (RequireSharedBackupBucket coordinate)
+      , internalCredentialIamAccount = Just (awsAccountIdText account)
+      , internalCredentialLegacyBackupRetirement = Just claim
+      }
 
 mkTlsRetentionIamProgram
   :: Text -> Text -> [Text] -> Either ProductionIamError CredentialIamProgram
@@ -372,12 +508,20 @@ program credentialClass regionValue policy bucket =
       , internalCredentialIamPolicyDocument = renderPolicy policy
       , internalCredentialIamBucket = bucket
       , internalCredentialIamRole = Nothing
+      , internalCredentialIamAccount = Nothing
+      , internalCredentialIamAuthority = Nothing
+      , internalCredentialLegacyBackupRetirement = Nothing
       }
 
 data ProductionIamSession = ProductionIamSession
   { productionIamProgram :: !CredentialIamProgram
   , productionIamClient :: !IamClient
   , productionS3Client :: !S3Client
+  , productionObserveS3Versions
+      :: !(S3VersionedPrefix -> IO (Either AwsClientError S3VersionedPrefixState))
+  , productionRemoveS3VersionBatch
+      :: !(S3VersionedPrefix -> IO (Either AwsClientError S3PrefixCleanup))
+  , productionStsClient :: !NativeSts.StsClient
   }
 
 data ProductionIamError
@@ -388,6 +532,7 @@ data ProductionIamError
   | ProductionIamUserReadBackMismatch !Text
   | ProductionIamPolicyReadBackMismatch
   | ProductionIamTagReadBackMismatch ![IamTag]
+  | ProductionIamScopeOwnershipUnproven !ScopedIamMember
   | ProductionIamBucketReadBackMismatch
   | ProductionIamRoleReadBackMismatch !ProductionIamRoleReadBackCause
   | ProductionIamRolePolicyReadBackMismatch
@@ -401,6 +546,9 @@ data ProductionIamError
     ProductionIamJointAuthorizationMismatch !Text
   deriving (Eq, Show)
 
+data ScopedIamMember = ScopedIamUser | ScopedIamRole
+  deriving (Bounded, Enum, Eq, Show)
+
 -- | Closed, payload-free diagnostic stage for a native AWS prerequisite
 -- request. The production error retains its bounded private label; only this
 -- finite projection may reach the worker's terminal line.
@@ -408,6 +556,7 @@ data ProductionIamAwsOperationCause
   = ProductionIamObserveLifecycleRole
   | ProductionIamCreateLifecycleRole
   | ProductionIamUpdateLifecycleRoleTrust
+  | ProductionIamUpdateLifecycleRoleMaxSessionDuration
   | ProductionIamReadBackLifecycleRole
   | ProductionIamInstallLifecycleRolePolicy
   | ProductionIamReadBackLifecycleRolePolicy
@@ -419,6 +568,7 @@ data ProductionIamAwsOperationCause
   | ProductionIamReadBackBucketHardening
   | ProductionIamTagUser
   | ProductionIamReadBackUserTags
+  | ProductionIamReadBackRoleTags
   | ProductionIamObserveUser
   | ProductionIamObserveRacedUser
   | ProductionIamCreateUser
@@ -454,6 +604,8 @@ data ProductionIamRoleReadBackCause
   = ProductionIamRoleReadBackAbsent
   | ProductionIamRoleReadBackNameMismatch
   | ProductionIamRoleReadBackArnMismatch
+  | ProductionIamRoleReadBackSessionDurationMissing
+  | ProductionIamRoleReadBackSessionDurationMismatch
   | ProductionIamRoleReadBackTrustPolicyMismatch !ProductionIamTrustPolicyMismatchCause
   deriving (Eq, Show)
 
@@ -468,6 +620,8 @@ allProductionIamRoleReadBackCauses =
   [ ProductionIamRoleReadBackAbsent
   , ProductionIamRoleReadBackNameMismatch
   , ProductionIamRoleReadBackArnMismatch
+  , ProductionIamRoleReadBackSessionDurationMissing
+  , ProductionIamRoleReadBackSessionDurationMismatch
   ]
     <> ( ProductionIamRoleReadBackTrustPolicyMismatch
            <$> ([minBound .. maxBound] :: [ProductionIamTrustPolicyMismatchCause])
@@ -484,6 +638,7 @@ data ProductionIamErrorCause
   | ProductionIamErrorUserReadBackMismatch
   | ProductionIamErrorPolicyReadBackMismatch
   | ProductionIamErrorTagReadBackMismatch
+  | ProductionIamErrorScopeOwnershipUnproven !ScopedIamMember
   | ProductionIamErrorBucketReadBackMismatch
   | ProductionIamErrorRoleReadBackMismatch !ProductionIamRoleReadBackCause
   | ProductionIamErrorRolePolicyReadBackMismatch
@@ -509,6 +664,7 @@ allProductionIamErrorCauses =
        , ProductionIamErrorTagReadBackMismatch
        , ProductionIamErrorBucketReadBackMismatch
        ]
+    <> fmap ProductionIamErrorScopeOwnershipUnproven [minBound .. maxBound]
     <> fmap
       ProductionIamErrorRoleReadBackMismatch
       allProductionIamRoleReadBackCauses
@@ -531,6 +687,7 @@ classifyProductionIamError productionError = case productionError of
   ProductionIamUserReadBackMismatch _ -> ProductionIamErrorUserReadBackMismatch
   ProductionIamPolicyReadBackMismatch -> ProductionIamErrorPolicyReadBackMismatch
   ProductionIamTagReadBackMismatch _ -> ProductionIamErrorTagReadBackMismatch
+  ProductionIamScopeOwnershipUnproven member -> ProductionIamErrorScopeOwnershipUnproven member
   ProductionIamBucketReadBackMismatch -> ProductionIamErrorBucketReadBackMismatch
   ProductionIamRoleReadBackMismatch cause -> ProductionIamErrorRoleReadBackMismatch cause
   ProductionIamRolePolicyReadBackMismatch -> ProductionIamErrorRolePolicyReadBackMismatch
@@ -544,6 +701,7 @@ classifyProductionIamAwsOperation operation = case operation of
   "observe Lifecycle-provider role" -> ProductionIamObserveLifecycleRole
   "create Lifecycle-provider role" -> ProductionIamCreateLifecycleRole
   "update Lifecycle-provider trust policy" -> ProductionIamUpdateLifecycleRoleTrust
+  "update Lifecycle-provider role maximum session duration" -> ProductionIamUpdateLifecycleRoleMaxSessionDuration
   "read back Lifecycle-provider role" -> ProductionIamReadBackLifecycleRole
   "install Lifecycle-provider role policy" -> ProductionIamInstallLifecycleRolePolicy
   "read back Lifecycle-provider role policy" -> ProductionIamReadBackLifecycleRolePolicy
@@ -555,6 +713,7 @@ classifyProductionIamAwsOperation operation = case operation of
   "read back long-lived bucket hardening" -> ProductionIamReadBackBucketHardening
   "tag IAM user" -> ProductionIamTagUser
   "read back IAM user tags" -> ProductionIamReadBackUserTags
+  "read back IAM role tags" -> ProductionIamReadBackRoleTags
   "observe IAM user" -> ProductionIamObserveUser
   "observe raced IAM user" -> ProductionIamObserveRacedUser
   "create IAM user" -> ProductionIamCreateUser
@@ -611,6 +770,8 @@ renderProductionIamErrorCause cause = case cause of
   ProductionIamErrorUserReadBackMismatch -> "user-read-back-mismatch"
   ProductionIamErrorPolicyReadBackMismatch -> "policy-read-back-mismatch"
   ProductionIamErrorTagReadBackMismatch -> "tag-read-back-mismatch"
+  ProductionIamErrorScopeOwnershipUnproven ScopedIamUser -> "scope-owner-unproven/user"
+  ProductionIamErrorScopeOwnershipUnproven ScopedIamRole -> "scope-owner-unproven/role"
   ProductionIamErrorBucketReadBackMismatch -> "bucket-read-back-mismatch"
   ProductionIamErrorRoleReadBackMismatch mismatch ->
     "role-read-back-mismatch/" <> renderProductionIamRoleReadBackCause mismatch
@@ -625,6 +786,7 @@ renderProductionIamAwsOperationCause operation = case operation of
   ProductionIamObserveLifecycleRole -> "observe-lifecycle-role"
   ProductionIamCreateLifecycleRole -> "create-lifecycle-role"
   ProductionIamUpdateLifecycleRoleTrust -> "update-lifecycle-role-trust"
+  ProductionIamUpdateLifecycleRoleMaxSessionDuration -> "update-lifecycle-role-max-session-duration"
   ProductionIamReadBackLifecycleRole -> "read-back-lifecycle-role"
   ProductionIamInstallLifecycleRolePolicy -> "install-lifecycle-role-policy"
   ProductionIamReadBackLifecycleRolePolicy -> "read-back-lifecycle-role-policy"
@@ -636,6 +798,7 @@ renderProductionIamAwsOperationCause operation = case operation of
   ProductionIamReadBackBucketHardening -> "read-back-bucket-hardening"
   ProductionIamTagUser -> "tag-user"
   ProductionIamReadBackUserTags -> "read-back-user-tags"
+  ProductionIamReadBackRoleTags -> "read-back-role-tags"
   ProductionIamObserveUser -> "observe-user"
   ProductionIamObserveRacedUser -> "observe-raced-user"
   ProductionIamCreateUser -> "create-iam-user"
@@ -671,6 +834,8 @@ renderProductionIamRoleReadBackCause cause = case cause of
   ProductionIamRoleReadBackAbsent -> "absent"
   ProductionIamRoleReadBackNameMismatch -> "name-mismatch"
   ProductionIamRoleReadBackArnMismatch -> "arn-mismatch"
+  ProductionIamRoleReadBackSessionDurationMissing -> "session-duration-missing"
+  ProductionIamRoleReadBackSessionDurationMismatch -> "session-duration-mismatch"
   ProductionIamRoleReadBackTrustPolicyMismatch mismatch ->
     "trust-policy-mismatch/" <> renderProductionIamTrustPolicyMismatchCause mismatch
 
@@ -711,7 +876,108 @@ openProductionIamSessionWithSender iamProgram credentials sender = do
       { productionIamProgram = iamProgram
       , productionIamClient = newIamClient handle sender
       , productionS3Client = newS3Client handle sender
+      , productionObserveS3Versions = observeS3VersionedPrefix handle sender
+      , productionRemoveS3VersionBatch = removeS3VersionedPrefixBatch handle sender
+      , productionStsClient = NativeSts.newStsClient handle sender
       }
+
+-- | Prove that the credentials received by the worker belong to the
+-- account bound into its signed IAM program before allowing any AWS effect.
+verifyProductionIamSessionAccount :: ProductionIamSession -> IO Bool
+verifyProductionIamSessionAccount session =
+  case internalCredentialIamAccount (productionIamProgram session) of
+    Nothing -> pure True
+    Just expected -> do
+      observed <- NativeSts.getCallerIdentity (productionStsClient session)
+      pure (either (const False) ((== expected) . NativeSts.callerIdentityAccount) observed)
+
+-- | A backup retirement permit carries the scoped genesis program. A
+-- shared bucket grants authority only over this deployment's version prefix.
+-- A surviving version is an unfinished obligation for the same operation.
+retireProductionBackupPrefix :: ProductionIamSession -> IO (Either Text ())
+retireProductionBackupPrefix session =
+  case internalCredentialIamBucket (productionIamProgram session) of
+    Just (RequireSharedBackupBucket coordinate) -> do
+      attempted <- productionRemoveS3VersionBatch session coordinate
+      pure $ case attempted of
+        Left _ -> Left "backup version inventory is unobservable"
+        Right result -> case s3PrefixReadBack result of
+          Left _ -> Left "backup version retirement read-back is unobservable"
+          Right S3VersionedPrefixOccupied -> Left "backup versions remain after the bounded batch"
+          Right S3VersionedPrefixEmpty -> Right ()
+          Right S3VersionedBucketAbsent -> Right ()
+    _ -> pure (Left "the IAM program does not own an exact shared backup prefix")
+
+data ScopedIamFamily = ScopedIamFamily
+  { scopedUserPresent :: !Bool
+  , scopedRolePresent :: !(Maybe Bool)
+  }
+
+isScopedProgram :: CredentialIamProgram -> Bool
+isScopedProgram = isJust . internalCredentialIamAuthority
+
+-- | A scoped name licenses a lookup. A present member needs its exact ARN
+-- and creation tags before it can be used. Only the positive IAM absence
+-- response licenses a fresh create at that coordinate.
+observeScopedIamFamily
+  :: ProductionIamSession -> ExceptT ProductionIamError IO (Maybe ScopedIamFamily)
+observeScopedIamFamily session
+  | not (isScopedProgram iamProgram) = pure Nothing
+  | otherwise = do
+      userPresent <- observeOwnedIamUser session
+      rolePresent <- traverse (observeOwnedIamRole session) (internalCredentialIamRole iamProgram)
+      pure (Just (ScopedIamFamily userPresent rolePresent))
+ where
+  iamProgram = productionIamProgram session
+
+observeOwnedIamUser :: ProductionIamSession -> ExceptT ProductionIamError IO Bool
+observeOwnedIamUser session = do
+  observed <-
+    ExceptT
+      (first (awsFailure "observe IAM user") <$> observeUser (productionIamClient session) principal)
+  case observed of
+    IamUserAbsent -> pure False
+    IamUserPresent user -> confirmScopedUserOwnership session user >> pure True
+ where
+  principal = credentialIamProgramPrincipal (productionIamProgram session)
+
+confirmScopedUserOwnership
+  :: ProductionIamSession -> CreateUserResult -> ExceptT ProductionIamError IO ()
+confirmScopedUserOwnership session user = do
+  let iamProgram = productionIamProgram session
+      principal = credentialIamProgramPrincipal iamProgram
+      expectedArn account = "arn:aws:iam::" <> account <> ":user/" <> principal
+  unless
+    ( createUserName user == principal
+        && Just (createUserArn user) == (expectedArn <$> internalCredentialIamAccount iamProgram)
+    )
+    (throwE (ProductionIamScopeOwnershipUnproven ScopedIamUser))
+  tags <-
+    ExceptT
+      ( first (awsFailure "read back IAM user tags")
+          <$> listUserTags (productionIamClient session) principal
+      )
+  unless
+    (userCarriesProgramTags (programTags iamProgram) tags)
+    (throwE (ProductionIamScopeOwnershipUnproven ScopedIamUser))
+
+observeOwnedIamRole :: ProductionIamSession -> ProgramRole -> ExceptT ProductionIamError IO Bool
+observeOwnedIamRole session role = do
+  let client = productionIamClient session
+      name = programRoleName role
+  observed <-
+    ExceptT (first (awsFailure "observe Lifecycle-provider role") <$> observeRole client name)
+  case observed of
+    IamRoleAbsent -> pure False
+    present@IamRolePresent {} -> do
+      unless
+        (iamRoleName present == name && iamRoleArn present == programRoleArn role)
+        (throwE (ProductionIamScopeOwnershipUnproven ScopedIamRole))
+      tags <- ExceptT (first (awsFailure "read back IAM role tags") <$> listRoleTags client name)
+      unless
+        (userCarriesProgramTags (programTags (productionIamProgram session)) tags)
+        (throwE (ProductionIamScopeOwnershipUnproven ScopedIamRole))
+      pure True
 
 ensureProductionIamPrerequisites
   :: ProductionIamSession -> IO (Either ProductionIamError ())
@@ -721,15 +987,11 @@ ensureProductionIamPrerequisites = ensureProductionIamPrerequisitesWith (threadD
 -- reproduces the refusal without waiting for it.
 ensureProductionIamPrerequisitesWith
   :: IO () -> ProductionIamSession -> IO (Either ProductionIamError ())
-ensureProductionIamPrerequisitesWith pause session = do
-  bucketResult <- ensureProgramBucket session
-  case bucketResult of
-    Left err -> pure (Left err)
-    Right () -> do
-      userResult <- ensureUserPolicyAndTags session
-      case userResult of
-        Left err -> pure (Left err)
-        Right () -> ensureProgramRole pause session
+ensureProductionIamPrerequisitesWith pause session = runExceptT $ do
+  _ <- observeScopedIamFamily session
+  ExceptT (ensureProgramBucket session)
+  ExceptT (ensureUserPolicyAndTags session)
+  ExceptT (ensureProgramRole pause session)
 
 -- | IAM validates a trust policy's principal against its own replicated state,
 -- so a role created moments after its user can be refused
@@ -752,60 +1014,119 @@ ensureProgramRole pause session = case internalCredentialIamRole (productionIamP
       Right () -> ensureRolePolicy role
  where
   client = productionIamClient session
+  iamProgram = productionIamProgram session
+  scoped = isScopedProgram iamProgram
   ensureRole role = do
     observed <- observeRole client (programRoleName role)
     case observed of
       Left err -> pure (Left (awsFailure "observe Lifecycle-provider role" err))
       Right IamRoleAbsent -> do
-        created <-
-          createRoleRetrying roleCreationAttempts (programRoleName role) (programRoleTrustPolicy role)
+        created <- createRoleRetrying roleCreationAttempts role
         case created of
+          Right () -> reconcileOwnedTrust scoped role
           Left err
-            | not (isEntityAlreadyExists err) ->
-                pure (Left (awsFailure "create Lifecycle-provider role" err))
-          _ -> reconcileTrust role
-      Right IamRolePresent {} -> reconcileTrust role
-  createRoleRetrying remaining name trust = do
-    attempted <- createRole client name trust
+            | isEntityAlreadyExists err -> reconcileOwnedTrust False role
+            | otherwise -> pure (Left (awsFailure "create Lifecycle-provider role" err))
+      Right IamRolePresent {} -> reconcileOwnedTrust False role
+  createRoleRetrying remaining role = do
+    let name = programRoleName role
+        trust = programRoleTrustPolicy role
+        seconds = programRoleMaxSessionDuration role
+    attempted <-
+      if scoped
+        then createRoleWithTags client name trust seconds (programTags iamProgram)
+        else createRole client name trust seconds
     case attempted of
       Left err
         | isMalformedPolicyDocument err && remaining > 1 ->
-            pause >> createRoleRetrying (remaining - 1) name trust
+            pause >> createRoleRetrying (remaining - 1) role
       _ -> pure attempted
-  reconcileTrust role = do
-    updated <-
-      updateAssumeRolePolicy
-        client
-        (programRoleName role)
-        (programRoleTrustPolicy role)
-    case updated of
-      Left err -> pure (Left (awsFailure "update Lifecycle-provider trust policy" err))
-      Right () -> do
-        observed <- observeRole client (programRoleName role)
-        pure $ case observed of
-          Left err -> Left (awsFailure "read back Lifecycle-provider role" err)
-          Right IamRoleAbsent ->
-            Left (ProductionIamRoleReadBackMismatch ProductionIamRoleReadBackAbsent)
-          Right present@IamRolePresent {}
-            | iamRoleName present /= programRoleName role ->
-                Left (ProductionIamRoleReadBackMismatch ProductionIamRoleReadBackNameMismatch)
-            | iamRoleArn present /= programRoleArn role ->
-                Left (ProductionIamRoleReadBackMismatch ProductionIamRoleReadBackArnMismatch)
-            | not
-                ( trustPoliciesEqual
-                    (iamRoleAssumePolicyDocument present)
-                    (programRoleTrustPolicy role)
-                ) ->
-                Left
-                  ( ProductionIamRoleReadBackMismatch
-                      ( ProductionIamRoleReadBackTrustPolicyMismatch
-                          ( classifyProductionIamTrustPolicyMismatch
-                              (iamRoleAssumePolicyDocument present)
-                              (programRoleTrustPolicy role)
-                          )
+  reconcileOwnedTrust createdHere role = do
+    observed <- readDuringRolePropagation createdHere $ runExceptT $ do
+      when scoped $ do
+        present <- observeOwnedIamRole session role
+        let missing =
+              if createdHere
+                then ProductionIamRoleReadBackMismatch ProductionIamRoleReadBackAbsent
+                else ProductionIamScopeOwnershipUnproven ScopedIamRole
+        unless present (throwE missing)
+      ExceptT (readRoleSessionDuration role)
+    reconcileTrust role observed
+  reconcileTrust role observed = do
+    agreed <- case observed of
+      Left (ProductionIamRoleReadBackMismatch mismatch)
+        | mismatch == ProductionIamRoleReadBackTrustPolicyMismatch ProductionIamTrustPolicyOther -> do
+            updated <-
+              updateAssumeRolePolicy
+                client
+                (programRoleName role)
+                (programRoleTrustPolicy role)
+            case updated of
+              Left err -> pure (Left (awsFailure "update Lifecycle-provider trust policy" err))
+              Right () -> readRoleSessionDuration role
+      _ -> pure observed
+    case agreed of
+      Left refusal -> pure (Left refusal)
+      Right seconds -> reconcileSessionDuration role seconds
+  -- An acknowledged scoped CreateRole can precede replication to the IAM
+  -- readers. Wait for positive ownership and trust evidence before setting
+  -- the policy. Ownership mismatches bypass the read retry.
+  readDuringRolePropagation
+    :: Bool
+    -> IO (Either ProductionIamError a)
+    -> IO (Either ProductionIamError a)
+  readDuringRolePropagation createdHere observe = retry (if createdHere then 3 else 0 :: Int)
+   where
+    retry remaining = do
+      result <- observe
+      case result of
+        Left failure | remaining > 0 && roleMayStillPropagate failure -> pause >> retry (remaining - 1)
+        _ -> pure result
+  roleMayStillPropagate failure = case failure of
+    ProductionIamRoleReadBackMismatch ProductionIamRoleReadBackAbsent -> True
+    ProductionIamAwsFailed _ (AwsTransportError _) -> True
+    ProductionIamAwsFailed _ (AwsServiceError fault) ->
+      awsFaultHttpStatus fault == 404 && awsFaultCode fault == "NoSuchEntity"
+    _ -> False
+  reconcileSessionDuration role seconds
+    | seconds == programRoleMaxSessionDuration role = pure (Right ())
+    | otherwise = do
+        updated <-
+          updateRoleMaxSessionDuration client (programRoleName role) (programRoleMaxSessionDuration role)
+        case updated of
+          Left err -> pure (Left (awsFailure "update Lifecycle-provider role maximum session duration" err))
+          Right () -> do
+            readBack <- readRoleSessionDuration role
+            pure $ do
+              actual <- readBack
+              unless (actual == programRoleMaxSessionDuration role) $
+                Left (ProductionIamRoleReadBackMismatch ProductionIamRoleReadBackSessionDurationMismatch)
+  readRoleSessionDuration role = do
+    observed <- observeRole client (programRoleName role)
+    pure $ case observed of
+      Left err -> Left (awsFailure "read back Lifecycle-provider role" err)
+      Right IamRoleAbsent ->
+        Left (ProductionIamRoleReadBackMismatch ProductionIamRoleReadBackAbsent)
+      Right present@IamRolePresent {}
+        | iamRoleName present /= programRoleName role ->
+            Left (ProductionIamRoleReadBackMismatch ProductionIamRoleReadBackNameMismatch)
+        | iamRoleArn present /= programRoleArn role ->
+            Left (ProductionIamRoleReadBackMismatch ProductionIamRoleReadBackArnMismatch)
+        | not (trustPoliciesEqual (iamRoleAssumePolicyDocument present) (programRoleTrustPolicy role)) ->
+            Left
+              ( ProductionIamRoleReadBackMismatch
+                  ( ProductionIamRoleReadBackTrustPolicyMismatch
+                      ( classifyProductionIamTrustPolicyMismatch
+                          (iamRoleAssumePolicyDocument present)
+                          (programRoleTrustPolicy role)
                       )
                   )
-            | otherwise -> Right ()
+              )
+        | otherwise ->
+            maybe
+              (Left (ProductionIamRoleReadBackMismatch ProductionIamRoleReadBackSessionDurationMissing))
+              Right
+              (iamRoleMaxSessionDuration present)
   ensureRolePolicy role = do
     installed <-
       putRoleInlinePolicy
@@ -831,12 +1152,18 @@ ensureProgramRole pause session = case internalCredentialIamRole (productionIamP
 observeProductionAccessKeyInventory
   :: ProductionIamSession -> IO AccessKeyInventoryObservation
 observeProductionAccessKeyInventory session = do
-  result <-
-    listAccessKeys
-      (productionIamClient session)
-      (credentialIamProgramPrincipal (productionIamProgram session))
+  result <- runExceptT $ do
+    present <- scopedKeyUserOrLegacy session
+    if present
+      then
+        ExceptT $
+          first renderAwsError
+            <$> listAccessKeys
+              (productionIamClient session)
+              (credentialIamProgramPrincipal (productionIamProgram session))
+      else pure []
   pure $ case result of
-    Left err -> AccessKeyInventoryUnobservable (renderAwsError err)
+    Left reason -> AccessKeyInventoryUnobservable reason
     Right metadata ->
       case traverse toProvisionedKey metadata of
         Left detail -> AccessKeyInventoryUnobservable detail
@@ -852,17 +1179,40 @@ deleteProductionAccessKey
   :: ProductionIamSession
   -> ProvisionedAccessKeyId
   -> IO (Either Text ())
-deleteProductionAccessKey session keyId = do
-  result <-
-    deleteAccessKey
-      (productionIamClient session)
-      (credentialIamProgramPrincipal (productionIamProgram session))
-      (provisionedAccessKeyIdText keyId)
-  pure (either (Left . renderAwsError) Right result)
+deleteProductionAccessKey session keyId = runExceptT $ do
+  present <- scopedKeyUserOrLegacy session
+  when present $
+    ExceptT $
+      first renderAwsError
+        <$> deleteAccessKey
+          (productionIamClient session)
+          (credentialIamProgramPrincipal (productionIamProgram session))
+          (provisionedAccessKeyIdText keyId)
+
+scopedKeyUserOrLegacy :: ProductionIamSession -> ExceptT Text IO Bool
+scopedKeyUserOrLegacy session
+  | isScopedProgram (productionIamProgram session) =
+      ExceptT (first ownershipFailure <$> runExceptT (observeOwnedIamUser session))
+  | otherwise = pure True
+
+ownershipFailure :: ProductionIamError -> Text
+ownershipFailure = renderProductionIamErrorCause . classifyProductionIamError
 
 createProductionAccessKey
   :: ProductionIamSession -> IO AwsAccessKeyCreateResult
 createProductionAccessKey session = do
+  owned <- runExceptT (observeScopedIamFamily session)
+  case owned of
+    Left failure -> pure (AwsAccessKeyCreateFailed (ownershipFailure failure))
+    Right (Just family)
+      | not (scopedUserPresent family) ->
+          pure (AwsAccessKeyCreateFailed "scoped IAM user absent")
+      | scopedRolePresent family == Just False ->
+          pure (AwsAccessKeyCreateFailed "scoped IAM role absent")
+    _ -> createOwnedAccessKey session
+
+createOwnedAccessKey :: ProductionIamSession -> IO AwsAccessKeyCreateResult
+createOwnedAccessKey session = do
   result <-
     createAccessKey
       (productionIamClient session)
@@ -897,12 +1247,84 @@ destroyProductionIamIdentity
   :: JointIamDispositionAuthorization
   -> ProductionIamSession
   -> IO (Either ProductionIamError JointIamDispositionComplete)
-destroyProductionIamIdentity authorization session =
-  case validateJointAuthorization authorization session of
-    Left err -> pure (Left err)
-    Right () -> do
-      mapM_ (attemptMember session) (jointIamDispositionOrder authorization)
-      observeProductionIamFamilyAbsent authorization session
+destroyProductionIamIdentity authorization session = runExceptT $ do
+  either throwE pure (validateJointAuthorization authorization session)
+  case internalCredentialLegacyBackupRetirement (productionIamProgram session) of
+    Just claim -> retireLegacyBackupUser session claim
+    Nothing -> do
+      owned <- observeScopedIamFamily session
+      ExceptT $
+        Right
+          <$> mapM_
+            (attemptMember session)
+            (filter (observedOwnedMember owned) (jointIamDispositionOrder authorization))
+  ExceptT (observeProductionIamFamilyAbsent authorization session)
+
+-- The historical name alone never licenses removal. The durable Authority
+-- claim binds the AWS user ID and the key from the signed genesis journal.
+-- A resumed operation may encounter members it already removed.
+retireLegacyBackupUser
+  :: ProductionIamSession -> LegacyBackupRetirementClaim -> ExceptT ProductionIamError IO ()
+retireLegacyBackupUser session claim = do
+  observed <- aws "observe IAM user" (observeUser client principal)
+  case observed of
+    IamUserAbsent -> pure ()
+    IamUserPresent user -> do
+      unless (matchesUser user) (throwE unproven)
+      isolated <-
+        aws "observe legacy backup user attachments" (observeUserHasNoExternalAccess client principal)
+      unless isolated (throwE unproven)
+      keys <- aws "list IAM user access keys" (listAccessKeys client principal)
+      unless
+        ( length keys <= 1
+            && all
+              ((== legacyBackupRetirementKeyDigest claim) . digestLegacyBackupKeyId . accessKeyMetadataId)
+              keys
+        )
+        (throwE unproven)
+      policies <- aws "list IAM user inline policies" (listUserInlinePolicies client principal)
+      case policies of
+        [] | null keys -> pure ()
+        [name] | name == policyName -> do
+          live <- aws "observe IAM user inline policy" (observeUserInlinePolicy client principal name)
+          case live of
+            IamUserPolicyPresent document
+              | Right (actual :: Value) <- eitherDecodeStrict' (encodeUtf8 document)
+              , Right expected <- eitherDecodeStrict' (encodeUtf8 (credentialIamProgramPolicyDocument program'))
+              , actual == expected ->
+                  pure ()
+            _ -> throwE unproven
+        _ -> throwE unproven
+      confirmed <- aws "observe IAM user" (observeUser client principal)
+      unless (confirmed == observed) (throwE unproven)
+      mapM_
+        (\key -> aws "delete IAM access key" (deleteAccessKey client principal (accessKeyMetadataId key)))
+        keys
+      mapM_
+        (\name -> aws "delete IAM user inline policy" (deleteUserInlinePolicy client principal name))
+        policies
+      aws "delete IAM user" (deleteUser client principal)
+ where
+  program' = productionIamProgram session
+  client = productionIamClient session
+  principal = credentialIamProgramPrincipal program'
+  policyName = credentialIamProgramPolicyName program'
+  unproven = ProductionIamScopeOwnershipUnproven ScopedIamUser
+  matchesUser user =
+    createUserName user == principal
+      && createUserArn user
+        == "arn:aws:iam::" <> legacyBackupRetirementAccount claim <> ":user/" <> principal
+      && Just (createUserId user) == legacyBackupRetirementUserId claim
+  aws action effect = ExceptT (first (awsFailure action) <$> effect)
+
+observedOwnedMember :: Maybe ScopedIamFamily -> IamFamilyMember -> Bool
+observedOwnedMember Nothing _ = True
+observedOwnedMember (Just family) member = case member of
+  IamAccessKeyFamily -> scopedUserPresent family
+  IamInlinePolicyFamily -> scopedUserPresent family
+  IamPrincipal -> scopedUserPresent family
+  IamAssumedRoleInlinePolicy -> scopedRolePresent family == Just True
+  IamAssumedRole -> scopedRolePresent family == Just True
 
 -- | Attempt one member's removal, never failing the disposition.
 --
@@ -1024,10 +1446,8 @@ productionIamJointAuthorization
 productionIamJointAuthorization session =
   first
     (ProductionIamJointAuthorizationMismatch . Text.take 200 . Text.pack . show)
-    ( mkJointIamDispositionAuthorization
-        ( awsCredentialDescriptorClass
-            (internalCredentialIamDescriptor (productionIamProgram session))
-        )
+    ( mkJointIamDispositionAuthorizationFor
+        (internalCredentialIamDescriptor (productionIamProgram session))
         (programRoleName <$> internalCredentialIamRole (productionIamProgram session))
     )
 
@@ -1037,9 +1457,7 @@ validateJointAuthorization
   -> Either ProductionIamError ()
 validateJointAuthorization authorization session = do
   expected <- productionIamJointAuthorization session
-  if jointIamDispositionPrincipal authorization
-    == jointIamDispositionPrincipal expected
-    && jointIamDispositionRole authorization == jointIamDispositionRole expected
+  if authorization == expected
     then Right ()
     else
       Left
@@ -1063,12 +1481,29 @@ ensureProgramBucket
   :: ProductionIamSession -> IO (Either ProductionIamError ())
 ensureProgramBucket session = case internalCredentialIamBucket iamProgram of
   Nothing -> pure (Right ())
+  Just (RequireSharedBackupBucket coordinate) -> runExceptT $ do
+    observed <-
+      ExceptT
+        ( first (awsFailure "observe required long-lived bucket")
+            <$> productionObserveS3Versions session coordinate
+        )
+    case observed of
+      S3VersionedBucketAbsent -> throwE ProductionIamBucketReadBackMismatch
+      S3VersionedPrefixEmpty -> pure ()
+      S3VersionedPrefixOccupied -> pure ()
+    ExceptT $
+      observeExactHardening
+        ( observeOwnedBucketHardening
+            s3
+            (expectedBucketOwner coordinate)
+            (s3BucketNameText (versionedBucket coordinate))
+        )
   Just (RequireHardenedBucket bucket) -> do
     observed <- observeBucket s3 bucket
     case observed of
       Left err -> pure (Left (awsFailure "observe required long-lived bucket" err))
       Right S3BucketAbsent -> pure (Left ProductionIamBucketReadBackMismatch)
-      Right S3BucketPresent -> observeExactHardening bucket
+      Right S3BucketPresent -> observeExactHardening (observeBucketHardening s3 bucket)
   Just (CreateAndHardenBucket bucket) -> do
     observed <- observeBucket s3 bucket
     present <- case observed of
@@ -1090,13 +1525,12 @@ ensureProgramBucket session = case internalCredentialIamBucket iamProgram of
         hardened <- putBucketHardening s3 bucket
         case hardened of
           Left err -> pure (Left (awsFailure "harden long-lived bucket" err))
-          Right () -> do
-            observeExactHardening bucket
+          Right () -> observeExactHardening (observeBucketHardening s3 bucket)
  where
   iamProgram = productionIamProgram session
   s3 = productionS3Client session
-  observeExactHardening bucket = do
-    readBack <- observeBucketHardening s3 bucket
+  observeExactHardening observe = do
+    readBack <- observe
     pure $ case readBack of
       Left err -> Left (awsFailure "read back long-lived bucket hardening" err)
       Right actual
@@ -1109,24 +1543,21 @@ ensureUserPolicyAndTags session = do
   userResult <- ensureUser
   case userResult of
     Left err -> pure (Left err)
-    Right () -> do
-      tagged <- tagUser client principal expectedTags
-      case tagged of
-        Left err -> pure (Left (awsFailure "tag IAM user" err))
-        Right () -> do
-          tags <- listUserTags client principal
-          case tags of
-            Left err -> pure (Left (awsFailure "read back IAM user tags" err))
-            Right actual
-              | not (userCarriesProgramTags expectedTags actual) ->
-                  pure (Left (ProductionIamTagReadBackMismatch actual))
-              | otherwise -> ensurePolicy
+    Right user -> runExceptT $ do
+      if scoped
+        then confirmScopedUserOwnership session user
+        else do
+          ExceptT (first (awsFailure "tag IAM user") <$> tagUser client principal expectedTags)
+          tags <- ExceptT (first (awsFailure "read back IAM user tags") <$> listUserTags client principal)
+          unless (userCarriesProgramTags expectedTags tags) (throwE (ProductionIamTagReadBackMismatch tags))
+      ExceptT ensurePolicy
  where
   iamProgram = productionIamProgram session
   client = productionIamClient session
   principal = credentialIamProgramPrincipal iamProgram
   policyName = credentialIamProgramPolicyName iamProgram
   expectedTags = programTags iamProgram
+  scoped = isScopedProgram iamProgram
 
   ensureUser = do
     observed <- observeUser client principal
@@ -1134,7 +1565,10 @@ ensureUserPolicyAndTags session = do
       Left err -> pure (Left (awsFailure "observe IAM user" err))
       Right (IamUserPresent user) -> pure (validateUser user)
       Right IamUserAbsent -> do
-        created <- createUser client principal
+        created <-
+          if scoped
+            then createUserWithTags client principal expectedTags
+            else createUser client principal
         case created of
           Right user -> pure (validateUser user)
           Left err
@@ -1147,7 +1581,7 @@ ensureUserPolicyAndTags session = do
             | otherwise -> pure (Left (awsFailure "create IAM user" err))
 
   validateUser user
-    | createUserName user == principal = Right ()
+    | createUserName user == principal = Right user
     | otherwise =
         Left
           ( ProductionIamUserReadBackMismatch
@@ -1192,6 +1626,12 @@ programTags iamProgram =
       "prodbox.io/credential-class"
       (credentialClassTag (credentialIamProgramClass iamProgram))
   ]
+    <> [ IamTag "prodbox.io/authority-scope" (authorityScopeDigest scope)
+       | scope <- maybe [] pure (internalCredentialIamAuthority iamProgram)
+       ]
+
+authorityScopeDigest :: AuthorityScope -> Text
+authorityScopeDigest = decodeUtf8 . hexSha256 . encodeUtf8 . authorityScopeText
 
 credentialClassTag :: AwsCredentialClass -> Text
 credentialClassTag credentialClass = case credentialClass of
@@ -1299,29 +1739,33 @@ statement sid actions resources =
     ]
 
 s3AdapterPolicy :: Text -> [Text] -> Value
-s3AdapterPolicy bucket prefixes =
+s3AdapterPolicy = s3AdapterPolicyForOwner Nothing
+
+s3AdapterPolicyForOwner :: Maybe Text -> Text -> [Text] -> Value
+s3AdapterPolicyForOwner owner bucket prefixes =
   statementPolicy
     [ object
         [ "Sid" .= ("ObserveRegisteredPrefixes" :: Text)
         , "Effect" .= ("Allow" :: Text)
         , "Action" .= (["s3:GetBucketLocation", "s3:ListBucket"] :: [Text])
         , "Resource" .= bucketArn
-        , "Condition"
-            .= object
-              [ "StringLike"
-                  .= object
-                    [ "s3:prefix"
-                        .= concatMap (\prefix -> [prefix <> "/", prefix <> "/*"]) prefixes
-                    ]
-              ]
+        , "Condition" .= object (prefixCondition : accountCondition)
         ]
-    , statement
-        "ReadWriteRegisteredObjects"
-        ["s3:GetObject", "s3:GetObjectVersion", "s3:PutObject"]
-        [bucketArn <> "/" <> prefix <> "/*" | prefix <- prefixes]
+    , object $
+        [ "Sid" .= ("ReadWriteRegisteredObjects" :: Text)
+        , "Effect" .= ("Allow" :: Text)
+        , "Action" .= (["s3:GetObject", "s3:GetObjectVersion", "s3:PutObject"] :: [Text])
+        , "Resource" .= [bucketArn <> "/" <> prefix <> "/*" | prefix <- prefixes]
+        ]
+          <> ["Condition" .= object accountCondition | isJust owner]
     ]
  where
   bucketArn = "arn:aws:s3:::" <> bucket
+  prefixCondition =
+    "StringLike"
+      .= object ["s3:prefix" .= concatMap (\prefix -> [prefix <> "/", prefix <> "/*"]) prefixes]
+  accountCondition =
+    ["StringEquals" .= object ["s3:ResourceAccount" .= account] | account <- maybe [] pure owner]
 
 route53Policy :: Text -> Text -> Value
 route53Policy sid zoneId =
@@ -1340,10 +1784,10 @@ route53Policy sid zoneId =
 -- limited to role, policy, instance-profile, and OIDC-provider lifecycle; no
 -- user or access-key action is present.
 lifecycleProviderRolePolicy :: Value
-lifecycleProviderRolePolicy = lifecycleProviderRolePolicyFor (Just "${prodbox:bound-ses-capture-bucket}")
+lifecycleProviderRolePolicy = lifecycleProviderRolePolicyFor (Just "${prodbox:bound-ses-capture-bucket}") Nothing
 
-lifecycleProviderRolePolicyFor :: Maybe Text -> Value
-lifecycleProviderRolePolicyFor captureBucket =
+lifecycleProviderRolePolicyFor :: Maybe Text -> Maybe Text -> Value
+lifecycleProviderRolePolicyFor captureBucket canaryBucket =
   statementPolicy $
     [ statement
         "RegisteredComputeAndClusterEffects"
@@ -1420,6 +1864,7 @@ lifecycleProviderRolePolicyFor captureBucket =
         ["*"]
     ]
       <> maybe [] captureStatements captureBucket
+      <> maybe [] canaryStatements canaryBucket
  where
   captureStatements bucket =
     let bucketArn = "arn:aws:s3:::" <> bucket
@@ -1447,6 +1892,35 @@ lifecycleProviderRolePolicyFor captureBucket =
             , "s3:PutObject"
             , "s3:DeleteObject"
             , "s3:DeleteObjectVersion"
+            ]
+            [bucketArn <> "/*"]
+        ]
+
+  canaryStatements bucket =
+    let bucketArn = "arn:aws:s3:::" <> bucket
+     in [ statement
+            "RegisteredStorageCanaryBucket"
+            [ "s3:CreateBucket"
+            , "s3:TagResource"
+            , "s3:GetBucketTagging"
+            , "s3:GetBucketVersioning"
+            , "s3:PutBucketVersioning"
+            , "s3:GetEncryptionConfiguration"
+            , "s3:PutEncryptionConfiguration"
+            , "s3:GetBucketPublicAccessBlock"
+            , "s3:PutBucketPublicAccessBlock"
+            , "s3:ListBucketVersions"
+            , "s3:ListBucketMultipartUploads"
+            , "s3:DeleteBucket"
+            ]
+            [bucketArn]
+        , statement
+            "RegisteredStorageCanaryObjects"
+            [ "s3:PutObject"
+            , "s3:GetObjectVersion"
+            , "s3:DeleteObject"
+            , "s3:DeleteObjectVersion"
+            , "s3:AbortMultipartUpload"
             ]
             [bucketArn <> "/*"]
         ]

@@ -21,6 +21,9 @@ module Prodbox.ControlPlane.AwsAdminProvisionerClient
   , settleAwsAdminFirstReconcileRecovery
   , observePendingAwsAdminProviderCredentialOperation
   , observeAwsAdminProviderCredentialRecoveryView
+  , requestAwsAdminBackupRetirement
+  , requestAwsAdminLegacyBackupRetirement
+  , confirmAwsAdminBackupRetirementWriter
   )
 where
 
@@ -50,6 +53,10 @@ import Prodbox.ControlPlane.Codec
   , decodeControlPlaneResponse
   , encodeControlPlaneRequest
   )
+import Prodbox.Lifecycle.Authority.BackupRetirement
+  ( BackupRetirementProgress
+  , validateBackupRetirementProgress
+  )
 import Prodbox.Lifecycle.Authority.ProviderAdmissionEpoch
   ( ProviderCredentialRecoveryView
   , validateProviderCredentialRecoveryView
@@ -62,6 +69,7 @@ import Prodbox.Lifecycle.CredentialProvisioner.AwsAdminExecution
 import Prodbox.Lifecycle.CredentialProvisioner.AwsAdminPermit
   ( AwsAdminJobBinding
   , AwsAdminPermitIntent
+  , AwsAdminPermitKind (BackupRetirementKind)
   , SignedAwsAdminPermit
   , awsAdminPermitIntentAction
   , awsAdminPermitIntentAuthorityEndpoint
@@ -70,6 +78,7 @@ import Prodbox.Lifecycle.CredentialProvisioner.AwsAdminPermit
   , awsAdminPermitIntentGeneration
   , awsAdminPermitIntentIamParameters
   , awsAdminPermitIntentImageDigest
+  , awsAdminPermitIntentKind
   , awsAdminPermitIntentOperationId
   , awsAdminPermitIntentPermitId
   , awsAdminPermitIntentRequestDigest
@@ -217,6 +226,11 @@ sameCallerRequest requested canonical =
       == awsAdminPermitIntentAuthorityScope canonical
     && awsAdminPermitIntentAuthorityEndpoint requested
       == awsAdminPermitIntentAuthorityEndpoint canonical
+    && case (awsAdminPermitIntentKind requested, awsAdminPermitIntentKind canonical) of
+      (BackupRetirementKind expected, BackupRetirementKind actual) -> expected == actual
+      (BackupRetirementKind _, _) -> False
+      (_, BackupRetirementKind _) -> False
+      _ -> True
 
 challengeMatches
   :: AwsAdminPermitIntent -> AwsAdminProvisionerChallenge -> Bool
@@ -388,6 +402,42 @@ settleAwsAdminFirstReconcileRecovery client = do
     response <- observed
     case response of
       AwsAdminFirstReconcileRecoverySettled -> Right ()
+      _ -> Left AwsAdminProvisionerClientUnexpectedResponse
+
+requestAwsAdminBackupRetirement
+  :: (Monad m)
+  => AwsAdminProvisionerClient m
+  -> m (Either AwsAdminProvisionerClientError BackupRetirementProgress)
+requestAwsAdminBackupRetirement client = backupRetirementTransition client AdmitAwsAdminBackupRetirement
+
+requestAwsAdminLegacyBackupRetirement
+  :: (Monad m)
+  => AwsAdminProvisionerClient m
+  -> Text
+  -> Maybe Text
+  -> m (Either AwsAdminProvisionerClientError BackupRetirementProgress)
+requestAwsAdminLegacyBackupRetirement client account user =
+  backupRetirementTransition client (AdmitAwsAdminLegacyBackupRetirement account user)
+
+confirmAwsAdminBackupRetirementWriter
+  :: (Monad m)
+  => AwsAdminProvisionerClient m
+  -> m (Either AwsAdminProvisionerClientError BackupRetirementProgress)
+confirmAwsAdminBackupRetirementWriter client = backupRetirementTransition client ConfirmAwsAdminBackupWriterSettlement
+
+backupRetirementTransition
+  :: (Monad m)
+  => AwsAdminProvisionerClient m
+  -> AwsAdminProvisionerRequest
+  -> m (Either AwsAdminProvisionerClientError BackupRetirementProgress)
+backupRetirementTransition client request = do
+  observed <- callAwsAdminProvisioner client request
+  pure $ do
+    response <- observed
+    case response of
+      AwsAdminBackupRetirementObserved progress ->
+        progress
+          <$ first (const AwsAdminProvisionerClientBindingInvalid) (validateBackupRetirementProgress progress)
       _ -> Left AwsAdminProvisionerClientUnexpectedResponse
 
 observePendingAwsAdminProviderCredentialOperation

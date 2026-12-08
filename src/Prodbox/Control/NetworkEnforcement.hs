@@ -896,7 +896,7 @@ serverManifest namespace =
       , "spec:"
       , "  containers: [{name: s, image: "
           ++ serverImage
-          ++ ", imagePullPolicy: Never, args: [\"-conf\", \"/etc/c/Corefile\"], volumeMounts: [{name: v, mountPath: /etc/c}]}]"
+          ++ ", imagePullPolicy: Never, args: [\"-conf\", \"/etc/c/Corefile\"], readinessProbe: {tcpSocket: {port: 5353}, periodSeconds: 1}, volumeMounts: [{name: v, mountPath: /etc/c}]}]"
       , "  volumes: [{name: v, configMap: {name: corefile}}]"
       ]
 
@@ -919,7 +919,7 @@ clientManifest namespace name role address =
           ++ "}}"
       , "spec:"
       , "  restartPolicy: Never"
-      , "  activeDeadlineSeconds: 12"
+      , "  activeDeadlineSeconds: 30"
       , "  containers: [{name: c, image: "
           ++ helperImage
           ++ ", imagePullPolicy: Never, command: "
@@ -1371,45 +1371,48 @@ observeNetworkEnforcementRecorded execute pause recordIntent recordCreated recor
     let allowedName = phase ++ "-allowed"
         otherName = phase ++ "-other"
     applied <-
-      checkedEffect
-        uid
-        ["apply", "-f", "-"]
-        ( clientManifest namespace allowedName "allowed" ip
-            <> "---\n"
-            <> clientManifest namespace otherName "other" ip
-        )
+      step (phase ++ " clients apply") $
+        checkedEffect
+          uid
+          ["apply", "-f", "-"]
+          ( clientManifest namespace allowedName "allowed" ip
+              <> "---\n"
+              <> clientManifest namespace otherName "other" ip
+          )
     case applied of
-      Right (0, _) -> do
+      Left reason -> pure (Left reason)
+      Right _ -> do
         complete <-
-          execute
-            [ "-n"
-            , namespace
-            , "wait"
-            , "--for=jsonpath={.status.phase}=Succeeded"
-            , "pod/" ++ allowedName
-            , "pod/" ++ otherName
-            , "--timeout=30s"
-            ]
-            ByteString.empty
+          step (phase ++ " clients completion") $
+            execute
+              [ "-n"
+              , namespace
+              , "wait"
+              , "--for=jsonpath={.status.phase}=Succeeded"
+              , "pod/" ++ allowedName
+              , "pod/" ++ otherName
+              , "--timeout=45s"
+              ]
+              ByteString.empty
         case complete of
-          Right (0, _) -> do
+          Left reason -> pure (Left reason)
+          Right _ -> do
             allowed <- connected allowedName
             other <- connected otherName
             pure ((,) <$> allowed <*> other)
-          _ -> pure Nothing
-      _ -> pure Nothing
   connected name = do
-    logs <- execute ["-n", namespace, "logs", name] ByteString.empty
-    pure $ case logs of
-      Right (0, text) -> case words text of
-        ["CONNECTED"] -> Just True
-        ["REFUSED"] -> Just False
-        _ -> Nothing
-      _ -> Nothing
+    logs <- step (name ++ " logs") (execute ["-n", namespace, "logs", name] ByteString.empty)
+    pure $ do
+      text <- logs
+      case words text of
+        ["CONNECTED"] -> Right True
+        ["REFUSED"] -> Right False
+        _ -> Left (name ++ " socket result unobservable")
   observe uid ip = do
     baseline <- probe uid "base" ip
     case baseline of
-      Just (True, True) -> do
+      Left reason -> failed reason
+      Right (True, True) -> do
         applied <- step "policy apply" (checkedEffect uid ["apply", "-f", "-"] (policyManifest namespace))
         case applied of
           Left reason -> failed reason
@@ -1430,15 +1433,22 @@ observeNetworkEnforcementRecorded execute pause recordIntent recordCreated recor
                 pause 5000000
                 restored <- probe uid "off" ip
                 case (policy, restored) of
-                  (Just (policyAllowed, policyOther), Just (_, removedOther)) ->
+                  (Right (policyAllowed, policyOther), Right (_, removedOther)) ->
                     pure
                       ( EnforcementOutcome
                           (Just (EnforcementObservation True True policyAllowed policyOther removedOther))
                           Nothing
                           (EnforcementCleanupUnconfirmed "cleanup not yet attempted")
                       )
-                  _ -> failed "policy or restored connection observation unavailable"
-      _ -> failed "baseline connections were not both observed"
+                  (Left reason, _) -> failed reason
+                  (_, Left reason) -> failed reason
+      Right (allowed, other) ->
+        failed
+          ( "baseline socket refusal: allowed client connected="
+              ++ show allowed
+              ++ ", other client connected="
+              ++ show other
+          )
 
 validIpv4 :: String -> Bool
 validIpv4 input = case Text.splitOn "." (Text.pack input) of

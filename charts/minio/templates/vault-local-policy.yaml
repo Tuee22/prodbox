@@ -1,0 +1,55 @@
+{{- if .Values.localApplication.enabled }}
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: vault-application-minio
+  namespace: {{ .Values.localApplication.vaultNamespace }}
+spec:
+  podSelector:
+    matchLabels: {app: vault}
+  policyTypes: [Ingress]
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: {{ .Release.Namespace }}
+          podSelector:
+            matchLabels:
+              {{- include "minio.selectorLabels" . | nindent 14 }}
+        {{- if .Values.gatewayAccess.enabled }}
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: {{ .Release.Namespace | quote }}
+          podSelector:
+            matchLabels: {app.kubernetes.io/name: application-minio-gateway-bootstrap}
+        {{- end }}
+      ports:
+        - {protocol: TCP, port: 8200}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: application-minio
+spec:
+  podSelector:
+    matchLabels:
+      {{- include "minio.selectorLabels" . | nindent 6 }}
+  policyTypes: [Ingress, Egress]
+  ingress: []
+  egress:
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: {{ .Values.localApplication.vaultNamespace | quote }}
+          podSelector:
+            matchLabels: {app: vault}
+      ports:
+        - {protocol: TCP, port: 8200}
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+      ports:
+        - {protocol: TCP, port: 53}
+        - {protocol: UDP, port: 53}
+{{- end }}

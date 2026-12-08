@@ -175,6 +175,7 @@ data OperationalCredentialConsumer
   | RetainedEbsEnsureConsumer
   | AwsAuditObserveConsumer
   | TestVpcCanaryPlantConsumer
+  | StorageCanaryConsumer
   deriving (Bounded, Enum, Eq, Ord, Show)
 
 operationalCredentialConsumerForIntent
@@ -207,6 +208,7 @@ operationalCredentialConsumerForIntent intent = case intent of
   ObserveOwnedResourceTags {} -> OwnedResourceTagObserveConsumer
   ObserveGlobalOwnedResourceTags {} -> OwnedResourceTagObserveConsumer
   PlantTestVpcCanary {} -> TestVpcCanaryPlantConsumer
+  StorageCanaryIntent {} -> StorageCanaryConsumer
   ObserveDns01ChallengeRecords {} -> Dns01ChallengeRecordObserveConsumer
   ObserveEksIamRoleFamily {} -> EksIamRoleFamilyObserveConsumer
   ReapEksIamRoleFamily {} -> EksIamRoleFamilyReapConsumer

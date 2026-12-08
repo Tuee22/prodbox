@@ -38,10 +38,12 @@
 module Prodbox.Aws.AdminCredentials
   ( SessionTokenPromptShape (..)
   , acquireAdminAwsCredentials
-  , ensureAwsCliAvailable
+  , acquireAdminAwsCredentialsFrom
+  , acquireNativeAdminAwsCredentials
   , promptAdminCredentials
   , sessionTokenPromptShape
   , showAdminCredentialsGuidance
+  , testSecretsAdminCredentials
   , validateAdminCredentials
   , validateAdminAwsRegion
   , validateAdminCredentialsInput
@@ -79,18 +81,42 @@ import System.IO.Error (isEOFError)
 -- callers in 'Prodbox.Infra.LongLivedPulumiBackend' can wrap it in their
 -- structured error rendering.
 acquireAdminAwsCredentials :: FilePath -> IO (Either String Credentials)
-acquireAdminAwsCredentials repoRoot = do
+acquireAdminAwsCredentials = acquireAdminAwsCredentialsUsing ensureAwsCliAvailable
+
+acquireNativeAdminAwsCredentials :: FilePath -> IO (Either String Credentials)
+acquireNativeAdminAwsCredentials = acquireAdminAwsCredentialsUsing (pure ())
+
+acquireAdminAwsCredentialsUsing :: IO () -> FilePath -> IO (Either String Credentials)
+acquireAdminAwsCredentialsUsing preparePrompt repoRoot = do
   testSecretsResult <- loadTestSecrets repoRoot
   case testSecretsResult of
     Just (Left err) -> pure (Left err)
     Just (Right testSecrets) ->
-      pure (testSecretsAdminCredentials (aws_admin_for_test_simulation testSecrets))
-    Nothing -> do
+      acquireAdminAwsCredentialsWithPrompt
+        preparePrompt
+        Nothing
+        (Just (aws_admin_for_test_simulation testSecrets))
+    Nothing -> acquireAdminAwsCredentialsWithPrompt preparePrompt Nothing Nothing
+
+-- | Use an already verified fixture and the same interactive ingress. A
+-- fixture containing only backend settings leaves the elevated input to the
+-- operator. Any partially populated credential must pass fixture validation.
+acquireAdminAwsCredentialsFrom
+  :: Maybe AwsRegion -> Maybe TestSecretsAdminCredentials -> IO (Either String Credentials)
+acquireAdminAwsCredentialsFrom = acquireAdminAwsCredentialsWithPrompt (pure ())
+
+acquireAdminAwsCredentialsWithPrompt
+  :: IO () -> Maybe AwsRegion -> Maybe TestSecretsAdminCredentials -> IO (Either String Credentials)
+acquireAdminAwsCredentialsWithPrompt preparePrompt expectedRegion simulated =
+  case simulated of
+    Just block | populated block -> pure (checked (testSecretsAdminCredentials block))
+    _ -> do
       isTty <- hIsTerminalDevice stdin
       if isTty
         then do
-          credentials <- promptAdminCredentials Nothing
-          pure (Right credentials)
+          preparePrompt
+          credentials <- promptCredentialInput expectedRegion
+          pure (checked (Right credentials))
         else
           pure
             ( Left
@@ -102,6 +128,18 @@ acquireAdminAwsCredentials repoRoot = do
                 \non-interactively. The ephemeral admin credential is never read \
                 \from prodbox.dhall or Vault."
             )
+ where
+  checked credentials = case expectedRegion of
+    Nothing -> credentials
+    Just _ -> credentials >>= validateAdminAwsRegion expectedRegion
+  populated block =
+    any
+      (not . Text.null . Text.strip)
+      [ VaultHost.access_key_id block
+      , VaultHost.secret_access_key block
+      , maybe "" id (VaultHost.session_token block)
+      , VaultHost.region block
+      ]
 
 -- | Project the cleartext test-secrets admin block onto 'Credentials',
 -- enforcing the same all-or-nothing population rule the prompt validation
@@ -149,12 +187,14 @@ sessionTokenPromptShape accessKeyId
 -- picked and could accept it by pressing Enter. @Nothing@ offers no pre-fill,
 -- which is the only honest answer when nothing has been configured.
 promptAdminCredentials :: Maybe AwsRegion -> IO Credentials
-promptAdminCredentials defaultRegion = do
-  ensureAwsCliAvailable
+promptAdminCredentials defaultRegion = ensureAwsCliAvailable >> promptCredentialInput defaultRegion
+
+promptCredentialInput :: Maybe AwsRegion -> IO Credentials
+promptCredentialInput defaultRegion = do
   showAdminCredentialsGuidance
   accessKeyId <-
     Text.pack . trim
-      <$> promptText "Temporary admin AWS access key ID (from the AWS console or IAM Identity Center)" Nothing
+      <$> promptSecret "Temporary admin AWS access key ID (hidden input)"
   secretAccessKey <-
     Text.pack . trim
       <$> promptSecret "Temporary admin AWS secret access key (hidden input)"
@@ -187,7 +227,7 @@ promptSessionTokenForKey accessKeyId =
             ++ "STS / Identity Center, paste the matching session token, "
             ++ "otherwise press Enter."
         )
-      raw <- promptText "AWS session token (leave blank for long-lived IAM user keys)" Nothing
+      raw <- promptSecret "AWS session token (hidden input, leave blank for long-lived IAM user keys)"
       pure (normalizeOptionalText (Text.pack raw))
 
 ensureAwsCliAvailable :: IO ()
@@ -282,15 +322,18 @@ promptText message maybeDefault = do
 promptSecret :: String -> IO String
 promptSecret message = do
   terminal <- hIsTerminalDevice stdin
-  writeOutput (message ++ ": ")
-  hFlush stdout
   if terminal
     then do
       originalEcho <- hGetEcho stdin
-      value <- bracket_ (hSetEcho stdin False) (hSetEcho stdin originalEcho) (readPromptLine message)
+      value <- bracket_ (hSetEcho stdin False) (hSetEcho stdin originalEcho) readSecret
       writeOutputLine ""
-      pure (trim value)
-    else trim <$> readPromptLine message
+      pure value
+    else readSecret
+ where
+  readSecret = do
+    writeOutput (message ++ ": ")
+    hFlush stdout
+    trim <$> readPromptLine message
 
 readPromptLine :: String -> IO String
 readPromptLine message = do

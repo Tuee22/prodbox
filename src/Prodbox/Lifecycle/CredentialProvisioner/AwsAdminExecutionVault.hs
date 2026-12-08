@@ -15,11 +15,13 @@ module Prodbox.Lifecycle.CredentialProvisioner.AwsAdminExecutionVault
   , AwsAdminExecutionJournalRecoveryObservation (..)
   , observeAwsAdminExecutionJournalRecovery
   , observeAwsAdminCompletedExecutionReceipt
+  , observeCompletedAwsAdminCreationKey
   , fixedAwsAdminCompletedExecutionRegression
   , renderAwsAdminExecutionJournalRecoveryObservation
   )
 where
 
+import Control.Monad (unless)
 import Control.Monad.Trans.State.Strict (get, put, runState)
 import Crypto.Hash.SHA256 qualified as SHA256
 import Data.ByteString (ByteString)
@@ -31,11 +33,16 @@ import Data.Text qualified as Text
 import Data.Text.Encoding qualified as TextEncoding
 import Numeric (showHex)
 import Numeric.Natural (Natural)
+import Prodbox.ControlPlane.TargetSecretWorker (encodeTargetWorkerReceipt)
 import Prodbox.Http.Client (HttpError (..), renderHttpError)
 import Prodbox.Lifecycle.CredentialProvisioner.AwsAdminExecution
   ( AwsAdminExecutionJournalBoundary
   , AwsAdminWorkerReceipt
+  , AwsAdminWorkerReceiptKind (AwsAdminInstalled)
+  , awsAdminWorkerReceiptKind
+  , awsAdminWorkerReceiptTargetReadBack
   , decodeAwsAdminWorkerReceipt
+  , encodeAwsAdminWorkerReceipt
   , mkAwsAdminExecutionJournalBoundary
   , validateAwsAdminWorkerReceiptForPermit
   )
@@ -52,8 +59,10 @@ import Prodbox.Lifecycle.CredentialProvisioner.AwsAdminPermit
   ( SignedAwsAdminPermit
   , encodeSignedAwsAdminPermit
   )
+import Prodbox.Lifecycle.CredentialProvisioner.Execution (ProvisionedAccessKeyId)
 import Prodbox.Vault.Client
   ( KvV2Cas (KvV2Cas)
+  , KvV2ExactVersionSecret (..)
   , KvV2VersionedSecret (..)
   , VaultAddress
   , VaultCasOutcome (..)
@@ -61,6 +70,7 @@ import Prodbox.Vault.Client
   , classifyVaultCasOutcome
   , renderVaultCasOutcome
   , vaultKvCasWriteV2
+  , vaultKvReadExactVersionV2
   , vaultKvReadVersionedV2
   )
 import Prodbox.Vault.Session
@@ -106,6 +116,8 @@ data AwsAdminExecutionJournalPhaseCause
   | AwsAdminExecutionJournalCleanupRequired !AwsAdminExecutionJournalRecoveryFlag
   | AwsAdminExecutionJournalCleanupProven !AwsAdminExecutionJournalRecoveryFlag
   | AwsAdminExecutionJournalComplete
+  | AwsAdminExecutionJournalBackupBackingAbsent
+  | AwsAdminExecutionJournalBackupRetirementComplete
   deriving stock (Eq, Show)
 
 data AwsAdminExecutionJournalRecoveryObservation
@@ -185,6 +197,74 @@ observeAwsAdminCompletedExecutionReceipt session permit =
           either (const (Left "execution-journal-completion-invalid")) Right (decodeVersioned versioned)
         Right (Just journal)
 
+-- | Bind an older installation's AWS key to the completed signed execution.
+-- The exact previous KV version contains the key and the same Target receipt.
+-- Current journal replacement, pruned history and absent or destroyed versions
+-- leave the key unproven. Only a public IAM key ID leaves this read boundary.
+observeCompletedAwsAdminCreationKey
+  :: VaultSession
+  -> SignedAwsAdminPermit
+  -> AwsAdminWorkerReceipt
+  -> IO (Either Text ProvisionedAccessKeyId)
+observeCompletedAwsAdminCreationKey session permit receipt = do
+  readResult <- withSessionTokenDetailed session $ \token -> do
+    let address = sessionAddress session
+        mount = executionJournalVaultMount
+        path = awsAdminExecutionJournalVaultPath permit
+        latest = vaultKvReadVersionedV2 address token mount path
+    firstRead <- latest
+    case firstRead of
+      Left err -> pure (Left err)
+      Right current
+        | kvV2VersionedSecretVersion current <= 1 ->
+            pure (Right (Left "completed execution has no exact predecessor version"))
+        | otherwise -> do
+            let previousVersion = kvV2VersionedSecretVersion current - 1
+            previous <- vaultKvReadExactVersionV2 address token mount path previousVersion
+            closing <- latest
+            pure $ do
+              retained <- previous
+              confirmed <- closing
+              pure (confirmCompletedCreationKey permit receipt current previousVersion retained confirmed)
+  pure $ case readResult of
+    Left _ -> Left "execution journal key provenance is unobservable"
+    Right result -> result
+
+confirmCompletedCreationKey
+  :: SignedAwsAdminPermit
+  -> AwsAdminWorkerReceipt
+  -> KvV2VersionedSecret
+  -> Natural
+  -> KvV2ExactVersionSecret
+  -> KvV2VersionedSecret
+  -> Either Text ProvisionedAccessKeyId
+confirmCompletedCreationKey permit receipt current wanted previous closing = do
+  (version, journal) <- decodeVersioned current
+  (closingVersion, closed) <- decodeVersioned closing
+  unless
+    ( journalPermitMatches permit journal
+        && version == closingVersion
+        && journal == closed
+        && awsAdminWorkerReceiptKind receipt == AwsAdminInstalled
+        && awsAdminExecutionJournalPhase journal
+          == AwsAdminExecutionComplete (encodeAwsAdminWorkerReceipt receipt)
+    )
+    (Left "the completed execution journal differs from the signed installation receipt")
+  unless
+    ( kvV2ExactVersionSecretVersion previous == wanted
+        && not (kvV2ExactVersionSecretDestroyed previous)
+    )
+    (Left "the exact execution predecessor is unavailable")
+  fields <-
+    maybe (Left "the exact execution predecessor is absent") Right (kvV2ExactVersionSecretData previous)
+  prior <- decodeJournalFields fields
+  unless (journalPermitMatches permit prior) $
+    Left "the execution predecessor belongs to a different permit"
+  case awsAdminExecutionJournalPhase prior of
+    AwsAdminExecutionTargetCommitted key _ target _
+      | encodeTargetWorkerReceipt target == awsAdminWorkerReceiptTargetReadBack receipt -> Right key
+    _ -> Left "the execution predecessor did not commit the same Target receipt"
+
 -- The raw observer stays private. Diagnostics below return decided facts and
 -- cannot hand a caller an observation product from caller-supplied callbacks.
 observeCompletedReceipt
@@ -222,18 +302,21 @@ completedJournalCandidate permit journal
   | otherwise = candidate (awsAdminExecutionJournalPhase journal)
  where
   candidate phase = case phase of
-    AwsAdminExecutionComplete bytes -> do
-      receipt <-
-        either
-          (const (Left "execution-journal-completion-receipt-invalid"))
-          Right
-          (decodeAwsAdminWorkerReceipt bytes)
-      either
-        (const (Left "execution-journal-completion-receipt-mismatch"))
-        Right
-        (validateAwsAdminWorkerReceiptForPermit permit receipt)
-      Right (Just (journal, receipt))
+    AwsAdminExecutionComplete bytes -> completed bytes
+    AwsAdminExecutionBackupRetirementComplete bytes -> completed bytes
     _ -> Right Nothing
+
+  completed bytes = do
+    receipt <-
+      either
+        (const (Left "execution-journal-completion-receipt-invalid"))
+        Right
+        (decodeAwsAdminWorkerReceipt bytes)
+    either
+      (const (Left "execution-journal-completion-receipt-mismatch"))
+      Right
+      (validateAwsAdminWorkerReceiptForPermit permit receipt)
+    Right (Just (journal, receipt))
 
 classifyJournalPhase
   :: AwsAdminExecutionPhase -> AwsAdminExecutionJournalPhaseCause
@@ -251,6 +334,8 @@ classifyJournalPhase phase = case phase of
   AwsAdminExecutionCleanupProven used ->
     AwsAdminExecutionJournalCleanupProven (recoveryFlag used)
   AwsAdminExecutionComplete _ -> AwsAdminExecutionJournalComplete
+  AwsAdminExecutionBackupBackingAbsent -> AwsAdminExecutionJournalBackupBackingAbsent
+  AwsAdminExecutionBackupRetirementComplete _ -> AwsAdminExecutionJournalBackupRetirementComplete
 
 recoveryFlag :: Bool -> AwsAdminExecutionJournalRecoveryFlag
 recoveryFlag used
@@ -324,6 +409,8 @@ renderJournalPhaseCause cause = case cause of
   AwsAdminExecutionJournalCleanupProven flag ->
     "cleanup-proven/" <> renderRecoveryFlag flag
   AwsAdminExecutionJournalComplete -> "complete"
+  AwsAdminExecutionJournalBackupBackingAbsent -> "backup-backing-absent"
+  AwsAdminExecutionJournalBackupRetirementComplete -> "backup-retirement-complete"
 
 renderRecoveryFlag :: AwsAdminExecutionJournalRecoveryFlag -> Text
 renderRecoveryFlag flag = case flag of
@@ -401,19 +488,22 @@ decodeVersioned
   :: KvV2VersionedSecret
   -> Either Text (Natural, AwsAdminExecutionJournal)
 decodeVersioned versioned = do
-  encoded <- case Map.toList (kvV2VersionedSecretData versioned) of
+  journal <- decodeJournalFields (kvV2VersionedSecretData versioned)
+  pure (kvV2VersionedSecretVersion versioned, journal)
+
+decodeJournalFields :: Map.Map Text Text -> Either Text AwsAdminExecutionJournal
+decodeJournalFields fields = do
+  encoded <- case Map.toList fields of
     [(field, value)]
       | field == executionJournalField -> Right value
     _ -> Left "AWS-admin execution journal fields are invalid"
   bytes <- case Base64.decode (TextEncoding.encodeUtf8 encoded) of
     Left _ -> Left "AWS-admin execution journal base64 is invalid"
     Right value -> Right value
-  journal <-
-    either
-      (Left . Text.take 256 . Text.pack . show)
-      Right
-      (decodeAwsAdminExecutionJournal bytes)
-  pure (kvV2VersionedSecretVersion versioned, journal)
+  either
+    (Left . Text.take 256 . Text.pack . show)
+    Right
+    (decodeAwsAdminExecutionJournal bytes)
 
 writeJournal
   :: VaultAddress

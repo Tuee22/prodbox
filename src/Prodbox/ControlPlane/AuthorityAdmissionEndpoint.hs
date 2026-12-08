@@ -77,12 +77,13 @@ import Numeric.Natural (Natural)
 import Prodbox.Capacity.ControlPlaneReplayBudget qualified as ReplayBudget
 import Prodbox.ControlPlane.AuthorityControlProtocol (AuthorityControlPayload (..))
 import Prodbox.ControlPlane.Codec
-  ( ControlPlaneRequestCodecError
+  ( ControlPlaneRequestCodecError (ControlPlaneRequestInvalid)
   , controlPlaneRequestCodecToken
   , decodeControlPlaneRequest
   , encodeControlPlaneResponse
   )
 import Prodbox.ControlPlane.Coordinate (AuthorityScope)
+import Prodbox.ControlPlane.LocalPlatformOperationProtocol (LocalPlatformOperationRequest)
 import Prodbox.ControlPlane.RequestAuthentication
   ( VerifiedCallerSlot
   , signingKeyGenerationValue
@@ -104,6 +105,7 @@ import Prodbox.Lifecycle.Authority.Admission
   , AuthorityRegisteredSubmissionDecision (..)
   , AuthoritySubmissionGateRefusal (..)
   , authorityAggregateAdmission
+  , authorityAggregateBackupRetirement
   , authorityAggregateConfig
   , authorityAggregateDecommission
   , authorityAggregateMigration
@@ -212,6 +214,8 @@ authorityControlPayloadRoute payload = case payload of
   AuthorityControlObserveProviderBootstrapPredecessor -> AuthorityControlProviderBootstrapPredecessorRoute
   AuthorityControlObserveEpochPromotion -> AuthorityControlEpochPromotionObservationRoute
   AuthorityControlObserveSignedEpochPromotion -> AuthorityControlEpochPromotionObservationRoute
+  AuthorityControlObserveBackupRetirement -> AuthorityControlBackupRetirementObservationRoute
+  AuthorityControlObserveStorageCanary -> AuthorityControlStorageCanaryObservationRoute
 
 -- | The aggregate command one externally admissible payload issues.
 authorityControlPayloadCommand
@@ -237,11 +241,15 @@ authorityControlPayloadCommand payload = case payload of
   AuthorityControlObserveProviderBootstrapPredecessor -> ObserveProviderBootstrapPredecessor
   AuthorityControlObserveEpochPromotion -> ObserveAuthorityEpochPromotion
   AuthorityControlObserveSignedEpochPromotion -> ObserveAuthorityEpochPromotion
+  AuthorityControlObserveBackupRetirement -> ObserveAuthorityBackupRetirement
+  AuthorityControlObserveStorageCanary -> ObserveAuthorityStorageCanary
 
-data AuthorityOperationSubmitPayload = AuthorityOperationSubmitPayload
-  { authorityOperationSubmitKey :: !Text
-  , authorityOperationSubmitDigest :: !Text
-  }
+data AuthorityOperationSubmitPayload
+  = AuthorityOperationSubmitPayload
+      { authorityOperationSubmitKey :: !Text
+      , authorityOperationSubmitDigest :: !Text
+      }
+  | AuthorityOperationSubmitLocalPlatform !LocalPlatformOperationRequest
   deriving stock (Eq, Show, Generic)
   deriving anyclass (Serialise)
 
@@ -331,6 +339,9 @@ authorityAdmissionCodecVersion = 7
 
 authorityAdmissionRegisteredRpcCodecVersion :: Word16
 authorityAdmissionRegisteredRpcCodecVersion = 8
+
+authorityAdmissionBackupRetirementCodecVersion :: Word16
+authorityAdmissionBackupRetirementCodecVersion = 9
 
 authorityAdmissionLegacyCodecVersion :: Word16
 authorityAdmissionLegacyCodecVersion = 6
@@ -457,9 +468,11 @@ encodeAuthorityAdmission
           LazyByteString.toStrict
             ( serialise
                 AuthorityAdmissionEnvelope
-                  { authorityAdmissionEnvelopeVersion = case authorityAggregateRpcKeyRegistry aggregate of
-                      Nothing -> authorityAdmissionCodecVersion
-                      Just _ -> authorityAdmissionRegisteredRpcCodecVersion
+                  { authorityAdmissionEnvelopeVersion =
+                      case (authorityAggregateBackupRetirement aggregate, authorityAggregateRpcKeyRegistry aggregate) of
+                        (Just _, _) -> authorityAdmissionBackupRetirementCodecVersion
+                        (Nothing, Just _) -> authorityAdmissionRegisteredRpcCodecVersion
+                        (Nothing, Nothing) -> authorityAdmissionCodecVersion
                   , authorityAdmissionEnvelopeState = aggregate
                   }
             )
@@ -486,17 +499,23 @@ decodeAuthorityAdmission
         envelope <- case deserialiseOrFail (LazyByteString.fromStrict bytes) of
           Left _ -> Left AuthorityAdmissionInvalid
           Right decoded -> Right decoded
-        case authorityAdmissionEnvelopeVersion envelope of
-          version
+        let version = authorityAdmissionEnvelopeVersion envelope
+        case version of
+          _
             | version == authorityAdmissionCodecVersion -> Right ()
             | version == authorityAdmissionLegacyCodecVersion -> Right ()
             | version == authorityAdmissionRegisteredRpcCodecVersion -> Right ()
+            | version == authorityAdmissionBackupRetirementCodecVersion -> Right ()
             | otherwise ->
                 Left (AuthorityAdmissionUnsupportedVersion version)
         let aggregate = authorityAdmissionEnvelopeState envelope
             registered = case authorityAggregateRpcKeyRegistry aggregate of Nothing -> False; Just _ -> True
-        if (authorityAdmissionEnvelopeVersion envelope == authorityAdmissionRegisteredRpcCodecVersion)
-          == registered
+            retiring = case authorityAggregateBackupRetirement aggregate of Nothing -> False; Just _ -> True
+        if (version == authorityAdmissionBackupRetirementCodecVersion && retiring)
+          || ( not retiring
+                 && (version == authorityAdmissionRegisteredRpcCodecVersion) == registered
+                 && version /= authorityAdmissionBackupRetirementCodecVersion
+             )
           then Right ()
           else Left AuthorityAdmissionInvalid
         either
@@ -856,6 +875,8 @@ authorityTransitionHttpStatus result = case result of
     AuthorityProviderAdmissionRecoveryObserved _ -> ReplyOk
     AuthorityProviderBootstrapPredecessorObserved _ -> ReplyOk
     AuthorityEpochPromotionObserved _ -> ReplyOk
+    AuthorityBackupRetirementObserved _ -> ReplyOk
+    AuthorityStorageCanaryObserved _ -> ReplyOk
 
 authorityTransitionSummary :: AuthorityTransitionResult -> Text
 authorityTransitionSummary result = case result of
@@ -905,6 +926,8 @@ authorityTransitionSummary result = case result of
     AuthorityProviderAdmissionRecoveryObserved _ -> "authority-provider-admission-recovery-observed"
     AuthorityProviderBootstrapPredecessorObserved _ -> "authority-provider-bootstrap-predecessor-observed"
     AuthorityEpochPromotionObserved _ -> "authority-epoch-promotion-observed"
+    AuthorityBackupRetirementObserved _ -> "authority-backup-retirement-observed"
+    AuthorityStorageCanaryObserved _ -> "authority-storage-canary-observed"
 
 -- | Existing control replies preserve their exact text envelope. Only the new
 -- recovery observation carries its typed, request-bound metadata projection.
@@ -915,6 +938,8 @@ authorityTransitionResponseBody result = case result of
   AuthorityTransitionDecided (AuthorityProviderBootstrapPredecessorObserved binding) ->
     encodeControlPlaneResponse binding
   AuthorityTransitionDecided (AuthorityEpochPromotionObserved observation) -> encodeControlPlaneResponse observation
+  AuthorityTransitionDecided (AuthorityBackupRetirementObserved progress) -> encodeControlPlaneResponse progress
+  AuthorityTransitionDecided (AuthorityStorageCanaryObserved journal) -> encodeControlPlaneResponse journal
   _ -> LazyByteString.fromStrict (TextEncoding.encodeUtf8 (authorityTransitionSummary result))
 
 data AuthorityOperationSubmitResult
@@ -1061,7 +1086,9 @@ serveAuthorityOperationSubmitRequest
 serveAuthorityOperationSubmitRequest maximumBytes repository callerSlot body =
   case decodeControlPlaneRequest maximumBytes body of
     Left err -> pure (AuthorityOperationSubmitBadRequest err)
-    Right payload -> case validateSubmitPayload payload of
+    Right AuthorityOperationSubmitLocalPlatform {} ->
+      pure (AuthorityOperationSubmitBadRequest ControlPlaneRequestInvalid)
+    Right (AuthorityOperationSubmitPayload key requestDigest) -> case validateSubmitPayload key requestDigest of
       Left err -> pure (AuthorityOperationSubmitInvalidField err)
       Right (submissionKey, digest) ->
         serveAuthorityOperationSubmit repository callerSlot submissionKey digest
@@ -1106,13 +1133,14 @@ serveAuthorityOperationObserveRequest maximumBytes repository callerSlot body =
         serveAuthorityOperationObserve repository callerSlot submissionKey
 
 validateSubmitPayload
-  :: AuthorityOperationSubmitPayload
+  :: Text
+  -> Text
   -> Either
        AuthorityOperationFieldError
        (ClientSubmissionKey, RequestDigest)
-validateSubmitPayload payload = do
-  submissionKey <- validateSubmissionKey (authorityOperationSubmitKey payload)
-  digest <- validateDigest (authorityOperationSubmitDigest payload)
+validateSubmitPayload key rawDigest = do
+  submissionKey <- validateSubmissionKey key
+  digest <- validateDigest rawDigest
   Right (submissionKey, digest)
 
 validateObservePayload
@@ -1219,6 +1247,12 @@ authorityOperationSubmitSummary result = case result of
       "authority-operation-refused-provider-credential-revoked"
     AuthorityProviderAdmissionCredentialMutationPending ->
       "authority-operation-refused-provider-credential-mutation-pending"
+    AuthorityBackupRetirementFenced ->
+      "authority-operation-refused-backup-retirement-fenced"
+    AuthorityLocalPlatformMaintenancePending ->
+      "authority-operation-refused-local-platform-maintenance-pending"
+    AuthorityLocalPlatformProviderWorkPending ->
+      "authority-operation-refused-local-platform-provider-work-pending"
 
 authorityOperationSubmitResponseBody
   :: AuthorityOperationSubmitResult -> StrictByteString.ByteString

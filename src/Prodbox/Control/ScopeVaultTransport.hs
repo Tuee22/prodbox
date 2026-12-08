@@ -13,6 +13,7 @@ module Prodbox.Control.ScopeVaultTransport
   , renderScopeVaultTransportError
   , ScopeVault (..)
   , withScopeVault
+  , withBoundScopeVault
   , withScopeVaultAddress
   )
 where
@@ -89,14 +90,16 @@ withScopeVault
   -> (ScopeVault -> IO value)
   -> IO (Either ScopeVaultTransportError value)
 withScopeVault projection action = do
-  snapshot <- withKindKubeconfigSnapshot projection (forwardWith action)
+  snapshot <-
+    withKindKubeconfigSnapshot projection (\kubeconfig -> withBoundScopeVault kubeconfig action)
   pure (either (const (Left ScopeKubeconfigRefused)) id snapshot)
 
-forwardWith
-  :: (ScopeVault -> IO value)
-  -> FilePath
+-- | Use the same sealed kubeconfig snapshot the caller bound to its node.
+withBoundScopeVault
+  :: FilePath
+  -> (ScopeVault -> IO value)
   -> IO (Either ScopeVaultTransportError value)
-forwardWith action kubeconfig = do
+withBoundScopeVault kubeconfig action = do
   reserved <- try reserveLoopbackPort :: IO (Either SomeException Int)
   either (const (pure (Left ScopePortReservationFailed))) forwardOnPort reserved
  where

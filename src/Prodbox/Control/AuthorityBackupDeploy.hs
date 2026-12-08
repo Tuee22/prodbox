@@ -14,6 +14,7 @@
 module Prodbox.Control.AuthorityBackupDeploy
   ( deployAuthorityBackup
   , authorityBackupNamespace
+  , authorityBackupObserverManifest
   ) where
 
 import Data.ByteString qualified as ByteString
@@ -25,23 +26,28 @@ import Prodbox.Config.BootstrapProjection
   , bootstrapRuntimeSocket
   , bootstrapScope
   )
-import Prodbox.Config.DeploymentScope (scopeKindName, scopeRoot)
+import Prodbox.Config.DeploymentScope (scopeKindName)
 import Prodbox.Control.BrokerDeploy (runtimeImageTag, runtimeRepository)
+import Prodbox.Control.KindKubeconfigFile (withKindKubeconfigSnapshot)
 import Prodbox.Control.ManagementPolicy (managementNamespace)
 import Prodbox.Control.ServiceSupport (ServiceStep (..), run)
 import Prodbox.Control.TargetAgentDeploy (replaceAll, roleDhall)
+import Prodbox.ControlPlane.AuthorityBackupWriterInventory (authorityBackupNamespace)
 import Prodbox.ControlPlane.ListenPort (controlPlaneListenPort)
 import Prodbox.Lib.ChartPlatform (ResolvedCustomImage (..), valuesForAuthorityBackupAt)
-import System.FilePath ((</>))
-
-authorityBackupNamespace :: String
-authorityBackupNamespace = "authority-backup"
 
 -- | Deploy against the given backend (bucket and region).
 deployAuthorityBackup :: BootstrapProjection -> Text -> Text -> IO [ServiceStep]
 deployAuthorityBackup bootstrap bucket region = do
+  selected <- withKindKubeconfigSnapshot bootstrap (applyBackup bootstrap bucket region)
+  pure $ case selected of
+    Left _ ->
+      [ServiceStep "authority-backup-kubeconfig" False "the selected control kubeconfig was refused"]
+    Right steps -> steps
+
+applyBackup :: BootstrapProjection -> Text -> Text -> FilePath -> IO [ServiceStep]
+applyBackup bootstrap bucket region kubeconfig = do
   let scope = bootstrapScope bootstrap
-      kubeconfig = scopeRoot scope </> "control" </> "kubeconfig"
       socket = bootstrapRuntimeSocket bootstrap
       clusterId = Text.pack (scopeKindName scope)
       docker arguments = run 60 "/usr/bin/docker" (["--host", "unix://" ++ socket] ++ arguments) ByteString.empty
@@ -151,21 +157,19 @@ waitRunning kubectl = do
 
 manifest :: String -> String -> String -> String
 manifest tag imageId dhall =
-  unlines
-    [ "apiVersion: v1"
-    , "kind: Namespace"
-    , "metadata: {name: " ++ authorityBackupNamespace ++ "}"
-    , "---"
-    , "apiVersion: v1"
-    , "kind: ServiceAccount"
-    , "metadata: {name: prodbox-authority-backup, namespace: " ++ authorityBackupNamespace ++ "}"
-    , "---"
-    , "apiVersion: v1"
-    , "kind: ConfigMap"
-    , "metadata: {name: authority-backup-config, namespace: " ++ authorityBackupNamespace ++ "}"
-    , "data:"
-    , "  config.dhall: |"
-    ]
+  authorityBackupObserverManifest
+    ++ unlines
+      [ "---"
+      , "apiVersion: v1"
+      , "kind: ServiceAccount"
+      , "metadata: {name: prodbox-authority-backup, namespace: " ++ authorityBackupNamespace ++ "}"
+      , "---"
+      , "apiVersion: v1"
+      , "kind: ConfigMap"
+      , "metadata: {name: authority-backup-config, namespace: " ++ authorityBackupNamespace ++ "}"
+      , "data:"
+      , "  config.dhall: |"
+      ]
     ++ unlines (map ("    " ++) (lines dhall))
     ++ unlines
       [ "---"
@@ -212,21 +216,33 @@ manifest tag imageId dhall =
       , "spec: {type: ClusterIP, selector: {app.kubernetes.io/name: prodbox-authority-backup}, ports: [{name: authority, port: "
           ++ show controlPlaneListenPort
           ++ ", targetPort: authority, protocol: TCP}]}"
-      , "---"
-      , "apiVersion: rbac.authorization.k8s.io/v1"
-      , "kind: Role"
-      , "metadata: {name: authority-backup-recovery-observer, namespace: "
-          ++ authorityBackupNamespace
-          ++ "}"
-      , "rules: [{apiGroups: [apps], resources: [deployments], resourceNames: [authority-backup], verbs: [get]}]"
-      , "---"
-      , "apiVersion: rbac.authorization.k8s.io/v1"
-      , "kind: RoleBinding"
-      , "metadata: {name: authority-backup-recovery-observer, namespace: "
-          ++ authorityBackupNamespace
-          ++ "}"
-      , "roleRef: {apiGroup: rbac.authorization.k8s.io, kind: Role, name: authority-backup-recovery-observer}"
-      , "subjects: [{kind: ServiceAccount, name: prodbox-lifecycle-authority, namespace: lifecycle-authority}]"
       ]
  where
   labels = "{app.kubernetes.io/name: prodbox-authority-backup, app.kubernetes.io/part-of: prodbox}"
+
+-- | This Role can be reconciled while the original writer stays unchanged.
+authorityBackupObserverManifest :: String
+authorityBackupObserverManifest =
+  unlines
+    [ "apiVersion: v1"
+    , "kind: Namespace"
+    , "metadata: {name: " ++ authorityBackupNamespace ++ "}"
+    , "---"
+    , "apiVersion: rbac.authorization.k8s.io/v1"
+    , "kind: Role"
+    , "metadata: {name: authority-backup-recovery-observer, namespace: "
+        ++ authorityBackupNamespace
+        ++ "}"
+    , "rules:"
+    , "- {apiGroups: [apps], resources: [deployments], resourceNames: [authority-backup], verbs: [get]}"
+    , "- {apiGroups: [apps], resources: [deployments, replicasets], verbs: [list]}"
+    , "- {apiGroups: [\"\"], resources: [pods], verbs: [list]}"
+    , "---"
+    , "apiVersion: rbac.authorization.k8s.io/v1"
+    , "kind: RoleBinding"
+    , "metadata: {name: authority-backup-recovery-observer, namespace: "
+        ++ authorityBackupNamespace
+        ++ "}"
+    , "roleRef: {apiGroup: rbac.authorization.k8s.io, kind: Role, name: authority-backup-recovery-observer}"
+    , "subjects: [{kind: ServiceAccount, name: prodbox-lifecycle-authority, namespace: lifecycle-authority}]"
+    ]

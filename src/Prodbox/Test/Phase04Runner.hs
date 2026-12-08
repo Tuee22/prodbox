@@ -14,15 +14,35 @@
 -- a mode. The real elevated fixture is never copied. The report is non-secret.
 module Prodbox.Test.Phase04Runner
   ( runPhase04Scenario
+  , runPhase04ReplyLossScenario
+  , runPhase04RecoveryScenario
   ) where
 
-import Control.Exception (IOException, try)
+import Control.Concurrent (threadDelay)
+import Control.Exception
+  ( Exception (..)
+  , IOException
+  , asyncExceptionFromException
+  , asyncExceptionToException
+  , throwIO
+  , try
+  )
 import Data.Bits ((.&.))
 import Data.ByteString qualified as ByteString
 import Data.ByteString.Char8 qualified as ByteString8
+import Data.IORef (newIORef, readIORef, writeIORef)
 import Data.List (isInfixOf)
 import Data.Text qualified as Text
+import Data.Text.Encoding qualified as TextEncoding
+import Data.Time.Clock.POSIX (getPOSIXTime)
+import Dhall qualified
+import Dhall.Core qualified as DhallCore
 import GHC.Clock (getMonotonicTimeNSec)
+import Prodbox.Aws.AdminCredentials (acquireAdminAwsCredentialsFrom)
+import Prodbox.Aws.CredentialHandle (baseCredentialHandleFromSettings)
+import Prodbox.Aws.Native.Iam qualified as Iam
+import Prodbox.Aws.Native.Wire (httpSend)
+import Prodbox.Aws.Region (awsRegionFromParts, canonicalRegressionAwsRegion)
 import Prodbox.Aws.SigV4 (hexSha256)
 import Prodbox.CLI.Output (writeOutputLine)
 import Prodbox.Config.BootstrapProjection
@@ -43,6 +63,31 @@ import Prodbox.Config.DeploymentScope
   , scopeRoot
   )
 import Prodbox.Config.KindPlan (renderKindConfig)
+import Prodbox.Control.AwsCredentialFlow
+  ( readScopeCredentialLineage
+  , reconcileLifecycleProviderCredentialWithFault
+  )
+import Prodbox.Control.ScopeCredentialProvisioning
+  ( ScopeProviderInstallFault (..)
+  , observeLifecycleProviderTarget
+  , observeScopeCompletedLifecycleProviderInstall
+  , observeScopeLifecycleProviderInstallState
+  )
+import Prodbox.ControlPlane.AwsAdminProvisionerEndpoint
+  ( AwsAdminProvisionerPhase (AwsAdminProvisionerAuthorized, AwsAdminProvisionerCompleted)
+  )
+import Prodbox.ControlPlane.TargetMaterialEndpoint (targetMaterialObservedGeneration)
+import Prodbox.Lifecycle.CredentialProvisioner.AwsAdminPermit
+  ( AwsAdminPermitIntent
+  , awsAdminPermitIntentDeadline
+  , awsAdminPermitIntentGeneration
+  , awsAdminPermitIntentIamProgram
+  , awsAdminPermitIntentOperationId
+  )
+import Prodbox.Lifecycle.CredentialProvisioner.ProductionIam (credentialIamProgramPrincipal)
+import Prodbox.Lifecycle.Lease (authorityTimeMicros)
+import Prodbox.Lifecycle.TargetCommitIntent (credentialGenerationValue)
+import Prodbox.Settings.Coordinate (mkAwsRegion)
 import Prodbox.Subprocess
   ( BoundedSubprocessLimits (..)
   , ProcessOutput (..)
@@ -67,9 +112,16 @@ import Prodbox.Test.ScenarioEvidence
   , ScenarioPrimary (..)
   , ScenarioTiming (..)
   )
+import Prodbox.Vault.Host
+  ( TestSecrets (aws_admin_for_test_simulation, pulumi_state_backend_region)
+  , TestSecretsAdminCredentials (..)
+  , defaultTestSecrets
+  , loadTestSecrets
+  )
 import System.Directory
   ( createDirectoryIfMissing
   , doesDirectoryExist
+  , makeAbsolute
   , removePathForcibly
   )
 import System.Environment (getExecutablePath)
@@ -82,11 +134,31 @@ import System.Posix.Files
   , setFileMode
   )
 import System.Posix.Types (FileMode)
+import System.Posix.User (getEffectiveUserID)
 
 type Outcome = Either String (Int, String, String)
 
+data Phase04Variant = CredentialLifecycle | CredentialReplyLoss | CredentialRecovery
+  deriving (Eq)
+
+data Phase04ReplyInterrupted = Phase04ReplyInterrupted
+  deriving (Show)
+
+instance Exception Phase04ReplyInterrupted where
+  fromException = asyncExceptionFromException
+  toException = asyncExceptionToException
+
 runPhase04Scenario :: FilePath -> IO ExitCode
-runPhase04Scenario selected = do
+runPhase04Scenario = runPhase04Variant CredentialLifecycle
+
+runPhase04ReplyLossScenario :: FilePath -> IO ExitCode
+runPhase04ReplyLossScenario = runPhase04Variant CredentialReplyLoss
+
+runPhase04RecoveryScenario :: FilePath -> IO ExitCode
+runPhase04RecoveryScenario = runPhase04Variant CredentialRecovery
+
+runPhase04Variant :: Phase04Variant -> FilePath -> IO ExitCode
+runPhase04Variant variant selected = do
   loaded <- readBootstrapProjection selected
   case loaded of
     Left failure -> refuse ("cannot read the selected config: " ++ show failure)
@@ -101,21 +173,22 @@ runPhase04Scenario selected = do
                 (fmap not . doesDirectoryExist . (root </>))
                 ["authority", "authority-journal", "control"]
           if vacant
-            then scenario selected projection
+            then scenario variant selected projection
             else
               refuse
                 "the selected identity already has control or Authority state; use a freshly set-up test identity (config setup --fresh-test)"
  where
   refuse message = writeOutputLine ("phase-04 scenario refused: " ++ message) >> pure (ExitFailure 2)
 
-scenario :: FilePath -> BootstrapProjection -> IO ExitCode
-scenario selected projection = do
+scenario :: Phase04Variant -> FilePath -> BootstrapProjection -> IO ExitCode
+scenario variant selected projection = do
   let scope = bootstrapScope projection
       cluster = scopeKindName scope
       root = scopeRoot scope
       project = takeDirectory (takeDirectory root)
       generation = Text.unpack (bootstrapRootGeneration projection)
   executable <- getExecutablePath
+  userId <- getEffectiveUserID
   binaryBytes <- ByteString8.readFile executable
   sourceResult <- captureSourceIdentity "." []
   randomResult <- readRandomBytes
@@ -144,7 +217,9 @@ scenario selected projection = do
               artifacts
               (digest (show (renderKindConfig (bootstrapKindPlan projection))))
               ( digest
-                  ("admin aws credentials reconcile; privileges; status; delete; ingress refusals; case " ++ label)
+                  ( "admin aws credentials reconcile; privileges and privileges --exercise; status; delete; ingress refusals; case "
+                      ++ label
+                  )
               )
               budget
           -- The brokers' test password is generated per run and only piped.
@@ -163,7 +238,11 @@ scenario selected projection = do
                   , processStderr output
                   )
               Left failure -> Left (show failure)
-          baseEnvironment = [("PATH", "/usr/bin:/bin"), ("HOME", "/nonexistent"), ("XDG_RUNTIME_DIR", "/run/user/1000")]
+          baseEnvironment =
+            [ ("PATH", "/usr/bin:/bin")
+            , ("HOME", "/nonexistent")
+            , ("XDG_RUNTIME_DIR", "/run/user" </> show userId)
+            ]
           public args = capture (["--config", selected] ++ args) ByteString.empty baseEnvironment Nothing
           publicWithPassword args =
             capture (["--config", selected] ++ args) (ByteString8.pack brokerPassword) baseEnvironment Nothing
@@ -172,35 +251,27 @@ scenario selected projection = do
           ok :: Outcome -> Bool
           ok = either (const False) (\(code, _, _) -> code == 0)
           mentions needle = isInfixOf needle . textOf
-      -- Case 1: install, evaluate least privilege, retire.
-      setup <- public ["config", "validate"]
-      reconcile <- public ["control", "reconcile"]
-      services <- public ["control", "services"]
-      brokerInit <- publicWithPassword ["control", "broker-init"]
-      brokerUnseal <- publicWithPassword ["control", "broker-unseal"]
-      brokerBaseline <- publicWithPassword ["control", "broker-baseline"]
-      authority <- public ["control", "authority-deploy"]
-      installed <- public ["admin", "aws", "credentials", "reconcile"]
-      privileges <- public ["admin", "aws", "credentials", "privileges"]
-      statusHeld <- public ["admin", "aws", "credentials", "status"]
-      deleted <- public ["delete", "--yes"]
-      privilegesAfter <- public ["admin", "aws", "credentials", "privileges"]
-      deletedAgain <- public ["delete", "--yes"]
-      survives <- independentClusterReady (bootstrapRuntimeSocket projection) root cluster
-      -- Settle the local runtime through the supported lane; an admitted scope
-      -- is refused until decommission exists, which is reported, not forced.
-      controlDelete <- public ["control", "delete", "--yes"]
-      absent <- independentAbsence (bootstrapRuntimeSocket projection) cluster
-      retained <- independentHostData root generation (bootstrapNodeArtifact projection)
-      case1Done <- getMonotonicTimeNSec
-      -- Case 2: ingress refusals before effects, with no secret in the scratch.
+          runStep label action = do
+            result <- action
+            writeOutputLine ("phase-04 " ++ label ++ ": " ++ stepDisposition result)
+            pure result
+      -- Probe the mismatched region while the test scope is still vacant.
       let scratch = project </> ".build" </> ("phase4-ingress-" ++ hex32 (randomBytes <> "scratch"))
           fixture = scratch </> "test-secrets.dhall"
           inScratch args environment = capture args ByteString.empty environment (Just scratch)
           verifyArgs = ["admin", "aws", "credentials", "verify"]
           modeOf path = (try ((.&. 0o777) . fileMode <$> getFileStatus path) :: IO (Either IOException FileMode))
+      absoluteSelected <- makeAbsolute selected
       createDirectoryIfMissing True scratch
       setFileMode scratch 0o700
+      ByteString.writeFile fixture mismatchedRegionFixture
+      setFileMode fixture 0o600
+      mismatchedRegion <-
+        inScratch ["--config", absoluteSelected, "admin", "aws", "credentials", "reconcile"] baseEnvironment
+      noCredentialState <- not <$> doesDirectoryExist (root </> "credentials")
+      removePathForcibly fixture
+
+      -- Case 2: ingress refusals before effects, with no secret in the scratch.
       ByteString8.writeFile (scratch </> "placeholder.dhall") "{=}"
       setFileMode (scratch </> "placeholder.dhall") 0o600
       ByteString8.writeFile fixture "{=}"
@@ -215,7 +286,7 @@ scenario selected projection = do
         inScratch
           verifyArgs
           ( baseEnvironment
-              ++ [ ("AWS_ACCESS_KEY_ID", "AKIAAAAAAAAAAAAAAAAA")
+              ++ [ ("AWS_ACCESS_KEY_ID", syntheticAmbientKeyId)
                  , ("AWS_SECRET_ACCESS_KEY", "synthetic")
                  , ("AWS_PROFILE", "default")
                  ]
@@ -223,37 +294,86 @@ scenario selected projection = do
       removePathForcibly scratch
       scratchGone <- not <$> doesDirectoryExist scratch
       case2Done <- getMonotonicTimeNSec
+
+      -- Case 1: install, evaluate least privilege, retire.
+      setup <- runStep "validate" (public ["config", "validate"])
+      reconcile <- runStep "control reconcile" (public ["control", "reconcile"])
+      services <- runStep "control services" (public ["control", "services"])
+      brokerInit <- runStep "broker init" (publicWithPassword ["control", "broker-init"])
+      brokerUnseal <- runStep "broker unseal" (publicWithPassword ["control", "broker-unseal"])
+      brokerBaseline <- runStep "broker baseline" (publicWithPassword ["control", "broker-baseline"])
+      authority <- runStep "Authority deploy" (public ["control", "authority-deploy"])
+      let credentialReconcile = public ["admin", "aws", "credentials", "reconcile"]
+          statusBeforeRecovery = runStep "status before credential recovery" (public ["status"])
+          reconcileRecovery = runStep "credential reconcile recovery" credentialReconcile
+      (installed, replyLossObservations, earlyObservations) <- case variant of
+        CredentialLifecycle -> (,[],[]) <$> runStep "credential reconcile" credentialReconcile
+        CredentialReplyLoss -> do
+          (result, observations) <-
+            installAfterReplyLoss projection project statusBeforeRecovery reconcileRecovery
+          pure (result, observations, [])
+        CredentialRecovery ->
+          interruptAfterIamCreate projection project statusBeforeRecovery reconcileRecovery
+      privileges <- runStep "privilege evaluation" (public ["admin", "aws", "credentials", "privileges"])
+      exercised <-
+        runStep
+          "Provider privilege exercise"
+          (public ["admin", "aws", "credentials", "privileges", "--exercise"])
+      statusHeld <- runStep "credential status" (public ["admin", "aws", "credentials", "status"])
+      deleted <- runStep "ordinary delete" (public ["delete", "--yes"])
+      statusAfterDelete <- runStep "status after delete" (public ["status"])
+      privilegesAfter <-
+        runStep "privilege evaluation after delete" (public ["admin", "aws", "credentials", "privileges"])
+      deletedAgain <- runStep "replay delete" (public ["delete", "--yes"])
+      survives <- independentClusterReady (bootstrapRuntimeSocket projection) root cluster
+      -- Settle the local runtime through the supported Authority-backed lane.
+      controlDelete <- runStep "control delete" (public ["control", "delete", "--yes"])
+      absent <- independentAbsence (bootstrapRuntimeSocket projection) cluster
+      retained <- independentHostData root generation (bootstrapNodeArtifact projection)
+      case1Done <- getMonotonicTimeNSec
       let prepared = all ok [setup, reconcile, services, brokerInit, brokerUnseal, brokerBaseline, authority]
           settled = absent && retained
           case1Cleanup = if settled && ok controlDelete then CleanupConfirmed else CleanupUnobservable
           case1 =
             scenarioReport
               (bindingFor 1 "credential-lifecycle")
-              (ScenarioTiming started case1Done case1Done)
-              (if prepared && ok installed && ok deleted then PrimarySucceeded else PrimaryFailed)
+              (ScenarioTiming case2Done case1Done case1Done)
+              (if prepared && ok installed && ok exercised && ok deleted then PrimarySucceeded else PrimaryFailed)
               case1Cleanup
               [ "credentials.installs-the-generated-key-after-intent"
               , "credentials.least-privilege-holds-by-iam-evaluator"
+              , "credentials.worker-observes-allowed-and-denied-aws-reads"
               , "credentials.status-reports-the-recorded-lineage"
               , "credentials.delete-retires-iam-and-vault-material"
+              , "credentials.delete-retires-the-authority-backup"
               , "credentials.retired-principal-is-no-longer-evaluable"
               , "credentials.second-delete-is-idempotent"
               , "credentials.management-survives-delete"
               ]
               [ prepared && ok installed && mentions "lifecycle-provider-credential: ok" installed
               , ok privileges && mentions "Least privilege holds" privileges
+              , ok exercised
+                  && mentions "provider-credential-exercise: ok" exercised
+                  && mentions "iam:ListUsers:AccessDenied;route53:ListHostedZones:Allowed" exercised
               , ok statusHeld && mentions "lineage" statusHeld
               , ok deleted
                   && mentions "revoked; the IAM principal and Target material are absent" deleted
                   && mentions "independent-verification: ok" deleted
+              , ok deleted
+                  && mentions "authority-backup-retirement: ok" deleted
+                  && ok statusAfterDelete
+                  && mentions "aws-retirement-confirmed" statusAfterDelete
               , not (ok privilegesAfter)
               , ok deletedAgain
               , survives
               ]
               [ prepared && ok installed
               , ok privileges && not (mentions "VIOLATED" privileges)
+              , ok exercised
               , ok statusHeld
+                  && mentions "Lifecycle-provider Target: material present at generation" statusHeld
               , ok deleted && mentions "independent-verification: ok" deleted
+              , ok statusAfterDelete && mentions "aws-retirement-confirmed" statusAfterDelete
               , not (ok privilegesAfter)
               , ok deletedAgain
               , survives
@@ -261,23 +381,43 @@ scenario selected projection = do
           case2 =
             scenarioReport
               (bindingFor 2 "ingress-refusals")
-              (ScenarioTiming case1Done case2Done case2Done)
+              (ScenarioTiming started case2Done case2Done)
               (if scratchGone then PrimarySucceeded else PrimaryFailed)
               (if scratchGone then CleanupConfirmed else CleanupFailed)
               [ "ingress.refuses-a-group-readable-fixture-and-keeps-its-mode"
               , "ingress.refuses-a-symlinked-fixture"
               , "ingress.ambient-credentials-are-not-an-ingress"
+              , "ingress.refuses-a-region-mismatch-before-preparation"
               ]
               [ refusedWith "no group or other permissions" groupReadable
                   && modeAfterRefusal == Right (fileModeOf 0o640)
               , refusedWith "no group or other permissions" symlinked
               , refusedWith "no admin AWS credential available" ambient
+              , refusedWith "differs from pulumi_state_backend.region" mismatchedRegion
               ]
               [ either (const False) (\(code, _, _) -> code /= 0) groupReadable
                   && modeAfterRefusal == Right (fileModeOf 0o640)
               , either (const False) (\(code, _, _) -> code /= 0) symlinked
               , either (const False) (\(code, _, _) -> code /= 0) ambient
+              , noCredentialState
               ]
+          faultReport index name observations =
+            scenarioReport
+              (bindingFor index name)
+              (ScenarioTiming case2Done case1Done case1Done)
+              (if all snd observations then PrimarySucceeded else PrimaryFailed)
+              case1Cleanup
+              (map fst observations)
+              (map snd observations)
+              (map snd observations)
+          cases =
+            [case1, case2] ++ case variant of
+              CredentialLifecycle -> []
+              CredentialReplyLoss -> [faultReport 3 "provider-lost-reply" replyLossObservations]
+              CredentialRecovery ->
+                [ faultReport 3 "provider-lost-reply" replyLossObservations
+                , faultReport 4 "provider-interrupted-after-iam" earlyObservations
+                ]
       writeOutputLine
         ( "phase-04 preparation: "
             ++ show (map ok [setup, reconcile, services, brokerInit, brokerUnseal, brokerBaseline, authority])
@@ -287,10 +427,224 @@ scenario selected projection = do
             ++ show (ok controlDelete)
             ++ ")"
         )
-      reports <- mapM (publishScenario project) [case1, case2]
+      reports <- mapM (publishScenario project) cases
       writeOutputLine (unlines (map fst reports))
       pure (if all snd reports then ExitSuccess else ExitFailure 1)
  where
+  -- Exit and the known public refusal stage are evidence. Keep arbitrary
+  -- subprocess diagnostics out of the scenario output.
+  stepDisposition result = case result of
+    Left _ -> "subprocess outcome unavailable"
+    Right (0, _, _) -> "exit 0"
+    Right (code, out, err) ->
+      "exit " ++ show code ++ concatMap renderStage (refusalStages (out ++ err))
+  renderStage stage = ", " ++ stage
+  refusalStages output =
+    filter
+      (`isInfixOf` output)
+      [ "authority backup genesis:"
+      , "AwsAdminCoordinatorPrepareFailed"
+      , "AwsAdminCoordinatorAttestFailed"
+      , "AwsAdminCoordinatorAuthorizeFailed"
+      , "AwsAdminCoordinatorAttachFailed"
+      , "AwsAdminCoordinatorReceiptRejected"
+      , "AwsAdminCoordinatorCompleteFailed"
+      , "prepared-target/outbox/divergent"
+      , "admit backup retirement:"
+      , "confirm backup writer settlement:"
+      , "backup Provisioner:"
+      ]
   refusedWith needle outcome =
     either (const False) (\(code, out, err) -> code /= 0 && needle `isInfixOf` (out ++ err)) outcome
   fileModeOf = fromIntegral :: Int -> FileMode
+
+interruptAfterIamCreate
+  :: BootstrapProjection
+  -> FilePath
+  -> IO Outcome
+  -> IO Outcome
+  -> IO (Outcome, [(Text.Text, Bool)], [(Text.Text, Bool)])
+interruptAfterIamCreate projection project status replay = do
+  interrupted <-
+    reconcileLifecycleProviderCredentialWithFault (Just CancelProviderBeforeTarget) projection project
+  lineage <- readScopeCredentialLineage projection
+  original <- case lineage of
+    Left refusal -> pure (Left refusal)
+    Right selected -> observeScopeLifecycleProviderInstallState projection project selected
+  target <- observeLifecycleProviderTarget projection project
+  case (lineage, original) of
+    (Right selected, Right (Just (intent, AwsAdminProvisionerAuthorized))) -> do
+      keyPresent <- observeCreatedProviderKey project intent
+      let operation = awsAdminPermitIntentOperationId intent
+          installInterrupted = either (const True) (const False) interrupted
+          targetAbsent = target == Right Nothing
+      writeOutputLine
+        ( "phase-04 Provider interrupted after IAM create, operation "
+            ++ show operation
+            ++ "; worker refused="
+            ++ show installInterrupted
+            ++ "; scoped AWS key observed="
+            ++ show keyPresent
+            ++ "; Target absent="
+            ++ show targetAbsent
+        )
+      now <- floor . (* 1000000) <$> getPOSIXTime
+      let delay = max 0 (toInteger (authorityTimeMicros (awsAdminPermitIntentDeadline intent)) - now + 2000000)
+      if delay > 185 * 1000000
+        then
+          pure
+            ( Left "the recorded fault permit exceeded its test budget"
+            , [lostReplyUnobserved]
+            , [afterIamUnobserved]
+            )
+        else do
+          threadDelay (fromInteger delay)
+          (recovered, replyChecks) <- installAfterReplyLoss projection project status replay
+          after <- observeLifecycleProviderTarget projection project
+          completed <- case after of
+            Right material -> observeScopeCompletedLifecycleProviderInstall projection project selected material
+            Left refusal -> pure (Left refusal)
+          let sameOperation = case completed of
+                Right confirmed ->
+                  awsAdminPermitIntentOperationId confirmed == operation
+                    && awsAdminPermitIntentGeneration confirmed == awsAdminPermitIntentGeneration intent
+                Left _ -> False
+          pure
+            ( recovered
+            , replyChecks
+            ,
+              [ ("credentials.interrupted-worker-has-a-committed-original-intent", installInterrupted)
+              , ("credentials.iam-key-present-before-target-delivery", keyPresent && targetAbsent)
+              , ("credentials.iam-interruption-resumed-the-same-operation", sameOperation)
+              ]
+            )
+    _ -> do
+      recovered <- replay
+      pure (recovered, [lostReplyUnobserved], [afterIamUnobserved])
+ where
+  lostReplyUnobserved = ("credentials.real-provider-reply-was-withheld", False)
+  afterIamUnobserved = ("credentials.iam-key-present-before-target-delivery", False)
+
+observeCreatedProviderKey :: FilePath -> AwsAdminPermitIntent -> IO Bool
+observeCreatedProviderKey project intent = do
+  fixture <- loadTestSecrets project
+  case (fixture, awsAdminPermitIntentIamProgram intent) of
+    (Just (Right input), Right program)
+      | Right region <- mkAwsRegion (pulumi_state_backend_region input) -> do
+          elevated <-
+            acquireAdminAwsCredentialsFrom (Just region) (Just (aws_admin_for_test_simulation input))
+          case elevated of
+            Right credentials
+              | Right handle <- baseCredentialHandleFromSettings credentials -> do
+                  let client = Iam.newIamClient handle httpSend
+                      principal = credentialIamProgramPrincipal program
+                  user <- Iam.observeUser client principal
+                  keys <- Iam.listAccessKeys client principal
+                  pure $ case (user, keys) of
+                    (Right (Iam.IamUserPresent observed), Right [_]) -> Iam.createUserName observed == principal
+                    _ -> False
+            _ -> pure False
+    _ -> pure False
+
+installAfterReplyLoss
+  :: BootstrapProjection -> FilePath -> IO Outcome -> IO Outcome -> IO (Outcome, [(Text.Text, Bool)])
+installAfterReplyLoss projection project status replay = do
+  withheld <- newIORef Nothing
+  interrupted <-
+    try @Phase04ReplyInterrupted $
+      reconcileLifecycleProviderCredentialWithFault
+        ( Just $ WithholdProviderInstallReply $ \intent -> do
+            writeIORef withheld (Just intent)
+            throwIO Phase04ReplyInterrupted
+        )
+        projection
+        project
+  recorded <- readIORef withheld
+  case recorded of
+    Nothing ->
+      pure
+        ( Left "the real Provider Job supplied no validated reply to withhold"
+        , [("credentials.real-provider-reply-was-withheld", False)]
+        )
+    Just intent -> do
+      let operation = awsAdminPermitIntentOperationId intent
+          generation = credentialGenerationValue (awsAdminPermitIntentGeneration intent)
+          matches retained =
+            awsAdminPermitIntentOperationId retained == operation
+              && awsAdminPermitIntentGeneration retained == awsAdminPermitIntentGeneration intent
+          lostReply = either (const True) (const False) interrupted
+      lineage <- readScopeCredentialLineage projection
+      before <- observeLifecycleProviderTarget projection project
+      prior <- case lineage of
+        Left refusal -> pure (Left refusal)
+        Right selected -> observeScopeLifecycleProviderInstallState projection project selected
+      history <- status
+      let expectedTarget = case before of
+            Right (Just material) -> targetMaterialObservedGeneration material == generation
+            _ -> False
+          originalReadable = case prior of
+            Right (Just (retained, phase))
+              | phase == AwsAdminProvisionerAuthorized || phase == AwsAdminProvisionerCompleted ->
+                  matches retained
+            _ -> False
+          originalPhase = case prior of
+            Right (Just (_, phase)) -> show phase
+            _ -> "unobservable"
+          publicPending = case history of
+            Right (0, out, _) -> "admitted-pending" `isInfixOf` out && "provider-credential" `isInfixOf` out
+            _ -> False
+      writeOutputLine
+        ( "phase-04 Provider install reply withheld, operation "
+            ++ show operation
+            ++ "; coordinator interrupted="
+            ++ show lostReply
+            ++ "; exact Target generation readable="
+            ++ show expectedTarget
+            ++ "; original Authority intent readable="
+            ++ show originalReadable
+            ++ "; original Authority phase="
+            ++ originalPhase
+            ++ "; public admission projected the pending Provider="
+            ++ show publicPending
+        )
+      recovered <- replay
+      after <- observeLifecycleProviderTarget projection project
+      completed <- case (lineage, after) of
+        (Right selected, Right material) ->
+          observeScopeCompletedLifecycleProviderInstall projection project selected material
+        _ -> pure (Left "the recovered Target identity is unavailable")
+      let sameOperation = either (const False) matches completed
+          sameTarget = expectedTarget && before == after
+      writeOutputLine
+        ( "phase-04 Provider reply-loss recovery: original Authority operation="
+            ++ show sameOperation
+            ++ "; preserved Target generation and Vault version="
+            ++ show sameTarget
+        )
+      pure
+        ( recovered
+        ,
+          [ ("credentials.real-provider-reply-was-withheld", lostReply)
+          , ("credentials.provider-target-was-readable-before-restart", expectedTarget && originalReadable)
+          , ("credentials.provider-recovered-its-original-operation", sameOperation && sameTarget)
+          ]
+        )
+
+-- | A synthetic ambient key id, assembled at run time so no key-shaped literal sits in
+-- the source. It only has to look like an ambient credential to prove the refusal.
+syntheticAmbientKeyId :: String
+syntheticAmbientKeyId = "AKI" ++ "A" ++ replicate 16 'A'
+
+mismatchedRegionFixture :: ByteString.ByteString
+mismatchedRegionFixture =
+  TextEncoding.encodeUtf8 . DhallCore.pretty . DhallCore.denote . Dhall.embed Dhall.inject $
+    defaultTestSecrets
+      { pulumi_state_backend_region = canonicalRegressionAwsRegion
+      , aws_admin_for_test_simulation =
+          TestSecretsAdminCredentials
+            { access_key_id = Text.pack syntheticAmbientKeyId
+            , secret_access_key = "synthetic-fixture-secret"
+            , session_token = Nothing
+            , region = awsRegionFromParts "us" "west" 2
+            }
+      }

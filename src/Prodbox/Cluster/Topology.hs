@@ -30,6 +30,7 @@ module Prodbox.Cluster.Topology
   , mkMachine
   , mkMachineId
   , mkRke2Topology
+  , mkSingleMachineKindTopology
   , mkSingleMachineRke2Topology
   , renderClusterType
   , renderTopologyError
@@ -231,6 +232,13 @@ mkMachine mid substrate worker
 mkRke2Topology :: NonEmpty Machine -> ClusterTopology
 mkRke2Topology nonEmptyMachines =
   Rke2 Rke2Topology {machines = NonEmpty.toList nonEmptyMachines}
+
+-- | The retained local kind topology has one node on the selected machine.
+mkSingleMachineKindTopology :: Text -> Either TopologyError ClusterTopology
+mkSingleMachineKindTopology rawMachineId = do
+  identifier <- mkMachineId rawMachineId
+  configuredMachine <- mkMachine identifier LinuxCpu defaultComputeWorker
+  pure (Kind KindTopology {machine = configuredMachine, node_count = 1})
 
 -- | Build the single-machine home topology authored by @config setup@. The
 -- machine identity crosses the same smart constructors as a decoded topology;

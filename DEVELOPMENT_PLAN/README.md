@@ -17,9 +17,9 @@ Read [AGENTS.md](../AGENTS.md), the [Development Plan Standards](development_pla
 | 1 | [CLI contexts, kind and evidence](phase_01_cli_contexts_kind_and_evidence.md) | Complete | All eight acceptance cases, 27 targeted mutation kills, three calibrations and the current canonical gate passed. Earlier exact test leftovers were retired and independently verified. |
 | 2 | [Vault, MinIO and bootstrap](phase_02_vault_minio_and_bootstrap.md) | Complete | Two clean local cycles, Broker and service interruption, M03, affected M01 cases, exact cleanup and the canonical gate passed. [Evidence](evidence/phase_02_closure_2026_11_25.md) |
 | 3 | [Authority and local lifecycle](phase_03_authority_and_local_lifecycle.md) | Complete | All six acceptance cases, M04a to M04d and M05, exact cleanup and the canonical gate passed; L08, L09 and the five inherited removals this phase can close are removed, and nine inherited rows moved to the phases that deliver their replacements. [Evidence](evidence/phase_03_closure_2026_11_26.md) |
-| 4 | [Ephemeral credentials](phase_04_ephemeral_credentials.md) | Active — Next | Observed live on kind scopes (2026-12-02, see the phase file's dated notes): the public `admin aws credentials` verbs (reconcile, status, revoke, `privileges` least-privilege observer), a real STS/IAM Lifecycle-provider create, read-back, revoke and independent absence check through the attested Provisioner, three clean complete cycles, an interrupted-genesis resume after the permit deadline (stale Job retired, completed operation recovered), the worker Job's declared and measured resource use under the management stack at rest, and the split Job-process scan (elevated key absent from the worker's environment and argv, present only in its memory while it runs). an interrupted Lifecycle-provider worker that outlived its killed caller, applied IAM and the Vault delivery on its own, and was recovered by the resume as one recorded operation (applied-but-reply-lost, resumed after the deadline). Open: A04-03 a direct Vault read at the interruption and a reply dropped in transit rather than killed with its reader, A04-04 node-level files, the Vault Target check and token expiry, A04-01 a real denied call made with the generated key (needs a product path that uses the Target secret; the policy-evaluator observation exists), A04-05 a worker killed mid-effect by a real limit (the unfunded-namespace refusal and its recovery are observed live), the remaining part of L10 (C093 `test integration aws-iam`, kept until `test run aws-iam` replaces its harness behaviour; the `aws setup`/`aws teardown` ingress is removed, gate exit 0, M06a–c killed on the Provisioner/Authority sources) and the ordinary-delete decommission (a later phase). Live runs are disk-limited until the operator frees space (see the phase file). No task is checked. |
-| 5 | [First complete AWS lifecycle](phase_05_first_complete_aws_lifecycle.md) | Planned | Phase 4 complete; cheap real resource create/recover/delete/read-back. |
-| 6 | [Local platform and applications](phase_06_local_platform_and_applications.md) | Active | Prerequisite relaxed from Phase 5 to Phase 3 (2026-11-27; see its ordering note): runs while Phase 4 is blocked on external AWS inputs. Local services, registry, storage and application behavior on kind. Phases 4 and 5 stay ahead in the queue and resume when their inputs exist. |
+| 4 | [Ephemeral credentials](phase_04_ephemeral_credentials.md) | Complete | All five real acceptance cases, four M06 variants, the affected Authority-fence mutation, exact cleanup and the canonical gate passed. [Evidence](evidence/phase_04_closure_2026_12_06.md). |
+| 5 | [First complete AWS lifecycle](phase_05_first_complete_aws_lifecycle.md) | Complete | Both fresh AWS cycles, exact cleanup, all required mutations, owned removals and the canonical gate passed. [Evidence](evidence/phase_05_validation_2026_12_07.md). |
+| 6 | [Local platform and applications](phase_06_local_platform_and_applications.md) | Active — Next | Registry recreation, Gateway ownership, fixed replicas, and scoped websocket and Redis retirement verified. The cold replay hit BookKeeper's storage threshold. Its original operation later settled with the full catalog and authenticated API, websocket and VS Code journeys, followed by exact cleanup. A fresh retained-data replay needs additional disk headroom. Separate LAN-client, combined worker and pending-cloud protection evidence and the remaining removals are open. |
 | 7 | [Public edge, email and users](phase_07_public_edge_email_and_users.md) | Planned | Phase 6 complete plus real domain/ACME/SES prerequisites. |
 | 8 | [EKS and substrate parity](phase_08_eks_and_substrate_parity.md) | Planned | Phase 7 complete plus EKS budget/quotas; full AWS ownership and deletion. |
 | 9 | [HA, federation and recovery](phase_09_ha_federation_and_recovery.md) | Planned | Phase 8 complete; real fault schedules and supported failure-domain evidence. |
@@ -29,20 +29,21 @@ Read [AGENTS.md](../AGENTS.md), the [Development Plan Standards](development_pla
 
 The accepted target uses retained local kind with Vault, MinIO, the existing management roles and application services. Ordinary target `delete` removes all deployment-owned AWS resources and updates retained local state; it does not remove its own management cluster. Production/test roots and credentials are isolated. [Product architecture](../documents/engineering/product_architecture.md) owns these decisions.
 
-The documentation adoption itself did not implement the target. Subsequent
-Phase 0 through Phase 2 work has changed code and tests, but the current binary
-still exposes legacy commands and lifecycle behavior alongside incomplete new
-work. Use its actual help for live operations until each replacement slice is
-delivered. Historical test totals and the recent manual AWS cleanup are not
-qualification of the target.
+Phases 0 through 5 delivered their validated public slices. The current binary
+exposes scoped credentials, quota inspection and the owned S3 lifecycle.
+Use its own help for command availability and each phase's evidence for the
+scope it has qualified.
 
 Phase 0 closed only after the checker migration, adverse fixtures, isolated
 mutation campaign, owned removals, and post-removal canonical gate. Phase 1
 closed after clean kind runs, its mutation campaign and exact cleanup.
 Phase 2 closed after two clean bootstrap and recovery cycles, its mutation
 campaign and exact cleanup. Phase 3 closed after its six real acceptance cases,
-its mutation campaign, exact cleanup and the canonical gate. Phase 4 is next
-and waits on external inputs.
+its mutation campaign, exact cleanup and the canonical gate. Phase 4 closed
+after the live AWS and Vault credential lifecycle, exact cleanup, isolated
+mutations and the canonical gate. Phase 5 closed after the two independently
+verified S3 recovery and deletion cycles, targeted mutations and the canonical
+gate. Phase 6 is next.
 Historical snapshot availability limits remain recorded in the Phase 0 evidence.
 
 ## Implementation inputs

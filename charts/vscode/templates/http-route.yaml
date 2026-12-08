@@ -18,8 +18,13 @@ spec:
   parentRefs:
     - name: {{ .Values.gateway.name | quote }}
       sectionName: {{ .Values.gateway.listenerName | quote }}
+      {{- if .Values.local.enabled }}
+      namespace: {{ required "local VS Code requires a Gateway namespace" .Values.gateway.namespace | quote }}
+      {{- end }}
+  {{- if not .Values.local.enabled }}
   hostnames:
     - {{ .Values.gateway.host | quote }}
+  {{- end }}
   rules:
     - matches:
         - path:
@@ -45,6 +50,9 @@ spec:
       backendRefs:
         - name: {{ .Values.oidc.providerBackend.serviceName | quote }}
           port: {{ .Values.oidc.providerBackend.servicePort }}
+          {{- if .Values.local.enabled }}
+          namespace: {{ required "local VS Code requires a Keycloak namespace" .Values.oidc.providerBackend.namespace | quote }}
+          {{- end }}
       issuer: {{ .Values.oidc.issuer | quote }}
       authorizationEndpoint: {{ .Values.oidc.authorizationEndpoint | quote }}
       tokenEndpoint: {{ .Values.oidc.tokenEndpoint | quote }}
@@ -53,3 +61,20 @@ spec:
       name: {{ printf "%s-client" .Values.oidc.securityPolicyName | quote }}
     redirectURL: {{ .Values.oidc.redirectURL | quote }}
     logoutPath: {{ .Values.oidc.logoutPath | quote }}
+{{- if .Values.local.enabled }}
+---
+apiVersion: gateway.networking.k8s.io/v1beta1
+kind: ReferenceGrant
+metadata:
+  name: vscode-keycloak-oidc
+  namespace: {{ .Values.oidc.providerBackend.namespace | quote }}
+spec:
+  from:
+    - group: gateway.envoyproxy.io
+      kind: SecurityPolicy
+      namespace: {{ .Release.Namespace | quote }}
+  to:
+    - group: ""
+      kind: Service
+      name: {{ .Values.oidc.providerBackend.serviceName | quote }}
+{{- end }}

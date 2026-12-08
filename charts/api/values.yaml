@@ -10,8 +10,12 @@ podAntiAffinity:
 podAnnotations: {}
 
 image:
+  reference: ""
   repository: 127.0.0.1:30080/prodbox/prodbox-runtime
   tag: latest
+
+local:
+  enabled: false
 
 gateway:
   name: public-edge

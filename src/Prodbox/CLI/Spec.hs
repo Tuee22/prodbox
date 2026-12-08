@@ -39,6 +39,7 @@ import Options.Applicative
   , switch
   , value
   )
+import Options.Applicative qualified as Options
 import Options.Applicative.Types (Parser (BindP))
 import Prodbox.Bootstrap.Broker.KubernetesAttestation
   ( parseSecretWorkerOperation
@@ -78,8 +79,8 @@ import Prodbox.CLI.Command
   , OperationCommand (..)
   , PerRunPruneTarget (..)
   , PlanOptions (..)
-  , PolicyTier (..)
   , Rke2DeleteFlags (..)
+  , ScopedAwsQuotaCommand (..)
   , ServicesCommand (..)
   , TestCommand (..)
   , TestScope (..)
@@ -132,6 +133,7 @@ import Prodbox.Lifecycle.AdminAction.Runner
 import Prodbox.Lifecycle.Authority.AdminAction
   ( AdminAction (..)
   )
+import Prodbox.Lifecycle.Authority.LocalPlatformOperation (LocalRemovalTarget (..))
 import Prodbox.Lifecycle.AwsRemedy (AwsStackTarget (..))
 import Prodbox.Lifecycle.CredentialProvisioner.AwsAdminWorker
   ( AwsAdminWorkerMode (..)
@@ -149,6 +151,7 @@ import Prodbox.Lifecycle.ProviderWorker.ProviderWork
   ( ProviderNetworkPurgeMode (..)
   , mkProviderNetworkPurgeApplyMode
   )
+import Prodbox.Lifecycle.StorageCanary qualified as Canary
 import Prodbox.Lifecycle.TargetCommitIntent (TargetValueDigest, mkTargetValueDigest)
 import Prodbox.Runtime.Role
   ( RuntimeRole (..)
@@ -228,6 +231,7 @@ commandRegistry =
         , commandsLeaf
         , controlGroup
         , ordinaryDeleteLeaf
+        , localPlatformReconcileLeaf
         , lifecycleStatusLeaf
         , lifecyclePlanGroup
         , operationsGroup
@@ -242,6 +246,7 @@ commandRegistry =
         , internalKindFamilyControllerLeaf
         , internalRpcBirthControllerLeaf
         , nukeLeaf
+        , servicesGroup []
         , testGroupSpec
         , usersGroup
         , vaultGroup
@@ -312,6 +317,15 @@ parserForPath path =
     ["status"] -> Just (pure RunLifecycleStatus)
     ["plan", "delete"] -> Just (pure RunPlanDelete)
     ["plan", "reconcile"] -> Just (pure RunPlanReconcile)
+    ["reconcile"] ->
+      Just
+        ( option
+            (eitherReader parseLocalPlatformTarget)
+            ( long "target"
+                <> metavar "local"
+                <> help "Reconcile applications on the selected local kind deployment"
+            )
+        )
     ["operations", "list"] -> Just (pure (RunOperations ListOperations))
     ["operations", "show"] -> Just (RunOperations . ShowOperation <$> strArgument (metavar "ID"))
     ["operations", "resume"] -> Just (RunOperations . ResumeOperation <$> strArgument (metavar "ID"))
@@ -320,7 +334,49 @@ parserForPath path =
     ["admin", "aws", "credentials", "verify"] -> Just (pure (RunAwsCredentials VerifyAwsCredentials))
     ["admin", "aws", "credentials", "reconcile"] -> Just (pure (RunAwsCredentials ReconcileAwsCredentials))
     ["admin", "aws", "credentials", "revoke"] -> Just (pure (RunAwsCredentials RevokeAwsCredentials))
-    ["admin", "aws", "credentials", "privileges"] -> Just (pure (RunAwsCredentials PrivilegesAwsCredentials))
+    ["admin", "aws", "credentials", "policy"] ->
+      Just (pure (RunAwsCredentials InspectAwsCredentialPolicy))
+    ["admin", "aws", "quotas", "check"] -> Just (pure (RunScopedAwsQuota CheckScopedAwsQuota))
+    ["admin", "aws", "quotas", "status"] -> Just (pure (RunScopedAwsQuota ObserveScopedAwsQuotaRequests))
+    ["admin", "aws", "quotas", "request"] ->
+      Just
+        ( RunScopedAwsQuota . RequestScopedAwsQuota
+            <$> option
+              (eitherReader parseStorageQuota)
+              (long "desired" <> metavar "BUCKETS" <> value 1 <> help "Required quota for the selected S3 workload")
+        )
+    ["admin", "aws", "credentials", "privileges"] ->
+      Just
+        ( RunAwsCredentials
+            <$> Options.flag
+              PrivilegesAwsCredentials
+              ExerciseAwsCredentials
+              ( long "exercise"
+                  <> help "Exercise the generated credential through the selected Authority and Provider Worker"
+              )
+        )
+    ["admin", "aws", "stack", "storage-canary", "status"] -> Just (pure (RunStorageCanary Canary.CanaryStatus))
+    ["admin", "aws", "stack", "storage-canary", "reconcile"] -> Just (pure (RunStorageCanary Canary.CanaryReconcile))
+    ["admin", "aws", "stack", "storage-canary", "delete"] ->
+      Just
+        ( RunStorageCanary Canary.CanaryDelete
+            <$ flag' () (long "yes" <> help "Confirm storage-canary deletion")
+        )
+    ["admin", "aws", "recovery", "plan", "storage-canary"] -> Just (pure RunStorageCanaryRecoveryPlan)
+    ["admin", "aws", "recovery", "apply", "storage-canary"] ->
+      Just
+        ( RunStorageCanaryRecoveryApply
+            <$> option
+              (sha256OptionReader "--plan-digest")
+              ( long "plan-digest"
+                  <> metavar "SHA256"
+                  <> help "Digest from the current storage-canary recovery plan"
+              )
+            <* flag' () (long "yes" <> help "Confirm resuming the recorded operation")
+        )
+    ["services", action]
+      | action `elem` ["list", "status", "logs"] ->
+          parserForPath ["admin", "services", action]
     ["admin", "services", "list"] -> Just (pure (RunServices ListServices))
     ["admin", "services", "status"] -> Just (pure (RunServices ObserveServices))
     ["admin", "services", "logs"] ->
@@ -329,6 +385,21 @@ parserForPath path =
             <$> ( ServicesLogs
                     <$> strArgument (metavar "COMPONENT")
                     <*> option auto (long "tail" <> metavar "INTEGER" <> value 50 <> help "Lines per container (1 to 1000)")
+                )
+        )
+    ["admin", "services", "reconcile"] -> Just (pure RunLocalPlatformReconcile)
+    ["admin", "services", "delete"] ->
+      Just
+        ( RunServices
+            <$> Options.argument (eitherReader deleteServiceComponent) (metavar "COMPONENT")
+            <* flag' () (long "yes" <> help "Confirm removal from the selected specification")
+        )
+    ["admin", "services", "restart"] ->
+      Just
+        ( RunServices . RestartSelectedRegistry
+            <$> ( Options.argument (eitherReader restartServiceComponent) (metavar "COMPONENT")
+                    *> optional
+                      (strOption (long "operation-id" <> metavar "ID" <> help "Resume an exact retained Registry restart"))
                 )
         )
     ["admin", "vault", "pki", "status"] -> Just (pure (RunScopedVaultPki ObserveVaultPki))
@@ -386,17 +457,6 @@ parserForPath path =
       Just (RunInternalKindController <$> many (strArgument (metavar "ENVELOPE")))
     ["admin-action", "run"] ->
       Just (RunNative . NativeAdminAction <$> adminActionRunParser)
-    ["aws", "policy"] ->
-      Just $
-        fmap
-          (RunNative . NativeAws . AwsPolicy)
-          (tierOptionParser PolicyCore "Operational IAM policy tier to render")
-    ["aws", "quotas", "check"] -> Just (pure (RunNative (NativeAws AwsCheckQuotas)))
-    ["aws", "quotas", "request"] ->
-      Just $
-        fmap
-          (RunNative . NativeAws . AwsRequestQuotas)
-          (tierOptionParser PolicyFull "Quota target tier to request")
     ["aws", "ebs", "reap-test"] ->
       Just $
         fmap
@@ -477,6 +537,12 @@ parserForPath path =
           <*> yesSwitchParser "Skip confirmation prompt"
           <*> planOptionsParser
     ["dev", "check"] -> Just (pure (RunNative NativeDevCheck))
+    ["dev", "config", "gateway"] ->
+      Just $
+        RunDevGatewayConfig
+          <$> strArgument (metavar "OUTPUT_PATH")
+          <*> optional
+            (strOption (long "node-id" <> metavar "NODE_ID" <> help "Node ID in the selected local topology"))
     ["commands"] ->
       Just $
         commandsTreeParser
@@ -484,10 +550,17 @@ parserForPath path =
           <|> pure (ShowCommands CommandsPlain)
     ["config", "setup"] ->
       Just $
-        ( \options fresh -> RunNative (NativeConfig (if fresh then ConfigSetupFreshTest options else ConfigSetup options))
+        ( \options fresh registryPort ->
+            RunNative
+              (NativeConfig ((if fresh then ConfigSetupFreshTest else ConfigSetup) options registryPort))
         )
           <$> configSetupPlanOptionsParser
           <*> switch (long "fresh-test" <> help "Enroll only a new test root; requires --config")
+          <*> optional
+            ( option
+                (eitherReader parseRegistryHostPort)
+                (long "registry-host-port" <> metavar "PORT" <> help registryHostPortHelp)
+            )
     ["config", "show"] ->
       Just (pure (RunNative (NativeConfig ConfigShow)))
     ["config", "validate"] -> Just (pure (RunNative (NativeConfig ConfigValidate)))
@@ -724,12 +797,10 @@ parserForPath path =
         )
     ["test", "unit"] -> Just (withCoverage TestUnit)
     ["test", "integration", "all"] -> Just (withCoverage (TestIntegration IntegrationAll))
-    ["test", "integration", "aws-iam"] -> Just (withCoverage (TestIntegration IntegrationAwsIam))
     ["test", "integration", "cli"] -> Just (withCoverage (TestIntegration IntegrationCli))
     ["test", "integration", "dns-aws"] -> Just (withCoverage (TestIntegration IntegrationDnsAws))
     ["test", "integration", "aws-eks"] -> Just (withCoverage (TestIntegration IntegrationAwsEks))
     ["test", "integration", "aws-lifecycle"] -> Just (withCoverage (TestIntegration IntegrationAwsLifecycle))
-    ["test", "integration", "aws-lifecycle-canary"] -> Just (withCoverage (TestIntegration IntegrationAwsLifecycleCanary))
     ["test", "integration", "env"] -> Just (withCoverage (TestIntegration IntegrationEnv))
     ["test", "integration", "gateway-daemon"] -> Just (withCoverage (TestIntegration IntegrationGatewayDaemon))
     ["test", "integration", "gateway-pods"] -> Just gatewayPodsTestParser
@@ -737,8 +808,6 @@ parserForPath path =
       Just (withCoverage (TestIntegration IntegrationControlPlaneCounterexample))
     ["test", "integration", "teardown-recovery"] ->
       Just (withCoverage (TestIntegration IntegrationTeardownRecovery))
-    ["test", "integration", "create-interrupted"] ->
-      Just (withCoverage (TestIntegration IntegrationCreateInterrupted))
     ["test", "integration", "certificate-scope"] ->
       Just (withCoverage (TestIntegration IntegrationCertificateScope))
     ["test", "integration", "clean-room-handoff"] ->
@@ -1024,6 +1093,14 @@ configSetupPlanOptionsParser =
           )
       )
 
+registryHostPortHelp :: String
+registryHostPortHelp = "Reserve a separate loopback registry port (1–65535) for the selected --config"
+
+parseRegistryHostPort :: String -> Either String Natural
+parseRegistryHostPort raw = case reads raw of
+  [(port, "")] | port >= 1 && port <= 65535 -> Right port
+  _ -> Left "--registry-host-port must be an integer between 1 and 65535"
+
 adminActionRunParser :: Parser AdminActionCommand
 adminActionRunParser =
   AdminActionRun
@@ -1240,7 +1317,11 @@ awsAdminWorkerModeReader = eitherReader readAwsAdminWorkerMode
     "normal" -> Right AwsAdminNormalMode
     "genesis-backup" -> Right AwsAdminGenesisBackupMode
     "backup-repair" -> Right AwsAdminBackupRepairMode
-    _ -> Left "--mode must be exactly one of: normal, genesis-backup, backup-repair"
+    "backup-retirement" -> Right AwsAdminBackupRetirementMode
+    "phase-04-interrupt-before-target" -> Right AwsAdminInterruptBeforeTargetTestMode
+    _ ->
+      Left
+        "--mode must be exactly one of: normal, genesis-backup, backup-repair, backup-retirement, phase-04-interrupt-before-target"
 
 authorityScopeReader :: ReadM Text.Text
 authorityScopeReader = eitherReader readAuthorityScope
@@ -1257,11 +1338,19 @@ lifecycleAuthorityEndpointReader = eitherReader readLifecycleAuthorityEndpoint
     Right endpoint -> Right (controlPlaneEndpointText endpoint)
 
 validatedRequestDigestReader :: ReadM Text.Text
-validatedRequestDigestReader = eitherReader readValidatedRequestDigest
+validatedRequestDigestReader = sha256OptionReader "--request-digest"
+
+sha256OptionReader :: String -> ReadM Text.Text
+sha256OptionReader optionName = eitherReader readValidatedDigest
  where
-  readValidatedRequestDigest raw = case mkTargetValueDigest (Text.pack raw) of
-    Left _ -> Left "--request-digest must be a valid lowercase SHA-256 digest"
+  readValidatedDigest raw = case mkTargetValueDigest (Text.pack raw) of
+    Left _ -> Left (optionName ++ " must be a valid lowercase SHA-256 digest")
     Right _ -> Right (Text.pack raw)
+
+parseStorageQuota :: String -> Either String Natural
+parseStorageQuota raw = case reads raw of
+  [(desired, "")] | desired >= 1 && desired <= 1000000 -> Right desired
+  _ -> Left "--desired must be an integer between 1 and 1000000 buckets"
 
 positiveNaturalReader :: ReadM Natural
 positiveNaturalReader = eitherReader readPositiveNatural
@@ -1610,28 +1699,11 @@ defaultNamespaces namespaces =
     [] -> defaultInfrastructureNamespaces
     _ -> namespaces
 
-tierOptionParser :: PolicyTier -> String -> Parser PolicyTier
-tierOptionParser defaultTier helpText =
-  option
-    (eitherReader parseTier)
-    ( long "tier"
-        <> value defaultTier
-        <> metavar "TIER"
-        <> help helpText
-    )
-
 parseAuditStack :: String -> Either String AwsAuditStack
 parseAuditStack raw = case raw of
   "eks" -> Right AwsAuditEks
   "test" -> Right AwsAuditTest
   _ -> Left "--stack must be one of: eks, test"
-
-parseTier :: String -> Either String PolicyTier
-parseTier rawTier =
-  case rawTier of
-    "core" -> Right PolicyCore
-    "full" -> Right PolicyFull
-    _ -> Left "--tier must be one of: core, full"
 
 manyStringsOption :: String -> Char -> String -> Parser [String]
 manyStringsOption longName shortName helpText =
@@ -1903,6 +1975,7 @@ configGroup =
             Nothing
             Nothing
             "Enroll only a new test root; requires --config"
+        , optionalOption "registry-host-port" Nothing "PORT" registryHostPortHelp
         ]
         [example ["config", "setup"] "Create or refresh the config interactively."]
     , leaf
@@ -1987,34 +2060,9 @@ awsGroup :: CommandSpec
 awsGroup =
   group
     "aws"
-    "AWS IAM and quota management"
+    "Legacy AWS stack maintenance"
     "Operational AWS administration commands."
     [ leaf
-        "policy"
-        "Render IAM policy JSON"
-        "Render the doctrine-owned IAM policy document."
-        [optionalOption "tier" Nothing "TIER" "Operational IAM policy tier to render"]
-        [example ["aws", "policy", "--tier", "full"] "Render the full IAM policy document."]
-    , group
-        "quotas"
-        "Inspect or request AWS quotas"
-        "Inspect supported AWS quotas and request quota increases."
-        [ leaf
-            "check"
-            "Inspect supported AWS quotas"
-            "Inspect supported AWS quotas."
-            []
-            [example ["aws", "quotas", "check"] "Inspect AWS quotas."]
-        , leaf
-            "request"
-            "Request supported AWS quotas"
-            "Request supported AWS quota increases."
-            [optionalOption "tier" Nothing "TIER" "Quota target tier to request"]
-            [example ["aws", "quotas", "request", "--tier", "core"] "Request core-tier quota increases."]
-        ]
-        []
-        [example ["aws", "quotas", "check"] "Inspect AWS quotas."]
-    , leaf
         "audit"
         "Inventory a stack's field in the provider"
         "Ask the Provider, through the Lifecycle Authority, to take a read-only inventory of one stack's declared field in AWS: the stack's own resources, everything inside its VPC, the registered IAM names and the per-run volumes the cluster owns, with the retained state bucket as the positive control. The verdict is Clean, Residue or Unobservable and exits 0, 4 or 5; an unanswered query and a positive control that does not appear both exit 5. Raw identifiers go to standard output and nowhere durable. `--emit-readonly-script` prints the same reads as read-only AWS CLI commands for use when the Authority is unreachable and mutates nothing."
@@ -2044,7 +2092,7 @@ awsGroup =
     , awsStackGroup
     ]
     []
-    [example ["aws", "policy"] "Inspect the IAM policy without mutating AWS."]
+    [example ["aws", "audit"] "Inventory the supported legacy AWS stacks."]
 
 hostGroup :: CommandSpec
 hostGroup =
@@ -2222,7 +2270,7 @@ credentialProvisionerGroup =
             "mode"
             Nothing
             "MODE"
-            "Required for AWS-admin: normal, genesis-backup, or backup-repair"
+            "Required for AWS-admin: normal, genesis-backup, backup-repair, or backup-retirement"
         , optionalOption
             "operation-id"
             Nothing
@@ -3079,7 +3127,7 @@ testGroupSpec =
     , leaf
         "run"
         "Run a named test suite"
-        "Run the local unit, env or CLI suites without a deployment configuration, or a topology-declared suite using .test-data isolation. The CLI suite refuses hosts with an existing RKE2 installation."
+        "Run a locally registered suite or a topology-declared suite. The AWS storage-canary and Phase 6 local application suites require explicit .test-data configuration. The CLI suite refuses hosts with an existing RKE2 installation."
         ( coverageOptions
             ++ [ flagOption
                    "runtime-socket"
@@ -3088,7 +3136,15 @@ testGroupSpec =
                    "Select a Docker Unix socket for a fresh Phase 1 run"
                ]
         )
-        [example ["test", "run", "unit"] "Run the unit suites without a deployment topology."]
+        [ example ["test", "run", "unit"] "Run the unit suites without a deployment topology."
+        , example ["test", "run", "create-interrupted"] "Replay the frozen interrupted-create counterexample."
+        , example
+            ["--config", ".test-data/RUN/prodbox.dhall", "test", "run", "aws-lifecycle-canary"]
+            "Run the Phase 5 acceptance cases against the selected disposable deployment."
+        , example
+            ["--config", ".test-data/RUN/config/prodbox.dhall", "test", "run", "phase-06"]
+            "Exercise the local application catalog, authenticated edge and retained stores in a fresh test deployment. Supply its Vault operator password at the prompt or on standard input."
+        ]
     , leaf
         "all"
         "Run the full test suite"
@@ -3113,7 +3169,6 @@ testGroupSpec =
         "Run named integration suites."
         [ integrationLeaf "all" "Run all integration suites"
         , integrationLeaf "cli" "Run CLI integration tests"
-        , integrationLeaf "aws-iam" "Run AWS IAM integration tests"
         , integrationLeaf "dns-aws" "Run Route 53 integration tests"
         , integrationLeaf "aws-eks" "Run EKS integration tests"
         , integrationLeaf "env" "Run environment integration tests"
@@ -3137,9 +3192,6 @@ testGroupSpec =
             ]
         , integrationLeaf "control-plane-counterexample" "Run the frozen control-plane counterexample"
         , integrationLeaf "teardown-recovery" "Run the frozen exact-keyed teardown recovery counterexample"
-        , integrationLeaf
-            "create-interrupted"
-            "Run the frozen interrupted registered-stack create counterexample"
         , integrationLeaf "certificate-scope" "Verify live TLS serving and the exact presented SAN scope"
         , integrationLeaf
             "clean-room-handoff"
@@ -3154,9 +3206,6 @@ testGroupSpec =
             "aws-lifecycle-receipt"
             "Report whether the AWS lifecycle drill ledger meets every scoped claim criterion"
         , integrationLeaf "aws-lifecycle" "Exercise audit-bracketed AWS stack create and destroy cycles"
-        , integrationLeaf
-            "aws-lifecycle-canary"
-            "Exercise planted test-VPC network dependencies and exact cleanup"
         , integrationLeaf "ha-rke2-aws" "Run HA RKE2 AWS integration tests"
         , integrationLeaf "lifecycle" "Run lifecycle integration tests"
         , integrationLeaf "pulumi" "Run Pulumi integration tests"
@@ -3210,19 +3259,36 @@ ordinaryDeleteLeaf =
         ++ "that never admitted a cloud capability answers `Nothing to delete` without "
         ++ "cloud credentials, Vault initialization or any change, and a second run answers "
         ++ "the same; an unresolved or unreadable journal is refused. The kind environment, "
-        ++ "local services, trust and journal are always retained. For a test identity that "
-        ++ "admitted a capability, this retires the generated Lifecycle-provider credential "
-        ++ "through the attested Credential Provisioner (its IAM principal, keys, policy and "
-        ++ "role, then its Vault Target generation), asks AWS directly with the elevated "
-        ++ "verifier whether any of it remains, and fails if it does. Retained-custody "
-        ++ "credentials such as the Authority backup store retire only through decommission, "
-        ++ "which this command does not perform. Other identities are refused rather than "
-        ++ "reported deleted. This command never accepts a cascade option."
+        ++ "local services, trust and journal are retained. For a test deployment that "
+        ++ "admitted AWS capabilities, it retires the owned storage-canary and scoped "
+        ++ "Authority backup data before their IAM and Vault credentials. Independent "
+        ++ "AWS and Vault observations must confirm the exact removal."
     )
-    [flagOption "yes" Nothing Nothing "Confirm the deletion"]
+    [(flagOption "yes" Nothing Nothing "Confirm the deletion") {required = True}]
     [ example
         ["delete", "--yes"]
         "Delete the deployment's cloud-owned resources (none, when never admitted)."
+    ]
+
+parseLocalPlatformTarget :: String -> Either String CommandRequest
+parseLocalPlatformTarget "local" = Right RunLocalPlatformReconcile
+parseLocalPlatformTarget _ = Left "The available reconciliation target is local"
+
+localPlatformReconcileLeaf :: CommandSpec
+localPlatformReconcileLeaf =
+  leaf
+    "reconcile"
+    "Reconcile the applications selected for the local deployment"
+    "Requires an explicit selected configuration and a running local Lifecycle Authority. The Authority records the selected application operation before changes and confirms the scoped Kubernetes read-back."
+    [ requiredOption
+        "target"
+        Nothing
+        "local"
+        "Reconcile applications on the selected local kind deployment"
+    ]
+    [ example
+        ["--config", "PATH", "reconcile", "--target", "local"]
+        "Reconcile the applications in the selected deployment's configuration."
     ]
 
 lifecycleStatusLeaf :: CommandSpec
@@ -3265,6 +3331,79 @@ vaultConfirmationParser =
               (long "operation-id" <> metavar "ID" <> help "Stable operation ID for this action and its retries")
         )
 
+deleteServiceComponent :: String -> Either String ServicesCommand
+deleteServiceComponent "redis" = Right (DeleteSelectedComponent RemoveLocalRedis)
+deleteServiceComponent "websocket" = Right (DeleteSelectedComponent RemoveLocalWebsocket)
+deleteServiceComponent _ = Left "Supported local component removals are redis and websocket"
+
+restartServiceComponent :: String -> Either String ()
+restartServiceComponent "registry" = Right ()
+restartServiceComponent _ = Left "The supported local restart component is registry"
+
+servicesGroup :: [String] -> CommandSpec
+servicesGroup parents =
+  group
+    "services"
+    "Inspect platform components"
+    "Read the component catalog, deployment status and workload logs."
+    ( [ leaf
+          "list"
+          "List the platform component catalog"
+          "Print the component names, namespaces and image inputs defined by this build."
+          []
+          [example (serviceCommand ["list"]) "Show the available components and pinned images."]
+      , leaf
+          "status"
+          "Observe the platform components of the selected deployment"
+          "Observe each component with the selected deployment's cluster credential and report its readiness and desired selection."
+          []
+          [example (serviceCommand ["status"]) "Show platform component status for the selected deployment."]
+      , leafWithArgs
+          "logs"
+          "Show recent logs of one platform component"
+          "Read recent container logs for one component in the selected deployment."
+          [argument "component" "COMPONENT" "A name from `prodbox services list`."]
+          [optionalOption "tail" Nothing "INTEGER" "Lines per container, 1 to 1000 (default 50)"]
+          [example (serviceCommand ["logs", "redis", "--tail", "20"]) "Show recent Redis logs."]
+      ]
+        ++ if parents == ["admin"] then maintenanceCommands else []
+    )
+    []
+    []
+ where
+  serviceCommand suffix = parents ++ ("services" : suffix)
+  maintenanceCommands =
+    [ leaf
+        "reconcile"
+        "Reconcile the selected local application specification"
+        "Requires an explicit selected configuration. Uses the same Authority operation and local reconciliation as prodbox reconcile --target local."
+        []
+        [example (serviceCommand ["reconcile"]) "Reconcile the selected local deployment."]
+    , leafWithArgs
+        "delete"
+        "Remove a component from the selected local specification"
+        "Requires an explicit selected configuration and confirmation. The retained Authority records the request before publication and confirms that the selected component's bound workloads are absent."
+        [argument "component" "COMPONENT" "Component name (redis or websocket)."]
+        [ (flagOption "yes" Nothing Nothing "Confirm removal from the selected specification")
+            { required = True
+            }
+        ]
+        [ example
+            (serviceCommand ["delete", "redis", "--yes"])
+            "Remove Redis from the selected local deployment."
+        , example
+            (serviceCommand ["delete", "websocket", "--yes"])
+            "Remove websocket and its bound ingress resources."
+        ]
+    , leafWithArgs
+        "restart"
+        "Restart the selected local Registry"
+        "Requires an explicit selected configuration. The Authority records the original pod identity and confirms its replacement under the same Registry Deployment and Service."
+        [argument "component" "COMPONENT" "Component name (registry)."]
+        [optionalOption "operation-id" Nothing "ID" "Resume or inspect the retained restart."]
+        [example (serviceCommand ["restart", "registry"]) "Restart the selected Registry pod."]
+    ]
+
 adminGroup :: CommandSpec
 adminGroup =
   group
@@ -3274,15 +3413,15 @@ adminGroup =
     [ group
         "aws"
         "AWS maintenance"
-        "Observe the generated AWS operational credential of the selected deployment."
+        "Manage the selected deployment's AWS credentials and owned resources."
         [ group
             "credentials"
             "Generated AWS credential"
-            "The generated operational credential: observe it, prove the elevated credential, create the Lifecycle-provider credential and retire it. Showing its scoped policy and the ordinary-delete retirement of the Authority backup principal are not available yet."
+            "Observe, provision and retire the Lifecycle-provider credential. Verify elevated input through the same protected ingress used for provisioning."
             [ leaf
                 "status"
                 "Observe the AWS credential state"
-                "Read the selected deployment's admission history from its Authority and report whether any AWS credential obligation exists. A deployment that never admitted a cloud capability has none."
+                "Read the selected deployment's admission history from its Authority and report whether any AWS credential obligation exists. A deployment that never admitted a cloud capability has none. When this deployment recorded a generated credential, it also reads the Lifecycle-provider Target through the Authority-authenticated route and reports only the generation and Vault version of the material, or that the Target could not be observed; no value or commitment is ever shown."
                 []
                 [ example
                     ["admin", "aws", "credentials", "status"]
@@ -3309,7 +3448,7 @@ adminGroup =
             , leaf
                 "revoke"
                 "Retire the generated AWS credential"
-                "Test identities only. Revokes the Lifecycle-provider credential this deployment's reconcile installed, through the attested Credential Provisioner, and reads back that its IAM principal, role and Vault Target material are absent. It does not remove the Authority backup principal or its S3 copy; the ordinary delete does."
+                "Test identities only. Revokes the Lifecycle-provider credential this deployment's reconcile installed, through the attested Credential Provisioner, and reads back that its IAM principal, role and Vault Target material are absent. This command retains the Authority backup principal and its S3 copy."
                 []
                 [ example
                     ["admin", "aws", "credentials", "revoke"]
@@ -3318,50 +3457,144 @@ adminGroup =
             , leaf
                 "privileges"
                 "Check the generated credential's least privilege"
-                "Test identities only, after `reconcile`. Takes the elevated credential through the ephemeral ingress and asks IAM's own policy simulator, read-only, whether the generated user may assume only its one provider role and whether that role may do its registered compute, DNS and role work and nothing about users or access keys. The generated secret is never used; nothing is stored and no AWS resource changes. Exits non-zero if any allowed action is refused or a forbidden one is permitted."
-                []
+                "Test identities only, after `reconcile`. By default, asks IAM's policy simulator using the ephemeral elevated credential. With `--exercise`, reconciles the selected scope's Provider Worker and asks Lifecycle Authority to dispatch two fixed AWS reads through it. The Worker uses the generated role session to verify that it can list Route 53 hosted zones and that IAM refuses its request to list users. Both modes fail if a required observation cannot be made."
+                [ flagOption
+                    "exercise"
+                    Nothing
+                    Nothing
+                    "Exercise the generated credential through the selected Authority and Provider Worker"
+                ]
                 [ example
                     ["admin", "aws", "credentials", "privileges"]
                     "Verify the generated credential holds exactly its intended privileges."
+                , example
+                    ["admin", "aws", "credentials", "privileges", "--exercise"]
+                    "Exercise the generated credential through the selected deployment's Provider Worker."
+                ]
+            , leaf
+                "policy"
+                "Inspect the selected Provider policies"
+                "Requires an explicit test deployment with --config. Verify the AWS account, then independently read the exact IAM user policy, role policy and trust for the recorded credential."
+                []
+                [example ["admin", "aws", "credentials", "policy"] "Read the recorded Provider policies in AWS."]
+            ]
+            []
+            []
+        , group
+            "quotas"
+            "Inspect or request the selected S3 account quota"
+            "Use the AWS account verified against the selected deployment's retained Provider install."
+            [ leaf
+                "check"
+                "Inspect the S3 general-purpose bucket quota"
+                "Requires an explicit test deployment. Read the applied or default quota and the request history from the selected AWS account."
+                []
+                [example ["admin", "aws", "quotas", "check"] "Read the selected account's S3 quota."]
+            , leaf
+                "request"
+                "Reconcile the S3 general-purpose bucket quota"
+                "Requires an explicit test deployment. Run the closed, attested request through the retained Authority. An increase is requested only when the observed account quota is below the desired value. The default target is one bucket."
+                [optionalOption "desired" Nothing "BUCKETS" "Required quota for the selected S3 workload"]
+                [ example
+                    ["admin", "aws", "quotas", "request", "--desired", "1"]
+                    "Reconcile the quota required for one bucket."
+                ]
+            , leaf
+                "status"
+                "Read S3 quota request status"
+                "Requires an explicit test deployment. Independently read the provider-authored request history of the delivered quota."
+                []
+                [ example
+                    ["admin", "aws", "quotas", "status"]
+                    "Read current request status for the selected account's S3 quota."
                 ]
             ]
             []
             []
+        , group
+            "stack"
+            "Scoped AWS resources"
+            "Manage cloud families owned by the selected Authority."
+            [ group
+                "storage-canary"
+                "Owned S3 storage canary"
+                "Select a test deployment with --config. Manage its exact S3 bucket, sample versions and delete marker."
+                [ leaf
+                    "status"
+                    "Observe the storage-canary state"
+                    "Read the selected Authority's canary binding and observe its S3 state when the Provider credential is active."
+                    []
+                    [ example ["admin", "aws", "stack", "storage-canary", "status"] "Read the owned storage-canary state."
+                    ]
+                , leaf
+                    "reconcile"
+                    "Reconcile the owned storage canary"
+                    "After scoped credential reconciliation, create or recover the selected bucket and verify versioning, sample contents and the delete marker."
+                    []
+                    [ example
+                        ["admin", "aws", "stack", "storage-canary", "reconcile"]
+                        "Create or resume the selected storage canary."
+                    ]
+                , leaf
+                    "delete"
+                    "Delete the owned storage canary"
+                    "Requires --yes. Retire the selected bucket, its versions, delete markers and unfinished multipart uploads. Keep the cleanup result with the Authority."
+                    [(flagOption "yes" Nothing Nothing "Confirm storage-canary deletion") {required = True}]
+                    [ example
+                        ["admin", "aws", "stack", "storage-canary", "delete", "--yes"]
+                        "Retire the selected storage canary."
+                    ]
+                ]
+                []
+                []
+            ]
+            []
+            []
+        , group
+            "recovery"
+            "Recover a recorded AWS operation"
+            "Review and resume an exact pending operation from the selected Authority."
+            [ group
+                "plan"
+                "Inspect a recovery plan"
+                "Read the pending operation and its confirmation digest."
+                [ leaf
+                    "storage-canary"
+                    "Read the pending storage-canary recovery plan"
+                    "Report the retained scope, operation, action and its confirmation digest."
+                    []
+                    [ example
+                        ["admin", "aws", "recovery", "plan", "storage-canary"]
+                        "Inspect the pending storage-canary operation."
+                    ]
+                ]
+                []
+                []
+            , group
+                "apply"
+                "Resume a confirmed recovery plan"
+                "Recheck the retained plan and resume the same operation."
+                [ leaf
+                    "storage-canary"
+                    "Resume the pending storage-canary operation"
+                    "Requires --yes and the exact digest of the current plan. Re-observes S3 through the selected deployment's Provider Worker."
+                    [ requiredOption "plan-digest" Nothing "SHA256" "Digest from the current storage-canary recovery plan"
+                    , (flagOption "yes" Nothing Nothing "Confirm resuming the recorded operation") {required = True}
+                    ]
+                    [ example
+                        (["admin", "aws", "recovery", "apply", "storage-canary", "--yes", "--plan-digest", replicate 64 'a'])
+                        "Resume the confirmed storage-canary operation."
+                    ]
+                ]
+                []
+                []
+            ]
+            []
+            []
         ]
         []
         []
-    , group
-        "services"
-        "Platform components"
-        "Diagnostics for the local platform components. Desired-state reconcile and delete are not available yet."
-        [ leaf
-            "list"
-            "List the platform component catalog"
-            "Print each component's name, namespace and the pinned public images it runs. Reads only this build's catalog; no deployment, cluster or credential is consulted."
-            []
-            [ example
-                ["admin", "services", "list"]
-                "See which components the platform defines and which images they pin."
-            ]
-        , leaf
-            "status"
-            "Observe the platform components of the selected deployment"
-            "Read each catalog component's namespace and Pods from the selected deployment's own cluster credential and report it as not deployed, as ready or not ready Pods, or as unobservable. Never reads an ambient kubeconfig."
-            []
-            [ example
-                ["admin", "services", "status"]
-                "See which platform components the selected deployment runs."
-            ]
-        , leafWithArgs
-            "logs"
-            "Show recent logs of one platform component"
-            "Print the last lines of every container of every Pod of one catalog component, read from the selected deployment's own cluster credential. An unknown component is refused with the catalog's names; an absent namespace is reported, not shown as empty logs."
-            [argument "component" "COMPONENT" "A component name from `admin services list`."]
-            [optionalOption "tail" Nothing "INTEGER" "Lines per container, 1 to 1000 (default 50)"]
-            [example ["admin", "services", "logs", "redis", "--tail", "20"] "Show Redis's recent log lines."]
-        ]
-        []
-        []
+    , servicesGroup ["admin"]
     , group
         "vault"
         "Vault maintenance"
@@ -3527,6 +3760,23 @@ devGroup =
         "Run the canonical quality gate."
         []
         [example ["dev", "check"] "Run the canonical quality gate."]
+    , group
+        "config"
+        "Generate mounted role configuration"
+        "Generate non-secret role configuration from the selected deployment."
+        [ leafWithArgs
+            "gateway"
+            "Generate the selected local Gateway configuration"
+            "Requires the retained deployment's explicit selected configuration. The destination must be a new file in an operator-owned directory."
+            [argument "output-path" "OUTPUT_PATH" "New path for the Gateway Dhall file."]
+            [optionalOption "node-id" Nothing "NODE_ID" "Require this identity in the selected local topology."]
+            [ example
+                ["dev", "config", "gateway", "gateway.dhall"]
+                "Write the role configuration for the selected Gateway."
+            ]
+        ]
+        []
+        []
     , group
         "lint"
         "Doctrine lint surfaces"

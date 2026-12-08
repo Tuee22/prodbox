@@ -292,10 +292,7 @@ refusePlaintext :: Settings.ConfigFile -> Either RpcBirthSettingsPayloadError ()
 refusePlaintext config =
   if any secretRefIsPlaintext refs then Left RpcBirthSettingsPlaintextRef else Right ()
  where
-  aws = Settings.aws config
   acme = Settings.acme config
   refs =
-    [Settings.awsCredentialAccessKeyId aws, Settings.awsCredentialSecretAccessKey aws]
-      ++ maybeToList (Settings.awsCredentialSessionToken aws)
-      ++ maybeToList (Settings.eab_key_id acme)
+    maybeToList (Settings.eab_key_id acme)
       ++ maybeToList (Settings.eab_hmac_key acme)

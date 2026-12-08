@@ -1,3 +1,5 @@
+{-# LANGUAGE CApiFFI #-}
+
 -- | Delivery of the pinned public platform images into the local Docker store
 -- (phase 6 task P06-T02). Identity is the manifest digest from
 -- "Prodbox.PublicImagePins", never a tag: an image is accepted only after Docker
@@ -15,23 +17,40 @@ module Prodbox.Control.PlatformImages
   , platformImageArchivePath
   , imageReadBackMatches
   , ensurePinnedImage
+  , ensurePinnedImageWith
+  , observeRetainedPlatformImage
   ) where
 
-import Control.Exception (IOException, try)
+import Control.Exception (IOException, bracket, try)
+import Control.Monad (unless)
+import Data.Bits ((.&.), (.|.))
 import Data.ByteString qualified as ByteString
 import Data.ByteString.Char8 qualified as ByteString8
 import Data.Char (isSpace)
-import Data.List (dropWhileEnd, isPrefixOf, isSuffixOf)
+import Data.List (dropWhileEnd, isInfixOf, isPrefixOf, isSuffixOf)
+import Foreign.C.Error (eAGAIN, eWOULDBLOCK, getErrno)
+import Foreign.C.Types (CInt (..))
 import Prodbox.Control.ServiceSupport (runWithEnvironment)
 import Prodbox.PublicImagePins (isImageDigest)
-import System.Directory (createDirectoryIfMissing, doesFileExist, removeFile, renameFile)
+import System.Directory (createDirectoryIfMissing, doesFileExist, renameFile)
 import System.FilePath ((<.>), (</>))
+import System.IO.Temp (withTempDirectory)
+import System.Posix.Files (fileMode, fileOwner, getFdStatus, isRegularFile, linkCount)
+import System.Posix.IO (OpenFileFlags (..), OpenMode (ReadWrite), closeFd, defaultFileFlags, openFd)
+import System.Posix.Types (Fd (..))
+import System.Posix.User (getEffectiveUserID)
 
--- | How a pinned image became present in the local store.
+foreign import capi "sys/file.h value LOCK_EX" exclusiveLock :: CInt
+foreign import capi "sys/file.h value LOCK_NB" nonBlockingLock :: CInt
+foreign import capi "sys/file.h flock" lockImageArchive :: CInt -> CInt -> IO CInt
+
+-- | The verified configuration ID and how the image became present. A
+-- restored archive supplies the image ID even without a repository digest.
 data PlatformImageAcquisition
-  = ImageAlreadyPresent
-  | ImageLoadedFromArchive
-  | ImagePulledAndArchived
+  = ImageAlreadyPresent {platformAcquiredImageId :: !String}
+  | ImageArchivedFromPresent {platformAcquiredImageId :: !String}
+  | ImageLoadedFromArchive {platformAcquiredImageId :: !String}
+  | ImagePulledAndArchived {platformAcquiredImageId :: !String}
   deriving (Eq, Show)
 
 -- | @registry/repository:tag@ and a digest to @registry/repository\@digest@. The
@@ -52,6 +71,23 @@ pinnedImageReference source digest
 platformImageArchivePath :: FilePath -> String -> FilePath
 platformImageArchivePath root digest = root </> drop 7 digest <.> "tar"
 
+-- | A published mirror can be checked against the verified local archive
+-- without loading a second copy into Docker. An incomplete cache permits
+-- ordinary acquisition and publication.
+observeRetainedPlatformImage :: FilePath -> String -> IO (Either String (Maybe String))
+observeRetainedPlatformImage root digest
+  | not (isImageDigest digest) = pure (Left "the retained platform image digest is invalid")
+  | otherwise =
+      withImageArchiveLease root (archive <.> "lock") $ do
+        identity <- readRetainedImageId archive
+        case identity of
+          Nothing -> pure (Right Nothing)
+          Just identifier -> do
+            intact <- archiveIsIntact archive
+            pure (Right (if intact then Just identifier else Nothing))
+ where
+  archive = platformImageArchivePath root digest
+
 -- | Whether a Docker repo-digest listing proves the pinned digest. Docker
 -- normalizes repository names (@docker.io/library/redis@ becomes @redis@), so
 -- the digest is the identity that is compared, not the spelling.
@@ -64,33 +100,8 @@ ensurePinnedImage
   -> FilePath
   -> (String, String)
   -> IO (Either String PlatformImageAcquisition)
-ensurePinnedImage socket root (source, digest) = case pinnedImageReference source digest of
-  Left failure -> pure (Left failure)
-  Right reference -> do
-    created <- try (createDirectoryIfMissing True root) :: IO (Either IOException ())
-    present <-
-      either
-        ( \failure -> pure (Left ("cannot create the image archive directory " ++ root ++ ": " ++ show failure))
-        )
-        (const (readBack reference))
-        created
-    case present of
-      Left failure -> pure (Left failure)
-      Right True -> pure (Right ImageAlreadyPresent)
-      Right False -> do
-        retainedId <- readRetainedId
-        loadedBefore <- maybe (pure (Right False)) imagePresentById retainedId
-        case (loadedBefore, retainedId) of
-          (Left failure, _) -> pure (Left failure)
-          (Right True, _) -> pure (Right ImageAlreadyPresent)
-          (Right False, Just identifier) -> do
-            archived <- archiveIsIntact archive
-            if archived then fromArchive identifier else fromRegistry reference
-          (Right False, Nothing) -> fromRegistry reference
+ensurePinnedImage socket = ensurePinnedImageWith docker
  where
-  archive = platformImageArchivePath root digest
-  checksumFile = archive <.> "sha256"
-  idFile = archive <.> "id"
   docker seconds arguments =
     runWithEnvironment
       [("PATH", "/usr/bin:/bin"), ("HOME", "/nonexistent"), ("DOCKER_CONFIG", "/nonexistent")]
@@ -99,40 +110,67 @@ ensurePinnedImage socket root (source, digest) = case pinnedImageReference sourc
       (["--host", "unix://" ++ socket] ++ arguments)
       ByteString.empty
 
+ensurePinnedImageWith
+  :: (Int -> [String] -> IO (Either String (Int, String, String)))
+  -> FilePath
+  -> (String, String)
+  -> IO (Either String PlatformImageAcquisition)
+ensurePinnedImageWith docker root (source, digest) = case pinnedImageReference source digest of
+  Left failure -> pure (Left failure)
+  Right reference -> do
+    withImageArchiveLease root (archive <.> "lock") (acquire reference)
+ where
+  archive = platformImageArchivePath root digest
+  checksumFile = archive <.> "sha256"
+  idFile = archive <.> "id"
+
+  acquire reference = do
+    present <- readBack reference
+    retainedId <- readRetainedImageId archive
+    case present of
+      Left failure -> pure (Left failure)
+      Right (Just identifier) -> do
+        retained <- if retainedId == Just identifier then archiveIsIntact archive else pure False
+        if retained
+          then pure (Right (ImageAlreadyPresent identifier))
+          else retain ImageArchivedFromPresent identifier
+      Right Nothing ->
+        maybe (fromRegistry reference) (restoreOrFetch reference) retainedId
+
   readBack reference = do
     inspected <-
       docker
         30
-        ["image", "inspect", "--format", "{{range .RepoDigests}}{{.}} {{end}}", reference]
+        ["image", "inspect", "--format", "{{.Id}} {{range .RepoDigests}}{{.}} {{end}}", reference]
     pure $ case inspected of
       Left failure -> Left ("could not inspect " ++ reference ++ ": " ++ failure)
-      Right (0, out, _) -> Right (imageReadBackMatches digest (words out))
+      Right (0, out, _)
+        | identifier : repoDigests <- words out
+        , validId identifier ->
+            Right (if imageReadBackMatches digest repoDigests then Just identifier else Nothing)
       Right (_, _, err)
-        | "No such image" `isInfixOfText` err -> Right False
+        | "No such image" `isInfixOf` err -> Right Nothing
         | otherwise -> Left ("could not inspect " ++ reference ++ ": " ++ take 200 err)
-
-  readRetainedId = do
-    recorded <- try (readStrictString idFile)
-    pure $ case recorded :: Either IOException String of
-      Right text | validId (trim text) -> Just (trim text)
-      _ -> Nothing
-  validId identifier = "sha256:" `isPrefixOf` identifier && isImageDigest identifier
 
   imagePresentById identifier = do
     inspected <- docker 30 ["image", "inspect", "--format", "{{.Id}}", identifier]
     pure $ case inspected of
       Right (0, out, _) -> Right (trim out == identifier)
       Right (_, _, err)
-        | "No such image" `isInfixOfText` err -> Right False
+        | "No such image" `isInfixOf` err -> Right False
         | otherwise -> Left ("could not inspect " ++ identifier ++ ": " ++ take 200 err)
       Left failure -> Left ("could not inspect " ++ identifier ++ ": " ++ failure)
 
-  verified reference acquisition = do
-    confirmed <- readBack reference
-    pure $ case confirmed of
-      Right True -> Right acquisition
-      Right False -> Left ("Docker did not read back digest " ++ digest ++ " for " ++ reference)
-      Left failure -> Left failure
+  restoreOrFetch reference identifier = do
+    archived <- archiveIsIntact archive
+    if archived
+      then do
+        loadedBefore <- imagePresentById identifier
+        case loadedBefore of
+          Left failure -> pure (Left failure)
+          Right True -> pure (Right (ImageAlreadyPresent identifier))
+          Right False -> fromArchive identifier
+      else fromRegistry reference
 
   fromArchive identifier = do
     loaded <- docker 900 ["image", "load", "--input", archive]
@@ -140,7 +178,7 @@ ensurePinnedImage socket root (source, digest) = case pinnedImageReference sourc
       Right (0, _, _) -> do
         confirmed <- imagePresentById identifier
         pure $ case confirmed of
-          Right True -> Right ImageLoadedFromArchive
+          Right True -> Right (ImageLoadedFromArchive identifier)
           Right False -> Left ("the retained archive did not provide image " ++ identifier)
           Left failure -> Left failure
       Right (_, _, err) -> pure (Left ("could not load the retained archive: " ++ take 200 err))
@@ -150,77 +188,110 @@ ensurePinnedImage socket root (source, digest) = case pinnedImageReference sourc
     pulled <- docker 1800 ["pull", "--quiet", reference]
     case pulled of
       Right (0, _, _) -> do
-        confirmed <- verified reference ImagePulledAndArchived
+        confirmed <- readBack reference
         case confirmed of
           Left failure -> pure (Left failure)
-          Right acquisition -> retain reference acquisition
+          Right Nothing -> pure (Left ("Docker did not read back digest " ++ digest ++ " for " ++ reference))
+          Right (Just identifier) -> retain ImagePulledAndArchived identifier
       Right (_, _, err) -> pure (Left ("pull by digest failed for " ++ reference ++ ": " ++ take 200 err))
       Left failure -> pure (Left ("pull by digest failed for " ++ reference ++ ": " ++ failure))
 
-  retain reference acquisition = do
-    let staging = archive <.> "partial"
-    saved <- docker 900 ["image", "save", "--output", staging, reference]
-    case saved of
-      Right (0, _, _) -> do
-        checksum <- sha256Of staging
-        identifier <- imageIdOf reference
-        case (checksum, identifier) of
-          (Left failure, _) -> pure (Left failure)
-          (_, Left failure) -> pure (Left failure)
-          (Right sum', Right imageId) -> do
-            written <-
-              try
-                ( writeFile checksumFile (sum' ++ "\n")
-                    >> writeFile idFile (imageId ++ "\n")
-                    >> renameFile staging archive
-                )
-            pure $ case written :: Either IOException () of
-              Left failure -> Left ("could not retain the archive: " ++ show failure)
-              Right () -> Right acquisition
-      Right (_, _, err) -> pure (Left ("could not archive the image: " ++ take 200 err))
-      Left failure -> pure (Left ("could not archive the image: " ++ failure))
+  retain observation identifier =
+    withTempDirectory root ".publish-image-" $ \stage -> do
+      let stagedArchive = stage </> "archive"
+          stagedId = stage </> "id"
+          stagedChecksum = stage </> "sha256"
+      saved <- docker 900 ["image", "save", "--output", stagedArchive, identifier]
+      case saved of
+        Right (0, _, _) -> do
+          checksum <- sha256Of stagedArchive
+          case checksum of
+            Left failure -> pure (Left failure)
+            Right sum' -> do
+              writeFile stagedChecksum (sum' ++ "\n")
+              writeFile stagedId (identifier ++ "\n")
+              renameFile stagedId idFile
+              renameFile stagedChecksum checksumFile
+              renameFile stagedArchive archive
+              pure (Right (observation identifier))
+        Right (_, _, err) -> pure (Left ("could not archive the image: " ++ take 200 err))
+        Left failure -> pure (Left ("could not archive the image: " ++ failure))
 
-  imageIdOf reference = do
-    inspected <- docker 30 ["image", "inspect", "--format", "{{.Id}}", reference]
-    pure $ case inspected of
-      Right (0, out, _) | validId (trim out) -> Right (trim out)
-      Right (_, _, err) -> Left ("could not read a valid image ID of " ++ reference ++ ": " ++ take 200 err)
-      Left failure -> Left ("could not read the image ID of " ++ reference ++ ": " ++ failure)
+readRetainedImageId :: FilePath -> IO (Maybe String)
+readRetainedImageId archive = do
+  recorded <- try (readStrictString (archive <.> "id"))
+  pure $ case recorded :: Either IOException String of
+    Right text | validId (trim text) -> Just (trim text)
+    _ -> Nothing
 
-  archiveIsIntact path = do
-    present <- doesFileExist path
-    recorded <- doesFileExist checksumFile
-    if present && recorded
-      then do
-        expected <- try (readStrictString checksumFile)
-        actual <- sha256Of path
-        pure $ case (expected :: Either IOException String, actual) of
-          (Right text, Right sum') -> trim text == sum'
-          _ -> False
-      else do
-        stale <- doesFileExist (path <.> "partial")
-        if stale
-          then try (removeFile (path <.> "partial")) >>= \(_ :: Either IOException ()) -> pure False
-          else pure False
+validId :: String -> Bool
+validId identifier = "sha256:" `isPrefixOf` identifier && isImageDigest identifier
 
-  sha256Of path = do
-    result <-
-      runWithEnvironment [("PATH", "/usr/bin:/bin")] 900 "/usr/bin/sha256sum" [path] ByteString.empty
-    pure $ case result of
-      Right (0, out, _) -> case words out of
-        (sum' : _) | length sum' == 64 -> Right sum'
-        _ -> Left ("unreadable checksum output for " ++ path)
-      Right (_, _, err) -> Left ("checksum failed for " ++ path ++ ": " ++ take 200 err)
-      Left failure -> Left ("checksum failed for " ++ path ++ ": " ++ failure)
+archiveIsIntact :: FilePath -> IO Bool
+archiveIsIntact archive = do
+  let checksumFile = archive <.> "sha256"
+  present <- doesFileExist archive
+  recorded <- doesFileExist checksumFile
+  if present && recorded
+    then do
+      expected <- try (readStrictString checksumFile)
+      actual <- sha256Of archive
+      pure $ case (expected :: Either IOException String, actual) of
+        (Right text, Right sum') -> trim text == sum'
+        _ -> False
+    else pure False
 
-  trim = dropWhileEnd isSpace . dropWhile isSpace
+sha256Of :: FilePath -> IO (Either String String)
+sha256Of path = do
+  result <-
+    runWithEnvironment [("PATH", "/usr/bin:/bin")] 900 "/usr/bin/sha256sum" [path] ByteString.empty
+  pure $ case result of
+    Right (0, out, _) -> case words out of
+      (sum' : _) | length sum' == 64 -> Right sum'
+      _ -> Left ("unreadable checksum output for " ++ path)
+    Right (_, _, err) -> Left ("checksum failed for " ++ path ++ ": " ++ take 200 err)
+    Left failure -> Left ("checksum failed for " ++ path ++ ": " ++ failure)
 
-isInfixOfText :: String -> String -> Bool
-isInfixOfText needle haystack = any (startsWith needle) (suffixes haystack)
- where
-  startsWith prefix text = take (length prefix) text == prefix
-  suffixes [] = [[]]
-  suffixes text@(_ : rest) = text : suffixes rest
+trim :: String -> String
+trim = dropWhileEnd isSpace . dropWhile isSpace
+
+-- Different selected deployments can share this digest cache. Exclusion covers
+-- lookup, checksum verification, and publication of the recoverable archive.
+withImageArchiveLease :: FilePath -> FilePath -> IO (Either String a) -> IO (Either String a)
+withImageArchiveLease root lockPath action = do
+  observed <- try $ do
+    createDirectoryIfMissing True root
+    bracket
+      ( openFd
+          lockPath
+          ReadWrite
+          (defaultFileFlags {creat = Just 0o600, nofollow = True, cloexec = True, nonBlock = True})
+      )
+      closeFd
+      ( \descriptor@(Fd handle) -> do
+          status <- getFdStatus descriptor
+          uid <- getEffectiveUserID
+          unless
+            ( isRegularFile status
+                && fileOwner status == uid
+                && linkCount status == 1
+                && fileMode status .&. 0o077 == 0
+            )
+            (ioError (userError "the platform image cache lease is not a private regular file"))
+          locked <- lockImageArchive handle (exclusiveLock .|. nonBlockingLock)
+          if locked == 0
+            then action
+            else do
+              reason <- getErrno
+              pure $
+                Left $
+                  if reason `elem` [eAGAIN, eWOULDBLOCK]
+                    then "this platform image is being prepared by another operation"
+                    else "could not acquire the platform image cache lease"
+      )
+  pure $ case observed of
+    Left (failure :: IOException) -> Left ("platform image archive: " ++ show failure)
+    Right result -> result
 
 -- | A strict read: a lazy read would leave the file open and block the rewrite
 -- of the same file when the content comparison short-circuits.

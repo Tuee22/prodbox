@@ -54,10 +54,8 @@ import System.FilePath (normalise)
 -- | The governed escape categories. Closed and exhaustive: a new escape kind must add
 -- a constructor here (and a registry entry) rather than slip in untyped.
 data EscapeCategory
-  = -- | The general-purpose Tier-0 @aws.*@ aggregate and the legacy host reader
-    -- family that still represent the registered Lifecycle-provider identity
-    -- outside its fenced Provider-Worker ownership.
-    Tier0GenericAwsCredentialAggregate
+  = -- | The original-install AWS record can still supply its authored region.
+    RetainedAwsRegionProjection
   | -- | Host-direct MinIO transport used as an operational recovery path
     -- instead of the retained Authority's own object-store seam.
     HostDirectMinioTransport
@@ -88,8 +86,7 @@ data LegacyEscapeSite = LegacyEscapeSite
 escapeCategoryLabel :: EscapeCategory -> String
 escapeCategoryLabel category =
   case category of
-    Tier0GenericAwsCredentialAggregate ->
-      "generic Tier-0 aws.* Lifecycle-provider credential aggregate/reader"
+    RetainedAwsRegionProjection -> "original-install AWS region projection"
     HostDirectMinioTransport -> "host-direct MinIO transport"
     BespokeCascadeExecutor -> "bespoke cascade executor"
     LegacyTargetIntentAdmission -> "pre-cutover Target intent admission"
@@ -100,30 +97,13 @@ escapeCategoryLabel category =
 registeredLegacyEscapeSites :: [LegacyEscapeSite]
 registeredLegacyEscapeSites =
   [ LegacyEscapeSite
-      { escapeSiteMarker = "tier0-generic-aws-credential-aggregate"
-      , escapeSiteCategory = Tier0GenericAwsCredentialAggregate
-      , escapeSiteFile = "src/Prodbox/Settings.hs"
-      , escapeSiteDescription =
-          "The generic Tier-0 aws.* aggregate projects the registered "
-            ++ "Lifecycle-provider credential, and its resolver is reachable "
-            ++ "outside the fenced Provider Worker."
-      , escapeSiteRemovalOwner = "4.50"
+      { escapeSiteMarker = "retained-aws-region-projection"
+      , escapeSiteCategory = RetainedAwsRegionProjection
+      , escapeSiteFile = "src/Prodbox/Capacity/LegacyDhall.hs"
+      , escapeSiteDescription = "Retained original-install documents still project the authored AWS region."
+      , escapeSiteRemovalOwner = "L18"
       , escapeSiteDeletionCondition =
-          "Every remaining operation selects its role-specific capability or "
-            ++ "session, so no caller outside the Provider Worker can select "
-            ++ "or materialize the Lifecycle-provider credential."
-      }
-  , LegacyEscapeSite
-      { escapeSiteMarker = "lifecycle-provider-vault-field-projection"
-      , escapeSiteCategory = Tier0GenericAwsCredentialAggregate
-      , escapeSiteFile = "src/Prodbox/CLI/Vault.hs"
-      , escapeSiteDescription =
-          "The operator-facing Vault surface still projects the "
-            ++ "Lifecycle-provider credential's fields by name."
-      , escapeSiteRemovalOwner = "4.50"
-      , escapeSiteDeletionCondition =
-          "The same condition as the Tier-0 aggregate: the projection is "
-            ++ "deleted with the aggregate it describes."
+          "Every retained original-install configuration is migrated or retired."
       }
   , LegacyEscapeSite
       { escapeSiteMarker = "host-minio-port-forward-transport"
@@ -187,22 +167,10 @@ data EscapeCoverageRule = EscapeCoverageRule
 escapeCoverageRules :: [EscapeCoverageRule]
 escapeCoverageRules =
   [ EscapeCoverageRule
-      { coverageRuleCategory = Tier0GenericAwsCredentialAggregate
-      , coverageRuleSymbol = "operationalAwsCredentialsRef"
-      , coverageRuleSites = ["src/Prodbox/Settings.hs"]
-      , coverageRuleLedgerRow = "generic Tier-0 aws.* aggregate"
-      }
-  , EscapeCoverageRule
-      { coverageRuleCategory = Tier0GenericAwsCredentialAggregate
-      , coverageRuleSymbol = "resolveLifecycleProviderCredentials"
-      , coverageRuleSites = ["src/Prodbox/Settings.hs"]
-      , coverageRuleLedgerRow = "generic Tier-0 aws.* aggregate"
-      }
-  , EscapeCoverageRule
-      { coverageRuleCategory = Tier0GenericAwsCredentialAggregate
-      , coverageRuleSymbol = "lifecycleProviderAwsVaultFields"
-      , coverageRuleSites = ["src/Prodbox/CLI/Vault.hs"]
-      , coverageRuleLedgerRow = "legacy host Lifecycle-provider reader family"
+      { coverageRuleCategory = RetainedAwsRegionProjection
+      , coverageRuleSymbol = "projectLegacyAwsRegion"
+      , coverageRuleSites = ["src/Prodbox/Capacity/LegacyDhall.hs"]
+      , coverageRuleLedgerRow = "original-install AWS region projection"
       }
   , EscapeCoverageRule
       { coverageRuleCategory = HostDirectMinioTransport

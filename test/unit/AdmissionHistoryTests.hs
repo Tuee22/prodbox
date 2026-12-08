@@ -70,12 +70,28 @@ import Prodbox.Lifecycle.AdmissionLedgerProjection
   ( ledgerJournalObservation
   , providerCredentialOperations
   )
-import Prodbox.Lifecycle.Authority.Admission (initialCleanInstallAuthority)
+import Prodbox.Lifecycle.Authority.Admission
+  ( AuthoritySubmissionGateRefusal (AuthorityLocalPlatformMaintenancePending)
+  , activeAuthorityEpoch
+  , authorityAggregateLocalPlatform
+  , initialCleanInstallAuthority
+  )
+import Prodbox.Lifecycle.Authority.ClientRegistry (mkClientSubmissionKey)
+import Prodbox.Lifecycle.Authority.Config (ConfigDigest (..), ConfigGeneration (..))
+import Prodbox.Lifecycle.Authority.Genesis (authorityEpochGenesis)
+import Prodbox.Lifecycle.Authority.LocalPlatformOperation
+  ( LocalPlatformJournal (..)
+  , LocalPlatformReadBack (..)
+  , LocalPlatformRequest (..)
+  , RegistryRestartTarget (..)
+  , localPlatformRequestDigest
+  )
 import Prodbox.Lifecycle.Authority.ProviderAdmissionEpoch (ProviderCredentialRecoveryView (..))
 import Prodbox.Lifecycle.Authority.Submission
   ( ClientId (..)
   , ClientSequence (..)
   , ClientSubmissions (..)
+  , OperationId (..)
   , RequestDigest (..)
   , SubmissionLedger (..)
   , SubmissionRecord (..)
@@ -164,6 +180,20 @@ admissionHistorySuite = describe "admission history" $ do
       "{\"verdict\":\"never-admitted\",\"detail\":\"\",\"observed_at\":\"now\"}"
       `shouldBe` Left "the Authority's answer lacks required journal metadata"
 
+  it
+    "Phase 4 carries exact backup deletion identities and terminal retirement in authenticated journal answers"
+    $ do
+      let cluster = "prodbox-t-first"
+          observedAt = "2026-12-06T12:00:00Z"
+          pending = AdmittedPending ["authority-backup-genesis", "provider-credential"]
+          answer verdict = decodeAuthorityAdmission cluster (renderVerdictAnswer cluster observedAt verdict)
+      answer pending `shouldBe` Right (pending, observedAt)
+      answer AwsRetirementConfirmed `shouldBe` Right (AwsRetirementConfirmed, observedAt)
+      decodeAuthorityAdmission
+        cluster
+        "{\"cluster_id\":\"prodbox-t-first\",\"verdict\":\"admitted-pending\",\"detail\":\"legacy pending\",\"observed_at\":\"now\"}"
+        `shouldBe` Right (AdmittedPending ["legacy pending"], "now")
+
   it "requires recovery when the journal disappears after its genesis reservation was used" $
     withSystemTempDirectory "prodbox-journal-custody" $ \root -> do
       aggregate <- either (fail . show) pure (initialCleanInstallAuthority 4 8)
@@ -232,6 +262,54 @@ admissionHistorySuite = describe "admission history" $ do
       reopened `shouldBe` Just JournalRemovalFenceMatches
       foreignFence <- withJournalCustodyLease custody $ \held _ -> observeJournalRemovalFence held "different-operation"
       foreignFence `shouldBe` Just JournalRemovalFenceUnconfirmed
+
+  it "keeps control removal and Provider admission fenced during a local Registry restart" $
+    withSystemTempDirectory "prodbox-journal-local-restart" $ \root -> do
+      aggregate <- either (fail . show) pure (initialCleanInstallAuthority 4 8)
+      key <- either (fail . show) pure (mkClientSubmissionKey "registry-restart")
+      committed <- newIORef (AuthorityAdmissionSnapshot (0 :: Int) aggregate)
+      let directory = root </> "journal"
+          custody = root </> "custody"
+          node = Text.replicate 64 "a"
+          selected = Text.replicate 64 "b"
+          request =
+            LocalPlatformRegistryRestartRequest
+              "prodbox-t-admission"
+              (Text.replicate 32 "a")
+              node
+              selected
+              (ConfigGeneration 1)
+              (ConfigDigest selected)
+              (RegistryRestartTarget "namespace-uid" "service-uid" "deployment-uid" "registry-pod" "pod-uid")
+          operation =
+            OperationId
+              authorityEpochGenesis
+              (ClientId "local-platform:operator/cli")
+              (ClientSequence 1)
+              (localPlatformRequestDigest request)
+          pending = aggregate {authorityAggregateLocalPlatform = Just (LocalPlatformPending operation key request)}
+          completed =
+            aggregate
+              { authorityAggregateLocalPlatform =
+                  Just (LocalPlatformSettled operation key request (LocalPlatformReadBack node selected selected))
+              }
+          repository =
+            AuthorityAdmissionRepository
+              { readAuthorityAdmission = Right <$> readIORef committed
+              , compareAndSwapAuthorityAdmission = \revision next ->
+                  writeIORef committed (AuthorityAdmissionSnapshot (revision + 1) next) >> pure (Right ())
+              }
+          mirrored = mirrorRetainedAdmissionRepository directory custody repository
+          controlVerdict = classifyAdmission <$> observeRetainedJournalMirror directory custody
+      mapM_ createDirectory [directory, custody]
+      setFileMode custody 0o700
+      initialiseRetainedJournalMirror directory custody repository >>= (`shouldBe` Right ())
+      compareAndSwapAuthorityAdmission mirrored 0 pending >>= (`shouldBe` Right ())
+      controlVerdict >>= (`shouldBe` AdmittedPending ["local-platform:operator/cli:1"])
+      activeAuthorityEpoch pending `shouldBe` Left AuthorityLocalPlatformMaintenancePending
+      compareAndSwapAuthorityAdmission mirrored 1 completed >>= (`shouldBe` Right ())
+      controlVerdict >>= (`shouldBe` NeverAdmitted)
+      activeAuthorityEpoch completed `shouldBe` activeAuthorityEpoch aggregate
 
   it "settles an interrupted Authority commit only after exact aggregate read-back" $
     withSystemTempDirectory "prodbox-armed-authority-commit" $ \root -> do
@@ -625,6 +703,7 @@ withAdmissionScope action = withSystemTempDirectory "prodbox-admission-test" $ \
           , draftHttpNodePort = 30080
           , draftHttpsHostPort = 28443
           , draftHttpsNodePort = 30443
+          , draftRegistryHostPort = Nothing
           , draftListenAddress = "127.0.0.1"
           , draftNodePath = "artifacts/node.tar"
           , draftNodeDigest = digest

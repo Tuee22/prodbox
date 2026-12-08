@@ -20,7 +20,7 @@
 --   * the non-secret sections of the seed\/propose @prodbox-config.dhall@
 --     (route53, aws_substrate, ses, domain, acme.{email,server}, deployment,
 --     capacity, cluster_topology, storage, pulumi_state_backend, plus the
---     operational @aws.*@ / @acme.eab_*@ 'SecretRef.Vault' __pointers__) become the
+--     @acme.eab_*@ 'SecretRef.Vault' __pointers__) become the
 --     'ProdboxParameters'.
 --
 -- It carries __only non-secret data__. Secrets are 'SecretRef.Vault' pointers
@@ -135,7 +135,7 @@ import Prodbox.Repo
 import Prodbox.Runtime.Role (RuntimeRole (LifecycleAuthorityRuntime))
 import Prodbox.Settings
   ( AcmeSection
-  , AwsCredentialsRef (..)
+  , AwsRegionSection
   , AwsSubstrateSection
   , CapacitySection
   , ClusterTopology
@@ -221,10 +221,10 @@ data ProdboxContext = ProdboxContext
   deriving (Eq, Show, Generic, FromDhall, ToDhall)
 
 -- | The non-secret parameters — the former non-secret sections of
--- @prodbox-config.dhall@. The @aws@ and @acme.eab_*@ fields are
--- 'SecretRef.Vault' __pointers__ only; no secret value is carried here.
+-- @prodbox-config.dhall@. The @aws@ section carries a region and
+-- @acme.eab_*@ fields carry only Vault coordinates.
 data ProdboxParameters = ProdboxParameters
-  { aws :: AwsCredentialsRef
+  { aws :: AwsRegionSection
   , route53 :: Route53Section
   , aws_substrate :: AwsSubstrateSection
   , ses :: SesSection
@@ -515,14 +515,6 @@ daemonConfigMapTier0Path configDir = configDir <> "/prodbox.dhall"
 -- guard that rejects a record carrying a literal credential — and had zero
 -- production call sites, so it guarded nothing. It is now the last step of the
 -- one Tier-0 decode gate, which is where the sentence above becomes true.
---
--- The bound is worth stating rather than implying. The operational @aws.*@ arm
--- was already refused on the CLI path by
--- 'Prodbox.Settings.validateAwsCredentialsRef', but that runs over the decoded
--- @parameters@ in 'Prodbox.Settings.validateConfig' and never over this record,
--- so the in-cluster daemon binary context ('loadDaemonBinaryContext') and the
--- Sprint 0.24 drift gate both reached a full Tier-0 record with no such check at
--- all — and @acme.eab_*@ had no local-tier check on any path.
 decodeProjectConfigDhall :: FilePath -> IO (Either String ProdboxProjectConfig)
 decodeProjectConfigDhall path = do
   result <-
@@ -671,7 +663,7 @@ tier0SecretValueFields config =
 tier0SecretRefs :: ProdboxParameters -> [(Text, SecretRef)]
 tier0SecretRefs
   ( ProdboxParameters
-      awsSection
+      _awsSection
       _route53Section
       _awsSubstrateSection
       _sesSection
@@ -685,14 +677,10 @@ tier0SecretRefs
       _retainedArtifactsSection
       _componentNodes
     ) =
-    [ ("aws.access_key_id", awsCredentialAccessKeyId awsSection)
-    , ("aws.secret_access_key", awsCredentialSecretAccessKey awsSection)
-    ]
-      ++ catMaybes
-        [ ("aws.session_token",) <$> awsCredentialSessionToken awsSection
-        , ("acme.eab_key_id",) <$> Settings.eab_key_id acmeSection
-        , ("acme.eab_hmac_key",) <$> Settings.eab_hmac_key acmeSection
-        ]
+    catMaybes
+      [ ("acme.eab_key_id",) <$> Settings.eab_key_id acmeSection
+      , ("acme.eab_hmac_key",) <$> Settings.eab_hmac_key acmeSection
+      ]
 
 -- | 'True' for a 'SecretRef' arm that carries a literal secret __value__ (only
 -- 'SecretRefTestPlaintext'). 'SecretRefVault' \/ 'SecretRefTransitKey' \/

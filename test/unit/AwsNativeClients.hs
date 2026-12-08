@@ -5,20 +5,26 @@
 -- canned 'NativeAwsSender', and the pure cores are checked against exact strings.
 -- The headline proof is that @iam:CreateAccessKey@ can never falsely read as
 -- "created": a lost ACK or an unparsable one-time secret both become an ambiguous
--- outcome. The final case source-scans the seven native modules to prove they
+-- outcome. The final case source-scans the native modules to prove they
 -- carry no env/profile/temp-file/subprocess credential seam.
 module AwsNativeClients
   ( awsNativeClientsSuite
   )
 where
 
-import Control.Monad (forM, void)
+import Control.Concurrent.Async (AsyncCancelled, cancel, waitCatch, withAsync)
+import Control.Exception (bracket, fromException)
+import Control.Monad (forM, forM_, void)
 import Data.ByteString (ByteString)
 import Data.ByteString qualified as BS
 import Data.ByteString.Char8 qualified as BS8
+import Data.Either (isLeft)
 import Data.IORef (modifyIORef', newIORef, readIORef, writeIORef)
 import Data.List (isInfixOf, isSuffixOf)
-import Data.Text.Encoding (decodeUtf8)
+import Data.Maybe (isJust)
+import Data.Text.Encoding (decodeUtf8, encodeUtf8)
+import Network.Socket qualified as Socket
+import Network.Socket.ByteString qualified as Socket
 import Prodbox.Aws.CredentialHandle
   ( BaseCredentialHandle
   , CredentialHandle
@@ -48,13 +54,16 @@ import Prodbox.Aws.Native.Iam
   , encodePutRolePolicyForm
   , encodeSimulatePrincipalPolicyForm
   , encodeTagUserForm
+  , encodeUpdateRoleMaxSessionDurationForm
   , newIamClient
   , parseGetRolePolicyResponse
   , parseGetRoleResponse
   , parseGetUserPolicyResponse
   , parseListAccessKeysResponse
+  , parseListRoleTagsResponse
   , parseListUserTagsResponse
   , parseSimulatePrincipalPolicyResponse
+  , probeListUsersPermission
   , simulatePrincipalPolicyPausing
   )
 import Prodbox.Aws.Native.Route53
@@ -73,13 +82,17 @@ import Prodbox.Aws.Native.Route53
   , parseGetChangeResponse
   , parseListResourceRecordSetsResponse
   , parseScannedResourceRecordSetsResponse
+  , probeListHostedZonesPermission
   , renderChangeBatchXml
   )
 import Prodbox.Aws.Native.S3
   ( S3BucketObservation (..)
+  , S3CanaryOwnership (..)
   , S3Client (..)
+  , createStorageCanaryBucket
   , expectedLongLivedBucketHardening
   , newS3Client
+  , observeStorageCanaryOwnership
   , parseBucketEncryption
   , parseBucketLifecycle
   , parseBucketTagging
@@ -92,12 +105,27 @@ import Prodbox.Aws.Native.S3
   , renderCreateBucketXml
   , renderPublicAccessBlockXml
   )
+import Prodbox.Aws.Native.S3Canary (S3CanaryInventory (..), observeCanaryInventory)
+import Prodbox.Aws.Native.S3Versions
+  ( S3ObjectVersion (..)
+  , S3ObjectVersionKind (..)
+  , S3PrefixCleanup (..)
+  , S3VersionInventory (..)
+  , S3VersionedPrefix
+  , S3VersionedPrefixState (..)
+  , mkS3VersionedPrefix
+  , observeS3VersionedPrefix
+  , observeStorageCanaryVersions
+  , observeStorageCanaryVersionsWithForeignOwner
+  , removeS3VersionedPrefixBatch
+  )
 import Prodbox.Aws.Native.ServiceQuotas
   ( QuotaIncreaseRequest (..)
   , RequestStatus (..)
   , RequestedQuotaChange (..)
   , ServiceQuotaValue (..)
   , ServiceQuotasClient (..)
+  , getServiceQuotaWithDefault
   , newServiceQuotasClient
   , quotaTarget
   , renderQuotaIncreaseBody
@@ -129,12 +157,13 @@ import Prodbox.Aws.Native.Wire
   , Idempotency (..)
   , NativeAwsResponseByteLimit
   , NativeAwsSender
-  , SignedHttpRequest (shrBody, shrHeaders, shrMethod, shrUrl)
+  , SignedHttpRequest (SignedHttpRequest, shrBody, shrHeaders, shrMethod, shrUrl)
   , TransportFailure (TransportFailure)
   , buildSignedRequest
   , classifyOutcome
   , defaultNativeAwsResponseByteLimit
   , formContentType
+  , httpSend
   , mkNativeAwsResponseByteLimit
   , nativeAwsResponseByteLimitBytes
   , readBoundedNativeAwsHttpOutcome
@@ -142,10 +171,22 @@ import Prodbox.Aws.Native.Wire
   )
 import Prodbox.Aws.Native.Xml (extractAll, xmlEscape, xmlUnescape)
 import Prodbox.Aws.SigV4 (hexSha256)
+import Prodbox.Config.DeploymentScope (DeploymentEnvironment (Test), deploymentScope)
+import Prodbox.ControlPlane.ProviderNarrowSession (ProviderEffectObservation (..))
+import Prodbox.ControlPlane.StorageCanaryProvider
+  ( StorageCanaryGoal (StorageCanaryAbsent)
+  , applyStorageCanaryGoal
+  , observeStorageCanaryGoal
+  )
+import Prodbox.Lifecycle.DnsRecord (mkAwsAccountId)
 import Prodbox.Lifecycle.OwnedResourceTags (longLivedPulumiStateBucketTags)
+import Prodbox.Lifecycle.StorageCanary qualified as Canary
 import Prodbox.Settings (Credentials (..))
+import Prodbox.Settings.Coordinate (mkAwsRegion, mkS3BucketName, s3BucketNameText)
+import Prodbox.Test.Phase05Runner (foreignCanaryInventoryDenied, retryUnansweredCanaryRead)
 import System.Directory (getCurrentDirectory)
 import System.FilePath ((</>))
+import System.Timeout (timeout)
 import TestSupport
 
 -- Fake senders ---------------------------------------------------------------
@@ -158,6 +199,78 @@ dropAfterSend _ = pure (Left (TransportFailure "reset after write" PossiblySent)
 
 refuseConnect :: NativeAwsSender
 refuseConnect _ = pure (Left (TransportFailure "connection refused" DefinitelyNotSent))
+
+backupVersionPrefix :: S3VersionedPrefix
+backupVersionPrefix =
+  requireFixture
+    ( mkS3VersionedPrefix
+        (requireFixture (mkAwsAccountId "123456789012"))
+        (requireFixture (mkS3BucketName "prodbox-shared-backup"))
+        "authority-backup-store/run-owned"
+    )
+
+storageCanaryFixture :: Canary.StorageCanaryScope
+storageCanaryFixture =
+  requireFixture
+    ( Canary.storageCanaryScope
+        (requireFixture (deploymentScope "/repository" Test "run-owned" 16443))
+        "01234567890123456789012345678901"
+        (requireFixture (mkAwsAccountId "123456789012"))
+        (requireFixture (mkAwsRegion (fixtureAwsRegion FixtureUsEast1)))
+    )
+
+requireFixture :: (Show err) => Either err value -> value
+requireFixture = either (error . show) id
+
+versionInventory :: ByteString -> ByteString -> ByteString
+versionInventory entries truncated =
+  "<ListVersionsResult xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\">"
+    <> "<Name>prodbox-shared-backup</Name><Prefix>authority-backup-store%2Frun-owned%2F</Prefix>"
+    <> "<EncodingType>url</EncodingType><MaxKeys>100</MaxKeys><KeyMarker/><VersionIdMarker/>"
+    <> "<IsTruncated>"
+    <> truncated
+    <> "</IsTruncated>"
+    <> entries
+    <> "</ListVersionsResult>"
+
+versionEntry :: ByteString -> ByteString -> ByteString -> ByteString
+versionEntry element key version =
+  "<"
+    <> element
+    <> "><Key>"
+    <> key
+    <> "</Key><VersionId>"
+    <> version
+    <> "</VersionId></"
+    <> element
+    <> ">"
+
+storageCanaryBucketText :: ByteString
+storageCanaryBucketText = encodeUtf8 (s3BucketNameText (Canary.canaryBucket storageCanaryFixture))
+
+storageCanaryVersionInventory :: ByteString -> ByteString
+storageCanaryVersionInventory entries =
+  storageCanaryVersionPage entries "false"
+
+storageCanaryVersionPage :: ByteString -> ByteString -> ByteString
+storageCanaryVersionPage entries truncated =
+  "<ListVersionsResult xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\"><Name>"
+    <> storageCanaryBucketText
+    <> "</Name><Prefix/><EncodingType>url</EncodingType><MaxKeys>100</MaxKeys><IsTruncated>"
+    <> truncated
+    <> "</IsTruncated>"
+    <> entries
+    <> "</ListVersionsResult>"
+
+storageCanaryEmptyMultipartInventory :: ByteString
+storageCanaryEmptyMultipartInventory =
+  "<ListMultipartUploadsResult xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\"><Bucket>"
+    <> storageCanaryBucketText
+    <> "</Bucket><EncodingType>url</EncodingType><MaxUploads>100</MaxUploads><IsTruncated>false</IsTruncated>"
+    <> "</ListMultipartUploadsResult>"
+
+storageCanaryTags :: ByteString
+storageCanaryTags = renderBucketTaggingXml (Canary.canaryOwnershipTags storageCanaryFixture)
 
 -- Sample handles -------------------------------------------------------------
 
@@ -224,6 +337,7 @@ getRoleFullBody =
     <> "<RoleName>prodbox-lifecycle-provider</RoleName>"
     <> "<Arn>arn:aws:iam::123456789012:role/prodbox-lifecycle-provider</Arn>"
     <> "<AssumeRolePolicyDocument>%7B%22Version%22%3A%222012-10-17%22%7D</AssumeRolePolicyDocument>"
+    <> "<MaxSessionDuration>3600</MaxSessionDuration>"
     <> "</Role></GetRoleResult></GetRoleResponse>"
 
 getRolePolicyBody :: ByteString
@@ -399,6 +513,7 @@ nativeModulePaths =
   , "src/Prodbox/Aws/Native/Iam.hs"
   , "src/Prodbox/Aws/Native/Route53.hs"
   , "src/Prodbox/Aws/Native/S3.hs"
+  , "src/Prodbox/Aws/Native/S3Versions.hs"
   , "src/Prodbox/Aws/Native/ServiceQuotas.hs"
   ]
 
@@ -466,6 +581,28 @@ awsNativeClientsSuite =
       it "ships a fixed positive one-MiB default limit" $
         nativeAwsResponseByteLimitBytes defaultNativeAwsResponseByteLimit
           `shouldBe` (1024 * 1024)
+      it "propagates cancellation while awaiting an HTTP response" $
+        bracket (Socket.socket Socket.AF_INET Socket.Stream Socket.defaultProtocol) Socket.close $ \listener -> do
+          Socket.bind listener (Socket.SockAddrInet 0 (Socket.tupleToHostAddress (127, 0, 0, 1)))
+          Socket.listen listener 1
+          port <- Socket.socketPort listener
+          let request =
+                SignedHttpRequest
+                  { shrMethod = "GET"
+                  , shrUrl = "http://127.0.0.1:" <> show port <> "/"
+                  , shrHeaders = []
+                  , shrBody = ""
+                  }
+          withAsync (httpSend request) $ \pending -> do
+            dispatched <- timeout 3000000 $ bracket (fst <$> Socket.accept listener) Socket.close $ \connection -> do
+              received <- Socket.recv connection 1024
+              BS.null received `shouldBe` False
+              cancel pending
+              waitCatch pending
+            let wasCancelled (Just (Left exception)) =
+                  isJust (fromException exception :: Maybe AsyncCancelled)
+                wasCancelled _ = False
+            dispatched `shouldSatisfy` wasCancelled
 
     describe "classifyOutcome ambiguity gate (pure truth table)" $ do
       it "idempotent + not-sent transport failure is a plain transport error" $
@@ -591,12 +728,63 @@ awsNativeClientsSuite =
         parseListUserTagsResponse
           "<ListUserTagsResponse><ListUserTagsResult><Tags><member><Key>prodbox.io/class</Key><Value>gateway-dns</Value></member></Tags><IsTruncated>false</IsTruncated></ListUserTagsResult></ListUserTagsResponse>"
           `shouldBe` Right [IamTag "prodbox.io/class" "gateway-dns"]
+      it "accepts IAM's value-first ownership tag response without weakening member validation" $ do
+        let response members =
+              "<ListUserTagsResult><Tags>"
+                <> members
+                <> "</Tags><IsTruncated>false</IsTruncated></ListUserTagsResult>"
+            owner = "<member><Value>prodbox</Value><Key>prodbox.io/managed-by</Key></member>"
+        parseListUserTagsResponse (response owner)
+          `shouldBe` Right [IamTag "prodbox.io/managed-by" "prodbox"]
+        parseListUserTagsResponse (response (owner <> owner)) `shouldSatisfy` isLeft
+        parseListUserTagsResponse (response "<member><Value>prodbox</Value><Key /></member>")
+          `shouldSatisfy` isLeft
+      it "requires an explicit complete IAM inline-policy list, including the self-closing empty form" $ do
+        let response collection truncated =
+              "<ListUserPoliciesResult>"
+                <> collection
+                <> "<IsTruncated>"
+                <> truncated
+                <> "</IsTruncated></ListUserPoliciesResult>"
+            inventory collection truncated =
+              listUserInlinePolicies
+                (newIamClient baseHandle (respond 200 (response collection truncated)))
+                "prodbox"
+        inventory "<PolicyNames/>" "false" `shouldReturn` Right []
+        inventory "<PolicyNames><member>backup-policy</member></PolicyNames>" "false"
+          `shouldReturn` Right ["backup-policy"]
+        inventory "<PolicyNames/>" "true" >>= (`shouldSatisfy` isLeft)
+        inventory "" "false" >>= (`shouldSatisfy` isLeft)
+        inventory "<PolicyNames/><PolicyNames><member>backup-policy</member></PolicyNames>" "false"
+          >>= (`shouldSatisfy` isLeft)
+        inventory "<PolicyNames><member></PolicyNames>" "false" >>= (`shouldSatisfy` isLeft)
+      it "Phase 4 reads exact role ownership tags and rejects incomplete or duplicate inventory" $ do
+        let response members truncated =
+              "<ListRoleTagsResult><Tags>"
+                <> members
+                <> "</Tags><IsTruncated>"
+                <> truncated
+                <> "</IsTruncated></ListRoleTagsResult>"
+            owner = "<member><Key>prodbox.io/authority-scope</Key><Value>scope</Value></member>"
+            extra = "<member><Key>extra</Key><Value /></member>"
+        parseListRoleTagsResponse (response (owner <> extra) "false")
+          `shouldBe` Right [IamTag "prodbox.io/authority-scope" "scope", IamTag "extra" ""]
+        parseListRoleTagsResponse (response owner "true") `shouldSatisfy` isLeft
+        parseListRoleTagsResponse (response (owner <> "<member>") "false") `shouldSatisfy` isLeft
+        parseListRoleTagsResponse (response (owner <> owner) "false") `shouldSatisfy` isLeft
       it "encodes and reads back the exact Lifecycle-provider role policies" $ do
-        encodeCreateRoleForm "prodbox-lifecycle-provider" "{\"trust\":true}"
+        encodeCreateRoleForm "prodbox-lifecycle-provider" "{\"trust\":true}" 3600
           `shouldBe` [ ("Action", "CreateRole")
                      , ("Version", "2010-05-08")
                      , ("RoleName", "prodbox-lifecycle-provider")
                      , ("AssumeRolePolicyDocument", "{\"trust\":true}")
+                     , ("MaxSessionDuration", "3600")
+                     ]
+        encodeUpdateRoleMaxSessionDurationForm "prodbox-lifecycle-provider" 3600
+          `shouldBe` [ ("Action", "UpdateRole")
+                     , ("Version", "2010-05-08")
+                     , ("RoleName", "prodbox-lifecycle-provider")
+                     , ("MaxSessionDuration", "3600")
                      ]
         encodePutRolePolicyForm
           "prodbox-lifecycle-provider"
@@ -614,6 +802,7 @@ awsNativeClientsSuite =
               { iamRoleName = "prodbox-lifecycle-provider"
               , iamRoleArn = "arn:aws:iam::123456789012:role/prodbox-lifecycle-provider"
               , iamRoleAssumePolicyDocument = "{\"Version\":\"2012-10-17\"}"
+              , iamRoleMaxSessionDuration = Just 3600
               }
         parseGetRolePolicyResponse getRolePolicyBody
           `shouldBe` Right "{\"Version\":\"2012-10-17\"}"
@@ -625,10 +814,52 @@ awsNativeClientsSuite =
               { iamRoleName = "prodbox-lifecycle-provider"
               , iamRoleArn = "arn:aws:iam::123456789012:role/prodbox-lifecycle-provider"
               , iamRoleAssumePolicyDocument = "{\"Version\":\"2012-10-17\"}"
+              , iamRoleMaxSessionDuration = Just 3600
               }
         observeRoleInlinePolicy policyClient "prodbox-lifecycle-provider" "runtime"
           `shouldReturn` Right
             (IamRolePolicyPresent "{\"Version\":\"2012-10-17\"}")
+
+    describe "IAM permissions probe" $ do
+      it "signs one bounded ListUsers request using the assumed-role session" $ do
+        let handle =
+              either
+                (error . show)
+                id
+                (mkSessionCredentialHandle "ASIAFAKE" "tmpSecret" "tmpToken" (fixtureAwsRegion FixtureUsEast1))
+        captured <- newIORef Nothing
+        let sender request = do
+              writeIORef captured (Just request)
+              respond 403 "<ErrorResponse><Error><Code>AccessDenied</Code></Error></ErrorResponse>" request
+        result <- probeListUsersPermission handle sender
+        case result of
+          Left (AwsServiceError fault) -> do
+            awsFaultHttpStatus fault `shouldBe` 403
+            awsFaultCode fault `shouldBe` "AccessDenied"
+          other -> expectationFailure ("expected an IAM denial, received " ++ show other)
+        request <- readIORef captured
+        fmap shrBody request
+          `shouldBe` Just "Action=ListUsers&Version=2010-05-08&MaxItems=1"
+        fmap (lookup "x-amz-security-token" . shrHeaders) request
+          `shouldBe` Just (Just "tmpToken")
+
+      it "signs one bounded Route 53 control read using the assumed-role session" $ do
+        let handle =
+              either
+                (error . show)
+                id
+                (mkSessionCredentialHandle "ASIAFAKE" "tmpSecret" "tmpToken" (fixtureAwsRegion FixtureUsEast1))
+        captured <- newIORef Nothing
+        let sender request = do
+              writeIORef captured (Just request)
+              respond 200 "<ListHostedZonesResponse><HostedZones /></ListHostedZonesResponse>" request
+        probeListHostedZonesPermission handle sender `shouldReturn` Right ()
+        request <- readIORef captured
+        fmap shrMethod request `shouldBe` Just "GET"
+        fmap shrUrl request
+          `shouldBe` Just "https://route53.amazonaws.com/2013-04-01/hostedzone?maxitems=1"
+        fmap (lookup "x-amz-security-token" . shrHeaders) request
+          `shouldBe` Just (Just "tmpToken")
 
     describe "IAM policy simulation reads IAM's own decision for exactly the asked actions" $ do
       it "encodes the asked actions against one resource and decodes each decision form" $ do
@@ -1105,6 +1336,247 @@ awsNativeClientsSuite =
         all (maybe False (not . BS8.null) . lookup "content-md5" . shrHeaders) captured
           `shouldBe` True
 
+    describe "Phase 5 storage-canary native ownership" $ do
+      it "signs creation with the account namespace and exact tags in the same request" $ do
+        let capture request = do
+              shrMethod request `shouldBe` "PUT"
+              lookup "x-amz-bucket-namespace" (shrHeaders request) `shouldBe` Just "account-regional"
+              lookup "Authorization" (shrHeaders request)
+                `shouldSatisfy` maybe False (BS8.isInfixOf "x-amz-bucket-namespace")
+              shrUrl request `shouldSatisfy` isSuffixOf ("/" <> showBucket)
+              shrBody request `shouldSatisfy` BS8.isInfixOf "<Tags><Tag>"
+              shrBody request `shouldSatisfy` BS8.isInfixOf "<Key>prodbox.io/generation</Key>"
+              shrBody request `shouldSatisfy` BS8.isInfixOf "<Value>01234567890123456789012345678901</Value>"
+              dropAfterSend request
+            showBucket = BS8.unpack (encodeUtf8 (s3BucketNameText (Canary.canaryBucket storageCanaryFixture)))
+        result <- createStorageCanaryBucket baseHandle capture storageCanaryFixture
+        result
+          `shouldBe` Left (AwsAmbiguousOutcome (AmbiguousDispatchFailure "s3:CreateBucket" "reset after write"))
+      it "classifies only the exact owned tags or a positive bucket absence" $ do
+        let observe status body = observeStorageCanaryOwnership baseHandle send storageCanaryFixture
+             where
+              send request = do
+                lookup "x-amz-expected-bucket-owner" (shrHeaders request) `shouldBe` Just "123456789012"
+                respond status body request
+        observe 200 (renderBucketTaggingXml (Canary.canaryOwnershipTags storageCanaryFixture))
+          `shouldReturn` Right S3CanaryBucketOwned
+        observe 404 "<Error><Code>NoSuchBucket</Code></Error>" `shouldReturn` Right S3CanaryBucketAbsent
+        observe 404 "<Error><Code>NoSuchTagSet</Code></Error>"
+          `shouldReturn` Right S3CanaryBucketOwnershipMismatch
+        observe 403 "<Error><Code>AccessDenied</Code></Error>" >>= (`shouldSatisfy` isLeft)
+        observe 404 "" >>= (`shouldSatisfy` isLeft)
+        observe 200 "<Unrelated><Tag><Key>key</Key><Value>value</Value></Tag></Unrelated>"
+          >>= (`shouldSatisfy` isLeft)
+      it "reads the whole owned bucket and preserves version and delete-marker identity" $ do
+        let inventory =
+              storageCanaryVersionInventory
+                ( versionEntry "Version" "outside-canary-keys" "payload-version"
+                    <> versionEntry "DeleteMarker" "fixture%2Fsample" "deletion-version"
+                )
+            send request = do
+              shrUrl request `shouldSatisfy` isSuffixOf "?encoding-type=url&max-keys=100&prefix=&versions="
+              respond 200 inventory request
+        observeStorageCanaryVersions baseHandle send storageCanaryFixture
+          `shouldReturn` Right
+            ( S3VersionPage
+                [ S3ObjectVersion "outside-canary-keys" "payload-version" S3StoredObject
+                , S3ObjectVersion "fixture/sample" "deletion-version" S3DeleteMarker
+                ]
+            )
+      forM_ [("an unsent", refuseConnect), ("an unanswered", dropAfterSend)] $ \(label, failedRead) ->
+        it ("retries " <> label <> " ownership read and requires actual owned-bucket evidence") $ do
+          attempts <- newIORef (0 :: Int)
+          let session =
+                requireFixture $
+                  mkSessionCredentialHandle "ASIAFAKE" "tmpSecret" "tmpToken" (fixtureAwsRegion FixtureUsEast1)
+              send request
+                | "Action=GetCallerIdentity" `BS8.isInfixOf` shrBody request =
+                    respond 200 callerIdentityBody request
+                | "?tagging=" `isSuffixOf` shrUrl request
+                , shrMethod request == "GET" = do
+                    count <- readIORef attempts
+                    writeIORef attempts (count + 1)
+                    if count == 0 then failedRead request else respond 200 storageCanaryTags request
+                | otherwise =
+                    expectationFailure "unexpected request in the canary ownership observation" >> refuseConnect request
+          observeStorageCanaryGoal session send storageCanaryFixture StorageCanaryAbsent
+            `shouldReturn` ProviderEffectNeedsApply "the owned storage-canary bucket remains"
+          readIORef attempts `shouldReturn` 2
+      it "leaves the effect pending after the last unanswered ownership read" $ do
+        attempts <- newIORef (0 :: Int)
+        let session =
+              requireFixture $
+                mkSessionCredentialHandle "ASIAFAKE" "tmpSecret" "tmpToken" (fixtureAwsRegion FixtureUsEast1)
+            send request
+              | "Action=GetCallerIdentity" `BS8.isInfixOf` shrBody request =
+                  respond 200 callerIdentityBody request
+              | "?tagging=" `isSuffixOf` shrUrl request
+              , shrMethod request == "GET" = do
+                  modifyIORef' attempts (+ 1)
+                  dropAfterSend request
+              | otherwise =
+                  expectationFailure "an unanswered ownership observation must never send an effect"
+                    >> refuseConnect request
+        observeStorageCanaryGoal session send storageCanaryFixture StorageCanaryAbsent
+          `shouldReturn` ProviderEffectUnobservable "bucket ownership: the storage-canary AWS observation did not answer"
+        readIORef attempts `shouldReturn` 3
+      it "removes the exact owned bucket after complete empty inventories" $ do
+        removed <- newIORef False
+        let send request
+              | "Action=GetCallerIdentity" `BS8.isInfixOf` shrBody request =
+                  respond 200 callerIdentityBody request
+              | "?tagging=" `isSuffixOf` shrUrl request =
+                  respond 200 storageCanaryTags request
+              | "&uploads=" `isSuffixOf` shrUrl request =
+                  respond 200 storageCanaryEmptyMultipartInventory request
+              | "&versions=" `isSuffixOf` shrUrl request =
+                  respond 200 (storageCanaryVersionInventory "") request
+              | shrMethod request == "DELETE"
+                  && BS8.unpack ("/" <> storageCanaryBucketText) `isSuffixOf` shrUrl request =
+                  writeIORef removed True >> respond 204 "" request
+              | otherwise = respond 400 "<Error><Code>UnexpectedRequest</Code></Error>" request
+            session =
+              requireFixture $
+                mkSessionCredentialHandle "ASIAFAKE" "tmpSecret" "tmpToken" (fixtureAwsRegion FixtureUsEast1)
+        result <- applyStorageCanaryGoal session send storageCanaryFixture StorageCanaryAbsent
+        delivered <- readIORef removed
+        assertMutationInvariant "delete.requires_resource_absence" (result == Right () && delivered)
+      it "independently retains a reported owned version in the audit" $ do
+        let retained = versionEntry "Version" "retained-residue" "residue-version"
+            send request
+              | "?tagging=" `isSuffixOf` shrUrl request = respond 200 storageCanaryTags request
+              | otherwise = respond 200 (storageCanaryVersionInventory retained) request
+        observed <- observeCanaryInventory baseHandle send storageCanaryFixture
+        assertMutationInvariant
+          "observer.rejects_residue"
+          ( observed
+              == Right (S3CanaryInventoryOwned [S3ObjectVersion "retained-residue" "residue-version" S3StoredObject])
+          )
+      it "refuses positive inventory evidence from a truncated version page" $ do
+        let sample = versionEntry "Version" "storage-canary/retained" "sample-version"
+            send request
+              | "?tagging=" `isSuffixOf` shrUrl request = respond 200 storageCanaryTags request
+              | otherwise = respond 200 (storageCanaryVersionPage sample "true") request
+        observeCanaryInventory baseHandle send storageCanaryFixture >>= (`shouldSatisfy` isLeft)
+      it "keeps denied and unanswered inventory unobservable even after an absent ownership read" $ do
+        let observe inventory = observeCanaryInventory baseHandle send storageCanaryFixture
+             where
+              send request
+                | "?tagging=" `isSuffixOf` shrUrl request =
+                    respond 404 "<Error><Code>NoSuchBucket</Code></Error>" request
+                | otherwise = inventory request
+        denied <- observe (respond 403 "<Error><Code>AccessDenied</Code></Error>")
+        unanswered <- observe dropAfterSend
+        assertMutationInvariant "observer.unanswered_is_unobservable" (isLeft denied && isLeft unanswered)
+
+      it "requires an answered refusal of the actual foreign-owner version query" $ do
+        let observe respondToQuery = do
+              let send request = do
+                    shrMethod request `shouldBe` "GET"
+                    shrUrl request `shouldSatisfy` isSuffixOf "&versions="
+                    lookup "x-amz-expected-bucket-owner" (shrHeaders request) `shouldBe` Just "000000000000"
+                    respondToQuery request
+              foreignCanaryInventoryDenied
+                <$> observeStorageCanaryVersionsWithForeignOwner baseHandle send storageCanaryFixture
+        observe (respond 403 "") `shouldReturn` True
+        observe (respond 401 "<Error><Code>AccessDenied</Code></Error>") `shouldReturn` False
+        observe (respond 200 (storageCanaryVersionInventory "")) `shouldReturn` False
+        observe dropAfterSend `shouldReturn` False
+
+      it "requires a complete independent inventory after retrying an unanswered read" $ do
+        attempts <- newIORef (0 :: Int)
+        let send request
+              | "?tagging=" `isSuffixOf` shrUrl request = respond 200 storageCanaryTags request
+              | otherwise = do
+                  modifyIORef' attempts (+ 1)
+                  attempt <- readIORef attempts
+                  if attempt == 1
+                    then dropAfterSend request
+                    else respond 200 (storageCanaryVersionInventory "") request
+        retryUnansweredCanaryRead (observeCanaryInventory baseHandle send storageCanaryFixture)
+          `shouldReturn` Right (S3CanaryInventoryOwned [])
+        readIORef attempts `shouldReturn` 2
+
+    describe "Phase 4 Authority backup exact S3 version retirement" $ do
+      it "binds the owner and exact prefix in a positive version inventory" $ do
+        let answer request = do
+              lookup "x-amz-expected-bucket-owner" (shrHeaders request) `shouldBe` Just "123456789012"
+              lookup "Authorization" (shrHeaders request)
+                `shouldSatisfy` maybe False (BS8.isInfixOf "x-amz-expected-bucket-owner")
+              shrUrl request
+                `shouldSatisfy` isSuffixOf
+                  "/prodbox-shared-backup?encoding-type=url&max-keys=100&prefix=authority-backup-store%2Frun-owned%2F&versions="
+              respond 200 (versionInventory "" "false") request
+        observeS3VersionedPrefix baseHandle answer backupVersionPrefix
+          `shouldReturn` Right S3VersionedPrefixEmpty
+
+      it "distinguishes exact missing bucket from an ambiguous or forbidden read" $ do
+        let observe status body =
+              observeS3VersionedPrefix baseHandle (respond status body) backupVersionPrefix
+        observe 404 "<Error><Code>NoSuchBucket</Code></Error>" `shouldReturn` Right S3VersionedBucketAbsent
+        observe 404 "" >>= (`shouldSatisfy` isLeft)
+        observe 403 "<Error><Code>AccessDenied</Code></Error>" >>= (`shouldSatisfy` isLeft)
+
+      it "refuses invalid, foreign and incomplete inventories before deletion" $ do
+        requests <- newIORef []
+        let validVersion = versionEntry "Version" "authority-backup-store/run-owned/blob" "version-a"
+            foreignVersion = versionEntry "Version" "authority-backup-store/run-owned-other/blob" "version-b"
+            invalidResponses =
+              [ versionInventory foreignVersion "false"
+              , versionInventory (validVersion <> validVersion) "false"
+              , versionInventory "" "true"
+              , versionInventory (validVersion <> "<DeleteMarker>") "false"
+              , versionInventory (versionEntry "Version" "authority-backup-store/run-owned/%zz" "version-a") "false"
+              , versionInventory
+                  (versionEntry "DeleteMarker" "authority-backup-store/run-owned/../neighbor" "version-b")
+                  "false"
+              ]
+        forM_ invalidResponses $ \body -> do
+          let answer request = do
+                modifyIORef' requests (shrMethod request :)
+                respond 200 body request
+          result <- removeS3VersionedPrefixBatch baseHandle answer backupVersionPrefix
+          result `shouldSatisfy` isLeft
+        readIORef requests `shouldReturn` replicate (length invalidResponses) "GET"
+
+      it "removes exact versions and delete markers and checks again after a lost reply" $ do
+        let versions =
+              versionInventory
+                ( versionEntry "Version" "authority-backup-store/run-owned/copy%2B1" "version/a+"
+                    <> versionEntry "DeleteMarker" "authority-backup-store/run-owned/copy%2B1" "null"
+                )
+                "true"
+            lostReply = TransportFailure "reply lost" PossiblySent
+            successful body = Right (HttpOutcome 200 [] body)
+        responses <-
+          newIORef
+            [successful versions, Left lostReply, successful "", successful (versionInventory "" "false")]
+        requests <- newIORef []
+        let answer request = do
+              modifyIORef' requests (<> [request])
+              history <- readIORef responses
+              case history of
+                [] -> fail "unexpected S3 request"
+                firstResponse : rest -> do
+                  writeIORef responses rest
+                  case (shrMethod request, rest) of
+                    ("GET", []) -> pure (successful (versionInventory "" "false"))
+                    _ -> pure firstResponse
+        removeS3VersionedPrefixBatch baseHandle answer backupVersionPrefix
+          `shouldReturn` Right (S3PrefixCleanup 2 [AwsTransportError "reply lost"] (Right S3VersionedPrefixEmpty))
+        sent <- readIORef requests
+        map shrMethod sent `shouldBe` ["GET", "DELETE", "DELETE", "GET"]
+        let versionUrls = map shrUrl (filter ((== "DELETE") . shrMethod) sent)
+        zipWith
+          isSuffixOf
+          [ "/prodbox-shared-backup/authority-backup-store/run-owned/copy%2B1?versionId=version%2Fa%2B"
+          , "/prodbox-shared-backup/authority-backup-store/run-owned/copy%2B1?versionId=null"
+          ]
+          versionUrls
+          `shouldBe` [True, True]
+        map (lookup "x-amz-expected-bucket-owner" . shrHeaders) sent
+          `shouldBe` replicate 4 (Just "123456789012")
+
     describe "Service Quotas request / status read-back" $ do
       it "renders a deterministic request body and target" $ do
         renderQuotaIncreaseBody (QuotaIncreaseRequest "ec2" "L-1216C47A" 64)
@@ -1131,6 +1603,28 @@ awsNativeClientsSuite =
                 (respond 200 "{\"Quota\":{\"QuotaCode\":\"L-1216C47A\",\"Value\":32.0}}")
         result <- getServiceQuota sq "ec2" "L-1216C47A"
         result `shouldBe` Right (ServiceQuotaValue "L-1216C47A" 32.0)
+      it "reads a default only after AWS reports an explicit missing applied quota" $ do
+        requests <- newIORef []
+        let send request = do
+              let target = lookup "x-amz-target" (shrHeaders request)
+              modifyIORef' requests (<> [target])
+              if target == Just (quotaTarget "GetServiceQuota")
+                then respond 400 "{\"__type\":\"NoSuchResourceException\"}" request
+                else respond 200 "{\"Quota\":{\"QuotaCode\":\"L-1216C47A\",\"Value\":32.0}}" request
+        getServiceQuotaWithDefault baseHandle send "ec2" "L-1216C47A"
+          `shouldReturn` Right (ServiceQuotaValue "L-1216C47A" 32.0, "default")
+        readIORef requests
+          `shouldReturn` map (Just . quotaTarget) ["GetServiceQuota", "GetAWSDefaultServiceQuota"]
+      it "does not treat a denied quota read as a default quota" $ do
+        requests <- newIORef []
+        let send request = do
+              modifyIORef' requests (<> [lookup "x-amz-target" (shrHeaders request)])
+              respond 403 "{\"__type\":\"AccessDeniedException\"}" request
+        getServiceQuotaWithDefault baseHandle send "ec2" "L-1216C47A" >>= (`shouldSatisfy` isLeft)
+        readIORef requests `shouldReturn` [Just (quotaTarget "GetServiceQuota")]
+      it "rejects another quota's otherwise valid value" $ do
+        let send = respond 200 "{\"Quota\":{\"QuotaCode\":\"L-DEADBEEF\",\"Value\":32.0}}"
+        getServiceQuotaWithDefault baseHandle send "ec2" "L-1216C47A" >>= (`shouldSatisfy` isLeft)
       it "maps a throttling JSON fault" $ do
         let sq =
               newServiceQuotasClient

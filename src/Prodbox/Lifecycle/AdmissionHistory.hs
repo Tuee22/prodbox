@@ -14,6 +14,7 @@ module Prodbox.Lifecycle.AdmissionHistory
   , RecoveryReason (..)
   , AdmissionVerdict (..)
   , classifyAdmission
+  , awsRetirementJournalOperation
   , noChangeAllowed
   , mutationAllowed
   , renderVerdict
@@ -49,6 +50,7 @@ data RecoveryReason
 data AdmissionVerdict
   = NeverAdmitted
   | AdmittedSettled
+  | AwsRetirementConfirmed
   | -- | Operation identities that are still unresolved.
     AdmittedPending [Text]
   | RecoveryRequired RecoveryReason
@@ -61,8 +63,13 @@ classifyAdmission observation = case observation of
   JournalMissing False -> NeverAdmitted
   JournalRead [] -> NeverAdmitted
   JournalRead operations -> case [name | (name, OperationUnresolved) <- operations] of
-    [] -> AdmittedSettled
+    []
+      | (awsRetirementJournalOperation, OperationSettled) `elem` operations -> AwsRetirementConfirmed
+      | otherwise -> AdmittedSettled
     pending -> AdmittedPending pending
+
+awsRetirementJournalOperation :: Text
+awsRetirementJournalOperation = Text.pack "authority-aws-retirement"
 
 -- | A "nothing to do" answer is licensed only when nothing is unresolved or
 -- unknown.
@@ -70,6 +77,7 @@ noChangeAllowed :: AdmissionVerdict -> Bool
 noChangeAllowed verdict = case verdict of
   NeverAdmitted -> True
   AdmittedSettled -> True
+  AwsRetirementConfirmed -> True
   AdmittedPending _ -> False
   RecoveryRequired _ -> False
 
@@ -82,6 +90,8 @@ renderVerdict :: AdmissionVerdict -> String
 renderVerdict verdict = case verdict of
   NeverAdmitted -> "never-admitted: the journal holds no operation and no history survives; nothing was admitted."
   AdmittedSettled -> "admitted-settled: every recorded operation has settled."
+  AwsRetirementConfirmed ->
+    "aws-retirement-confirmed: the retained Authority recorded absence of the deployment's AWS resources."
   AdmittedPending names ->
     "admitted-pending: unresolved operations "
       ++ show (map Text.unpack names)

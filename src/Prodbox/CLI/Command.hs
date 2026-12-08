@@ -49,6 +49,7 @@ module Prodbox.CLI.Command
   , VaultPkiCommand (..)
   , AwsCredentialsCommand (..)
   , ServicesCommand (..)
+  , ScopedAwsQuotaCommand (..)
   , WorkloadCommand (..)
   , WorkloadOptions (..)
   , validateCoverage
@@ -56,6 +57,7 @@ module Prodbox.CLI.Command
 where
 
 import Data.Text (Text)
+import Numeric.Natural (Natural)
 import Prodbox.Bootstrap.Broker.SecretWorker (SecretWorkerOperation)
 import Prodbox.CLI.Output (writeOutput)
 import Prodbox.ControlPlane.TargetSecretWorkerRuntime
@@ -64,6 +66,7 @@ import Prodbox.ControlPlane.TargetSecretWorkerRuntime
 import Prodbox.Lifecycle.AdminAction.Runner
   ( AdminActionRunnerOptions
   )
+import Prodbox.Lifecycle.Authority.LocalPlatformOperation (LocalRemovalTarget)
 import Prodbox.Lifecycle.AwsRemedy (AwsStackTarget)
 import Prodbox.Lifecycle.CredentialProvisioner.AwsAdminWorker
   ( AwsAdminWorkerOptions
@@ -72,6 +75,7 @@ import Prodbox.Lifecycle.CredentialProvisioner.ExternalMaterialWorker
   ( ExternalMaterialWorkerOptions
   )
 import Prodbox.Lifecycle.ProviderWorker.ProviderWork (ProviderNetworkPurgeMode)
+import Prodbox.Lifecycle.StorageCanary (StorageCanaryAction)
 import Prodbox.Lifecycle.Teardown.LegacyAdoptionLane
   ( AdoptableLegacyStack (..)
   )
@@ -89,9 +93,15 @@ data CommandRequest
   | RunLifecycleStatus
   | RunPlanDelete
   | RunPlanReconcile
+  | RunLocalPlatformReconcile
+  | RunDevGatewayConfig !FilePath !(Maybe String)
   | RunOperations !OperationCommand
   | RunScopedVaultPki !VaultPkiCommand
   | RunAwsCredentials !AwsCredentialsCommand
+  | RunScopedAwsQuota !ScopedAwsQuotaCommand
+  | RunStorageCanary !StorageCanaryAction
+  | RunStorageCanaryRecoveryPlan
+  | RunStorageCanaryRecoveryApply !Text
   | RunServices !ServicesCommand
   | RunScopedVaultMaintenance !VaultMaintenanceCommand
   | RunOrdinaryDelete
@@ -133,21 +143,30 @@ data OperationCommand
 data VaultPkiCommand = ObserveVaultPki | IssueVaultTestCertificate
   deriving (Eq, Show)
 
--- | Read-only view of the generated operational AWS credential. Creating,
--- revoking and showing its scoped policy need the elevated ingress and the
--- Provisioner, which are not delivered yet, so those verbs are not offered.
+-- | Observe, create, exercise or retire the generated operational AWS credential.
 data AwsCredentialsCommand
   = ObserveAwsCredentials
   | VerifyAwsCredentials
   | ReconcileAwsCredentials
   | RevokeAwsCredentials
   | PrivilegesAwsCredentials
+  | ExerciseAwsCredentials
+  | InspectAwsCredentialPolicy
   deriving (Eq, Show)
 
--- | Diagnostics for the platform components. Only the catalog listing exists;
--- desired-state reconcile and delete need the specification and Authority
--- request path and are not offered.
-data ServicesCommand = ListServices | ObserveServices | ServicesLogs !String !Int
+data ScopedAwsQuotaCommand
+  = CheckScopedAwsQuota
+  | RequestScopedAwsQuota !Natural
+  | ObserveScopedAwsQuotaRequests
+  deriving (Eq, Show)
+
+-- | Scoped application diagnostics and Authority-admitted maintenance.
+data ServicesCommand
+  = ListServices
+  | ObserveServices
+  | ServicesLogs !String !Int
+  | DeleteSelectedComponent !LocalRemovalTarget
+  | RestartSelectedRegistry !(Maybe String)
   deriving (Eq, Show)
 
 data VaultOperationConfirmation = VaultOperationConfirmation
@@ -365,8 +384,8 @@ data ClusterK8sCommand
   deriving (Eq, Show)
 
 data ConfigCommand
-  = ConfigSetup PlanOptions
-  | ConfigSetupFreshTest PlanOptions
+  = ConfigSetup PlanOptions (Maybe Natural)
+  | ConfigSetupFreshTest PlanOptions (Maybe Natural)
   | ConfigShow
   | ConfigValidate
   | -- | Sprint 7.17: regenerate the committed Dhall schema files
@@ -414,10 +433,7 @@ data UsersCommand
   deriving (Eq, Show)
 
 data AwsCommand
-  = AwsPolicy PolicyTier
-  | AwsCheckQuotas
-  | AwsRequestQuotas PolicyTier
-  | AwsReapTestEbs Bool
+  = AwsReapTestEbs Bool
   | -- | Sprint 4.110: the provider-enumerated inventory of one stack's declared
     -- field (both stacks when none is named), or the same reads as a read-only
     -- script.
@@ -573,7 +589,6 @@ data TestScope
 data IntegrationSuite
   = IntegrationAll
   | IntegrationCli
-  | IntegrationAwsIam
   | IntegrationDnsAws
   | IntegrationAwsEks
   | IntegrationEnv
@@ -604,7 +619,6 @@ data IntegrationSuite
   | IntegrationKeycloakInvite
   | IntegrationSealedVault
   | IntegrationAwsLifecycle
-  | IntegrationAwsLifecycleCanary
   deriving (Eq, Show)
 
 data CoverageFlags = CoverageFlags

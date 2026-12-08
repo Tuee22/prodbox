@@ -12,12 +12,12 @@ module Prodbox.Control.ProviderIamVerifier
   , providerIamClean
   , renderProviderIamState
   , observeProviderIam
+  , withVerifiedProviderIamProgram
   ) where
 
 import Data.Text (Text)
 import Data.Text qualified as Text
-import Prodbox.Aws.AdminCredentials (acquireAdminAwsCredentials)
-import Prodbox.Aws.CredentialHandle (baseCredentialHandleFromSettings)
+import Prodbox.Aws.CredentialHandle (BaseCredentialHandle, baseCredentialHandleFromSettings)
 import Prodbox.Aws.Native.Iam
   ( IamRoleObservation (..)
   , IamUserObservation (..)
@@ -29,12 +29,18 @@ import Prodbox.Aws.Native.Iam
   )
 import Prodbox.Aws.Native.Sts qualified as NativeSts
 import Prodbox.Aws.Native.Wire (httpSend)
-import Prodbox.ControlPlane.ProviderAssumedRoleSession (lifecycleProviderRoleName)
-import Prodbox.Lifecycle.CredentialProvisioner.ProductionIam
-  ( credentialIamProgramPrincipal
-  , mkScopedLifecycleProviderIamProgram
+import Prodbox.Lifecycle.CredentialProvisioner.AwsAdminPermit
+  ( CredentialIamParameters
+  , credentialIamParametersProgram
+  , credentialIamParametersProviderAccount
+  , credentialIamParametersRegion
   )
-import Prodbox.Vault.Host (TestSecrets (..), loadTestSecrets)
+import Prodbox.Lifecycle.CredentialProvisioner.ProductionIam
+  ( CredentialIamProgram
+  , credentialIamProgramPrincipal
+  , credentialIamProgramRoleName
+  )
+import Prodbox.Settings (Credentials (region))
 
 -- | What AWS holds for the Lifecycle-provider family right now.
 data ProviderIamState = ProviderIamState
@@ -66,46 +72,52 @@ renderProviderIamState state =
 
 -- | Ask AWS. Any read that fails is a failure of the verification, never an
 -- assumed absence.
-observeProviderIam :: FilePath -> IO (Either String ProviderIamState)
-observeProviderIam repoRoot = do
-  secrets <- loadTestSecrets repoRoot
-  admin <- acquireAdminAwsCredentials repoRoot
-  case (secrets, admin) of
-    (Nothing, _) -> pure (Left "verification needs the test-secrets.dhall fixture")
-    (Just (Left refusal), _) -> pure (Left refusal)
-    (_, Left refusal) -> pure (Left refusal)
-    (Just (Right fixture), Right credentials) ->
-      case baseCredentialHandleFromSettings credentials of
-        Left failure -> pure (Left ("elevated credential refused: " ++ show failure))
-        Right handle -> do
-          identity <- NativeSts.getCallerIdentity (NativeSts.newStsClient handle httpSend)
-          case identity of
-            Left failure -> pure (Left ("STS identity read failed: " ++ show failure))
-            Right who ->
-              case mkScopedLifecycleProviderIamProgram
-                (Text.strip (pulumi_state_backend_region fixture))
-                (NativeSts.callerIdentityAccount who)
-                lifecycleProviderRoleName
-                Nothing of
-                Left failure -> pure (Left ("the provider IAM program is invalid: " ++ show failure))
-                Right program -> do
-                  let client = newIamClient handle httpSend
-                      principal = credentialIamProgramPrincipal program
-                  user <- observeUser client principal
-                  role <- observeRole client lifecycleProviderRoleName
-                  case (user, role) of
-                    (Left failure, _) -> pure (Left ("read the provider user: " ++ show failure))
-                    (_, Left failure) -> pure (Left ("read the provider role: " ++ show failure))
-                    (Right IamUserAbsent, Right observedRole) ->
-                      pure (Right (ProviderIamState False 0 [] (rolePresent observedRole)))
-                    (Right (IamUserPresent _), Right observedRole) -> do
-                      keys <- listAccessKeys client principal
-                      policies <- listUserInlinePolicies client principal
-                      pure $ case (keys, policies) of
-                        (Left failure, _) -> Left ("read the provider keys: " ++ show failure)
-                        (_, Left failure) -> Left ("read the provider policies: " ++ show failure)
-                        (Right ks, Right ps) -> Right (ProviderIamState True (length ks) ps (rolePresent observedRole))
+observeProviderIam :: Credentials -> CredentialIamParameters -> IO (Either String ProviderIamState)
+observeProviderIam credentials parameters =
+  withVerifiedProviderIamProgram credentials parameters observeProgram
  where
+  observeProgram handle _ program =
+    case credentialIamProgramRoleName program of
+      Nothing -> pure (Left "the recorded Provider IAM program has no role")
+      Just roleName -> do
+        let client = newIamClient handle httpSend
+            principal = credentialIamProgramPrincipal program
+        user <- observeUser client principal
+        role <- observeRole client roleName
+        case (user, role) of
+          (Left failure, _) -> pure (Left ("read the provider user: " ++ show failure))
+          (_, Left failure) -> pure (Left ("read the provider role: " ++ show failure))
+          (Right IamUserAbsent, Right observedRole) ->
+            pure (Right (ProviderIamState False 0 [] (rolePresent observedRole)))
+          (Right (IamUserPresent _), Right observedRole) -> do
+            keys <- listAccessKeys client principal
+            policies <- listUserInlinePolicies client principal
+            pure $ case (keys, policies) of
+              (Left failure, _) -> Left ("read the provider keys: " ++ show failure)
+              (_, Left failure) -> Left ("read the provider policies: " ++ show failure)
+              (Right ks, Right ps) -> Right (ProviderIamState True (length ks) ps (rolePresent observedRole))
   rolePresent observed = case observed of
     IamRoleAbsent -> False
     _ -> True
+
+-- | Bind the observer to the account and region in the recorded IAM program
+-- before querying the principal by name.
+withVerifiedProviderIamProgram
+  :: Credentials
+  -> CredentialIamParameters
+  -> (BaseCredentialHandle -> Text -> CredentialIamProgram -> IO (Either String a))
+  -> IO (Either String a)
+withVerifiedProviderIamProgram credentials parameters query =
+  case baseCredentialHandleFromSettings credentials of
+    Left failure -> pure (Left ("elevated credential refused: " ++ show failure))
+    Right handle -> do
+      identity <- NativeSts.getCallerIdentity (NativeSts.newStsClient handle httpSend)
+      case identity of
+        Left failure -> pure (Left ("STS identity read failed: " ++ show failure))
+        Right who
+          | Just (NativeSts.callerIdentityAccount who) /= credentialIamParametersProviderAccount parameters
+              || region credentials /= credentialIamParametersRegion parameters ->
+              pure (Left "the elevated IAM verifier names a different account or region")
+          | otherwise -> case credentialIamParametersProgram parameters of
+              Left failure -> pure (Left ("the provider IAM program is invalid: " ++ show failure))
+              Right program -> query handle (NativeSts.callerIdentityAccount who) program

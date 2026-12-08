@@ -10,6 +10,7 @@
 -- configuration constructors.
 module Prodbox.ControlPlane.ProviderProduction
   ( ProviderProductionSession
+  , deniedReadEvidence
   , providerDnsOwnerAuthority
   , publicARecordProgramOutcome
   , sesDnsOwnerAuthority
@@ -60,7 +61,6 @@ import Data.Char (isAsciiLower, isDigit)
 import Data.IORef (IORef, modifyIORef', newIORef, readIORef)
 import Data.List (nub, sort)
 import Data.List.NonEmpty qualified as NonEmpty
-import Data.Map.Strict qualified as Map
 import Data.Maybe (catMaybes, fromMaybe)
 import Data.Set qualified as Set
 import Data.Text (Text)
@@ -76,9 +76,14 @@ import Prodbox.Aws.CredentialHandle
   ( SessionCredentialHandle
   , baseCredentialHandleFromSettings
   )
+import Prodbox.Aws.Native.Iam qualified as NativeIam
 import Prodbox.Aws.Native.Route53 qualified as NativeRoute53
 import Prodbox.Aws.Native.Sts qualified as NativeSts
-import Prodbox.Aws.Native.Wire (AwsClientError, httpSend)
+import Prodbox.Aws.Native.Wire
+  ( AwsClientError (AwsServiceError)
+  , AwsServiceFault (awsFaultCode, awsFaultHttpStatus)
+  , httpSend
+  )
 import Prodbox.Aws.Region (awsGlobalServiceRegion)
 import Prodbox.Aws.StsIdentity (renderStsIdentityEvidence)
 import Prodbox.AwsEnvironment (awsCliSubprocessEnvironment)
@@ -86,6 +91,7 @@ import Prodbox.Capacity.ProviderWorkerBudget (providerWorkerIntentLifetimeMicros
 import Prodbox.ControlPlane.AuthenticatedTransport
   ( AuthenticatedClientTransport
   )
+import Prodbox.ControlPlane.Coordinate (authorityScopeText)
 import Prodbox.ControlPlane.EksClientAuthProjection
   ( eksClientAuthEvidenceMarker
   , encodeEksClientAuthEnvelope
@@ -109,10 +115,11 @@ import Prodbox.ControlPlane.OperationBudget
   , verdictReserveMicros
   )
 import Prodbox.ControlPlane.ProviderAssumedRoleSession
-  ( expectedLifecycleProviderAssumedRoleArn
-  , expectedLifecycleProviderBaseUserArn
+  ( ProviderIamIdentity (..)
   , lifecycleProviderAssumeRoleRequest
   , providerAssumeRoleRequestFor
+  , providerIamBaseUserArn
+  , providerIamSessionArn
   )
 import Prodbox.ControlPlane.ProviderCredentialSession.Internal
   ( ValidatedProviderCredentialSession
@@ -130,6 +137,7 @@ import Prodbox.ControlPlane.ProviderNarrowSession
   ( ApplyFailure (..)
   , ProviderEffectObservation (..)
   , ProviderIntentCapabilities (..)
+  , ProviderIntentOperation (..)
   , ProviderMutation (..)
   , ProviderNarrowSessionRunner (..)
   , ProviderReadOnly (..)
@@ -138,6 +146,11 @@ import Prodbox.ControlPlane.ProviderPulumiConfigProjection
   ( providerPulumiDiffArguments
   , providerPulumiPreviewArguments
   , providerRunMarkerConfiguration
+  )
+import Prodbox.ControlPlane.StorageCanaryProvider
+  ( StorageCanaryGoal (..)
+  , applyStorageCanaryGoal
+  , observeStorageCanaryGoal
   )
 import Prodbox.Error (errorMsg)
 import Prodbox.Http.Client (renderHttpError)
@@ -159,7 +172,6 @@ import Prodbox.Lifecycle.AwsNativeStackFamily
   )
 import Prodbox.Lifecycle.AwsNetworkDependents (deleteSecurityGroupsWithin)
 import Prodbox.Lifecycle.AwsNetworkPurge
-import Prodbox.Lifecycle.AwsProviderRecording qualified as Recording
 import Prodbox.Lifecycle.AwsStackDestroy
   ( PulumiRun
   , StackDestroyWorld (..)
@@ -172,8 +184,6 @@ import Prodbox.Lifecycle.AwsStackDiff
   , decodePulumiStackPreview
   , encodeStackPreviewEvidence
   )
-import Prodbox.Lifecycle.AwsTestCanary qualified as Canary
-import Prodbox.Lifecycle.AwsTestCanaryExecution qualified as CanaryExecution
 import Prodbox.Lifecycle.AwsWait (AwsWaitEnvironment (..))
 import Prodbox.Lifecycle.DnsRecord
   ( AwsAccountId
@@ -233,7 +243,7 @@ import Prodbox.Lifecycle.ProviderWorker.ProviderWork
   , ProviderAuditControl
   , ProviderAuditTarget
   , ProviderCheckpointRef
-  , ProviderIntent (ObserveHomeDns01Records)
+  , ProviderIntent (ObserveHomeDns01Records, PlantTestVpcCanary, StorageCanaryIntent)
   , ProviderIntentCoordinate
   , ProviderNativeStackFamilyRef
   , ProviderNetworkPurgeMode (..)
@@ -289,9 +299,9 @@ import Prodbox.Lifecycle.ProviderWorker.ProviderWork
   , sesRuleSetCaptureBucket
   , sesRuleSetRecipient
   , sesRuleSetRefText
-  , validateTestVpcCanaryRef
   , validationHostedZoneEvidenceFamily
   )
+import Prodbox.Lifecycle.StorageCanary qualified as Canary
 import Prodbox.Lifecycle.TagSweep qualified as TagSweep
 import Prodbox.Lifecycle.TaggedResourceQuery qualified as TaggedResourceQuery
 import Prodbox.Lifecycle.Teardown.AwsNativeStackFamilyAdapter
@@ -369,8 +379,6 @@ data ProviderProductionSession = ProviderProductionSession
   -- A long child is bounded by what is left of it, so the session cannot
   -- expire under a running child.
   , productionSessionNowMicros :: !(IO (Either Text Natural))
-  , productionSessionCanaryEvidence :: !(IORef (Maybe Text))
-  -- ^ Invocation-only scrubbed probe buffer; it grants no lifecycle authority.
   -- ^ The Authority clock the session window is judged against.
   }
 
@@ -388,15 +396,19 @@ sessionWaitEnvironment session =
     }
 
 providerProductionNarrowSession
-  :: VaultSession
+  :: ProviderIamIdentity
+  -> VaultSession
   -> AuthenticatedClientTransport 'LifecycleAuthorityRuntime
   -> IO (Either Text AuthorityEpoch)
   -> IO (Either Text AuthorityTime)
   -> ProviderNarrowSessionRunner IO ProviderProductionSession
-providerProductionNarrowSession vaultSession authorityTransport readAuthorityEpoch authorityNow =
+providerProductionNarrowSession iamIdentity vaultSession authorityTransport readAuthorityEpoch authorityNow =
   ProviderNarrowSessionRunner
     { withProviderNarrowSession = \intent deadline action -> do
-        credentialSession <- readProviderCredentialSession vaultSession
+        credentialSession <-
+          case providerSessionScopeError iamIdentity intent of
+            Nothing -> readProviderCredentialSession vaultSession
+            Just failure -> pure (Left failure)
         case credentialSession of
           Left detail -> pure (Left detail)
           Right resolved -> do
@@ -408,7 +420,9 @@ providerProductionNarrowSession vaultSession authorityTransport readAuthorityEpo
                 -- is derived from the signed deadline, not fixed at the STS floor.
                 assumed <-
                   assumeProviderRoleSession
+                    iamIdentity
                     ( providerAssumeRoleRequestFor
+                        iamIdentity
                         ( planSessionDuration
                             declaredRoleMaximumSeconds
                             (authorityTimeMicros now)
@@ -425,8 +439,7 @@ providerProductionNarrowSession vaultSession authorityTransport readAuthorityEpo
                     startingAt <- clock
                     case startingAt >>= first renderSessionWindowRefusal . sessionWindowMicros expiresAt of
                       Left detail -> pure (Left detail)
-                      Right _ -> do
-                        canaryEvidence <- newIORef Nothing
+                      Right _ ->
                         action
                           (Just (validatedProviderCredentialSessionBindingInternal resolved))
                           ProviderProductionSession
@@ -438,9 +451,20 @@ providerProductionNarrowSession vaultSession authorityTransport readAuthorityEpo
                             , productionSessionAuthorityEpoch = readAuthorityEpoch
                             , productionSessionExpiresAtMicros = expiresAt
                             , productionSessionNowMicros = clock
-                            , productionSessionCanaryEvidence = canaryEvidence
                             }
     }
+
+providerSessionScopeError :: ProviderIamIdentity -> ProviderIntent -> Maybe Text
+providerSessionScopeError identity intent = case intent of
+  PlantTestVpcCanary {} -> Just retiredVpcCanaryMessage
+  StorageCanaryIntent _ scope -> case identity of
+    DeploymentProviderIamIdentity authority
+      | authorityScopeText authority == Canary.canaryAuthorityScope scope -> Nothing
+    _ -> Just "the storage-canary scope differs from the Provider role's deployment"
+  _ -> Nothing
+
+retiredVpcCanaryMessage :: Text
+retiredVpcCanaryMessage = "the VPC canary creation operation was retired"
 
 providerProductionCapabilities
   :: ProviderIntentCapabilities IO ProviderProductionSession
@@ -494,7 +518,12 @@ providerProductionCapabilities =
     , observeProviderReadinessCapability = readinessObservation
     , issueEksClientAuthCapability = eksClientAuthObservation
     , observeEksClusterIdentityCapability = eksClusterIdentityObservation
-    , plantTestVpcCanaryCapability = testVpcCanaryMutation
+    , plantTestVpcCanaryCapability = \_ _ ->
+        ProviderMutation
+          { observeProviderMutation = \_ _ -> pure (ProviderEffectUnobservable retiredVpcCanaryMessage)
+          , applyProviderMutation = \_ _ -> pure (Left (ApplyFailed retiredVpcCanaryMessage))
+          }
+    , storageCanaryCapability = storageCanaryProviderCapability
     , observeNativeStackFamilyCapability = nativeStackFamilyObservation
     , reapNativeStackFamilyCapability = nativeStackFamilyReaperMutation
     , observeAwsAuditCapability = awsAuditObservation
@@ -506,29 +535,56 @@ providerProductionCapabilities =
     , ensureRetainedEbsVolumesCapability = retainedEbsEnsureMutation
     }
 
+storageCanaryProviderCapability
+  :: Canary.StorageCanaryAction
+  -> Canary.StorageCanaryScope
+  -> ProviderIntentOperation IO ProviderProductionSession
+storageCanaryProviderCapability action scope = case action of
+  Canary.CanaryStatus -> ProviderIntentReadOnly $ ProviderReadOnly $ \session _ evidenceBound -> do
+    observed <- observe session StorageCanaryPresent
+    pure $ sealProviderEvidence evidenceBound $ case observed of
+      ProviderEffectSatisfied evidence -> Right evidence
+      ProviderEffectNeedsApply evidence -> Right evidence
+      ProviderEffectUnobservable failure -> Left failure
+  Canary.CanaryReconcile -> mutation StorageCanaryPresent
+  Canary.CanaryDelete -> mutation StorageCanaryAbsent
+  Canary.CanaryReconcileLostCreateReply -> mutation StorageCanaryPresentAfterLostCreateReply
+  Canary.CanaryRetainTestVersion -> mutation StorageCanaryRetainedTestVersion
+ where
+  observe session = observeStorageCanaryGoal (productionSessionCredentialHandle session) httpSend scope
+  mutation goal =
+    ProviderIntentMutation $
+      ProviderMutation
+        { observeProviderMutation = \session _ -> observe session goal
+        , applyProviderMutation = \session _ ->
+            applyStorageCanaryGoal (productionSessionCredentialHandle session) httpSend scope goal
+        }
+
 -- | Deep readiness for the production worker: the exact Provider Vault KV
 -- object must be readable, its base identity must assume the deterministic
 -- registered role, and that temporary session must identify as the expected
 -- assumed-role caller. No ambient AWS source participates.
-providerProductionReady :: VaultSession -> IO Bool
-providerProductionReady vaultSession = do
+providerProductionReady :: ProviderIamIdentity -> VaultSession -> IO Bool
+providerProductionReady iamIdentity vaultSession = do
   credentialSession <- readProviderCredentialSession vaultSession
   case credentialSession of
     Left _ -> pure False
     Right resolved -> do
       assumed <-
         assumeProviderRoleSession
-          lifecycleProviderAssumeRoleRequest
+          iamIdentity
+          (lifecycleProviderAssumeRoleRequest iamIdentity)
           (validatedProviderCredentialSessionCredentialsInternal resolved)
       pure $ case assumed of
         Left _ -> False
         Right _ -> True
 
 assumeProviderRoleSession
-  :: (AwsAccountId -> NativeSts.AssumeRoleRequest)
+  :: ProviderIamIdentity
+  -> (AwsAccountId -> NativeSts.AssumeRoleRequest)
   -> Credentials
   -> IO (Either Text NativeSts.AssumedRoleSession)
-assumeProviderRoleSession requestForAccount credentials =
+assumeProviderRoleSession iamIdentity requestForAccount credentials =
   case baseCredentialHandleFromSettings credentials of
     Left err -> pure (Left ("Provider AWS base credential is invalid: " <> Text.pack (show err)))
     Right baseHandle -> do
@@ -541,7 +597,7 @@ assumeProviderRoleSession requestForAccount credentials =
             Left detail -> pure (Left ("Provider STS returned an invalid account: " <> detail))
             Right account
               | NativeSts.callerIdentityArn identity
-                  /= expectedLifecycleProviderBaseUserArn account ->
+                  /= providerIamBaseUserArn iamIdentity account ->
                   pure (Left "Provider Vault credential names an unexpected base caller")
               | otherwise -> do
                   assumed <- NativeSts.assumeRole stsClient (requestForAccount account)
@@ -559,7 +615,7 @@ assumeProviderRoleSession requestForAccount credentials =
                               /= NativeSts.callerIdentityAccount identity ->
                               Left "Provider assumed-role session changed AWS account"
                           | NativeSts.callerIdentityArn observed
-                              /= expectedLifecycleProviderAssumedRoleArn account ->
+                              /= providerIamSessionArn iamIdentity account ->
                               Left "Provider assumed-role session names an unexpected caller"
                           | otherwise -> Right roleSession
 
@@ -1526,123 +1582,6 @@ nativeStackFamilyReaperMutation ref config admittedIdentities =
               config
               admittedIdentities
     }
-
--- Only the invocation-local scrubbed buffer can complete a plant. A restarted
--- worker may observe shapes, but cannot invent the provider errors a lost
--- invocation failed to return. Cleanup still owns those shapes in that case.
-testVpcCanaryMutation
-  :: ProviderNativeStackFamilyRef
-  -> Canary.TestVpcCanaryRequest
-  -> ProviderMutation IO ProviderProductionSession
-testVpcCanaryMutation ref request =
-  ProviderMutation
-    { observeProviderMutation = \session _ -> do
-        environment <- awsCliSubprocessEnvironment (productionSessionCredentials session)
-        binding <- testCanarySessionBinding environment ref
-        case binding of
-          Left detail -> pure (ProviderEffectUnobservable detail)
-          Right () -> do
-            observed <-
-              CanaryExecution.observeTestVpcCanary (canaryRunWithinSession session environment) request
-            recorded <- readIORef (productionSessionCanaryEvidence session)
-            pure $ case observed of
-              Left detail -> ProviderEffectUnobservable detail
-              Right snapshot -> case (CanaryExecution.canaryPlantComplete snapshot, recorded) of
-                (True, Just evidence) -> ProviderEffectSatisfied evidence
-                _ ->
-                  ProviderEffectNeedsApply
-                    "the closed canary shapes and both captured dependency refusals are required"
-    , applyProviderMutation = \session _ -> failedApply $ do
-        modifyIORef' (productionSessionCanaryEvidence session) (const Nothing)
-        environment <- awsCliSubprocessEnvironment (productionSessionCredentials session)
-        binding <- testCanarySessionBinding environment ref
-        case binding of
-          Left detail -> pure (Left detail)
-          Right () -> do
-            started <- productionSessionNowMicros session
-            case started of
-              Left detail -> pure (Left detail)
-              Right at -> do
-                probeCalls <- newIORef (at, [])
-                result <-
-                  CanaryExecution.plantTestVpcCanary
-                    (runCanaryWithProbeCapture session environment probeCalls)
-                    request
-                case result of
-                  Left detail -> pure (Left detail)
-                  Right _ -> do
-                    (_, calls) <- readIORef probeCalls
-                    let transcript = Recording.ProviderTranscript Recording.LiveCanaryCapture calls
-                        recorded =
-                          Recording.scrubProviderRecording (canaryRecordingNames request) transcript
-                            >>= Recording.canaryPlantRecordingEvidence
-                    case recorded of
-                      Left detail -> pure (Left detail)
-                      Right evidence -> do
-                        modifyIORef' (productionSessionCanaryEvidence session) (const (Just evidence))
-                        pure (Right ())
-    }
-
-testCanarySessionBinding
-  :: [(String, String)] -> ProviderNativeStackFamilyRef -> IO (Either Text ())
-testCanarySessionBinding environment ref = case validateTestVpcCanaryRef ref of
-  Left _ -> pure (Left "test canary received a reference outside the test stack")
-  Right () -> validateNativeStackFamilySession environment ref
-
-canaryRunWithinSession
-  :: ProviderProductionSession -> [(String, String)] -> [String] -> IO ProcessOutput
-canaryRunWithinSession session environment arguments = do
-  now <- productionSessionNowMicros session
-  case now
-    >>= first renderSessionWindowRefusal . sessionWindowMicros (productionSessionExpiresAtMicros session) of
-    Right remaining | remaining >= awsCliChildBoundMicros -> runAws environment arguments
-    _ ->
-      pure
-        (ProcessOutput (ExitFailure 1) "" "test canary has no session window for another bounded AWS child")
-
-runCanaryWithProbeCapture
-  :: ProviderProductionSession
-  -> [(String, String)]
-  -> IORef (Natural, [Recording.ProviderRecordedCall])
-  -> [String]
-  -> IO ProcessOutput
-runCanaryWithProbeCapture session environment probeCalls arguments = do
-  started <- productionSessionNowMicros session
-  output <- canaryRunWithinSession session environment arguments
-  case (take 2 arguments, started) of
-    (["ec2", "delete-security-group"], Right at) -> do
-      (previous, calls) <- readIORef probeCalls
-      let label = case length calls of
-            0 -> "delete-security-group:held"
-            1 -> "delete-security-group:left"
-            _ -> "unexpected-additional-probe"
-          call =
-            Recording.ProviderRecordedCall
-              { Recording.recordedOperation = label
-              , Recording.recordedDelayMicros = at - min at previous
-              , Recording.recordedExitCode = case processExitCode output of
-                  ExitSuccess -> 0
-                  ExitFailure code -> code
-              , Recording.recordedStdout = Text.pack (processStdout output)
-              , Recording.recordedStderr = Text.pack (processStderr output)
-              }
-      modifyIORef' probeCalls (const (at, calls ++ [call]))
-    _ -> pure ()
-  pure output
-
-canaryRecordingNames :: Canary.TestVpcCanaryRequest -> [(Text, Text)]
-canaryRecordingNames request =
-  Map.toList $
-    Map.fromList
-      ( [ (Canary.testCanaryRunScope binding, "recording-cleanup-run")
-        , (Canary.testCanaryStackRunScope binding, "recording-stack-run")
-        , (Canary.testCanaryStackSubmission binding, "recording-stack-submission")
-        , (Canary.canaryInterfaceDescription binding, "recording-canary-interface")
-        ]
-          ++ [(Canary.canaryGroupName binding shape, "recording-canary-group") | shape <- [minBound .. maxBound]]
-      )
- where
-  binding = Canary.testCanaryBinding request
 
 observeNativeStackFamilyForSession
   :: ProviderProductionSession
@@ -2890,14 +2829,25 @@ readinessObservation
   -> ProviderReadOnly IO ProviderProductionSession
 readinessObservation probe = ProviderReadOnly $ \session _ providerBound ->
   sealProviderEvidence providerBound <$> do
-    environment <- awsCliSubprocessEnvironment (productionSessionCredentials session)
     case probe of
       ProviderReadinessStsIdentity -> do
+        environment <- awsCliSubprocessEnvironment (productionSessionCredentials session)
         output <- runAws environment ["sts", "get-caller-identity", "--output", "json"]
         pure $ do
           _ <- firstText (commandSuccess output)
           ("provider-readiness:" <>) <$> stackEvidence output
+      ProviderReadinessDeniedIamRead -> do
+        let handle = productionSessionCredentialHandle session
+        denied <- deniedReadEvidence <$> NativeIam.probeListUsersPermission handle httpSend
+        case denied of
+          Left refusal -> pure (Left refusal)
+          Right evidence -> do
+            allowed <- NativeRoute53.probeListHostedZonesPermission handle httpSend
+            pure $
+              (evidence <> ";route53:ListHostedZones:Allowed")
+                <$ first (const "the Provider permissions probe could not establish Route 53 read access") allowed
       ProviderReadinessRoute53Zone zoneId -> do
+        environment <- awsCliSubprocessEnvironment (productionSessionCredentials session)
         output <-
           runAws environment ["route53", "get-hosted-zone", "--id", Text.unpack zoneId, "--output", "json"]
         pure $ do
@@ -2910,6 +2860,21 @@ readinessObservation probe = ProviderReadOnly $ \session _ providerBound ->
                     <> TextEncoding.decodeUtf8
                       (Base64.encode (TextEncoding.encodeUtf8 (Text.pack payload)))
                 )
+
+-- | A04-01: the provider role must be refused one fixed IAM read. An IAM
+-- access-denied fault is evidence of least privilege. A successful call means the
+-- role is allowed something it must not be (reported as a violation; the call is a
+-- read, so nothing was changed), and any other failure is unobservable, never a
+-- pass.
+deniedReadEvidence :: Either AwsClientError () -> Either Text Text
+deniedReadEvidence result = case result of
+  Right () ->
+    Left "iam:ListUsers was ALLOWED to the provider role: least privilege is violated"
+  Left (AwsServiceError fault)
+    | awsFaultHttpStatus fault == 403
+    , awsFaultCode fault `elem` ["AccessDenied", "AccessDeniedException"] ->
+        Right "provider-readiness-denied:iam:ListUsers:AccessDenied"
+  Left _ -> Left "the denied-read probe could not establish IAM access denial"
 
 -- | Exact EKS control-plane identity observation.  Only a successful
 -- DescribeCluster response can produce an ARN.  Absence is recognized from

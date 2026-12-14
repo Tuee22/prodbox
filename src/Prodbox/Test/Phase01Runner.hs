@@ -16,6 +16,8 @@ module Prodbox.Test.Phase01Runner
   ( runPhase01Scenario
   , runFreshPhase01Scenario
   , runFreshPhase01OnSocket
+  , prepareKind
+  , runWithInput
   , run
   , satisfied
   , hex32
@@ -46,7 +48,7 @@ import Control.Concurrent.Async qualified as Async
 import Data.IORef (IORef, modifyIORef', newIORef, readIORef, writeIORef)
 
 import Control.Exception (IOException, bracket, catch, throwIO, try)
-import Control.Monad (unless)
+import Control.Monad (unless, when)
 import Data.Bifunctor qualified as Bifunctor
 import Data.Bits ((.&.))
 import Data.ByteString qualified as ByteString
@@ -126,6 +128,7 @@ import Prodbox.Control.NetworkEnforcement
   , observeNetworkEnforcementScoped
   )
 import Prodbox.Control.Recreate (probeArchiveRecord)
+import Prodbox.Control.TestRunCleanup (registerSettledTestRun)
 import Prodbox.Error (AppError)
 import Prodbox.Subprocess
   ( BoundedSubprocessLimits (..)
@@ -152,6 +155,7 @@ import Prodbox.Test.NodeRegistryPreparation
 import Prodbox.Test.Qualification.Evidence (PublicEvidenceDigest, hashPublicEvidence)
 import Prodbox.Test.Qualification.SourceIdentity (SourceIdentity)
 import Prodbox.Test.Qualification.SourceManifest (captureSourceIdentity)
+import Prodbox.Test.RunRegistration (settledRunOperation)
 import Prodbox.Test.ScenarioEvidence
   ( EvidenceComparison (..)
   , IndependentScenarioObservation (..)
@@ -802,7 +806,8 @@ scenario selected projection fresh = do
     (_, _, Nothing) -> writeOutputLine "scenario boot identity was unavailable or invalid" >> pure (ExitFailure 2)
     (Right source, Right randomBytes, Just bootId) -> do
       let second = 1000000000
-          budget = ScenarioBudget (started + 1500 * second) (started + 2400 * second) (1024 * 1048576) 1800000000 0
+          budget =
+            ScenarioBudget (started + 1500 * second) (started + 2400 * second) (1024 * 1048576) 1800000000 0 0
           artifacts =
             [ ("kind.tool", digest (maybe "" artifactDigest toolArtifact))
             , ("node.archive", digest (maybe "" artifactDigest nodeArchive))
@@ -1440,6 +1445,7 @@ scenario selected projection fresh = do
       -- The refused reconcile left a half-recorded operation (image loaded,
       -- network create refused). Public delete must settle it so the root is
       -- reusable, not stranded behind an incomplete-removal refusal.
+      removalOperation <- observeKindOwnerFamilyIntent projection
       recoverDelete <- public ["control", "delete", "--yes"]
       recoveredArchive <- try (listDirectory root) :: IO (Either IOException [FilePath])
       adverseDone <- getMonotonicTimeNSec
@@ -1755,7 +1761,7 @@ scenario selected projection fresh = do
                       digest
                         "config setup --fresh-test; control import-artifact node-archive; control import-artifact kind-tool; altered, missing, and foreign-generation imports; control reconcile; control delete --yes; control reconcile; control delete --yes; adverse controls and recovery"
                   , scenarioBudget =
-                      ScenarioBudget (start + 3600 * second) (start + 4200 * second) (1024 * 1048576) 3600000000 0
+                      ScenarioBudget (start + 3600 * second) (start + 4200 * second) (1024 * 1048576) 3600000000 0 0
                   }
               preparationCase =
                 scenarioReport
@@ -1818,7 +1824,13 @@ scenario selected projection fresh = do
             ++ "; history="
             ++ show histories
         )
-      pure (if all snd reports then ExitSuccess else ExitFailure 1)
+      registered <- case settledRunOperation (all snd reports) removalOperation of
+        Just operation ->
+          registerSettledTestRun projection operation (scenarioRunId (bindingFor 1 "lifecycle"))
+        Nothing -> pure False
+      when (all snd reports && not registered) $
+        writeOutputLine "The successful scenario did not register its exact test root for cleanup."
+      pure (if all snd reports && registered then ExitSuccess else ExitFailure 1)
 
 readRandomBytes :: IO (Either String ByteString.ByteString)
 readRandomBytes = do

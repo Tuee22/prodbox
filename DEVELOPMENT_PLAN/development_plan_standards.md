@@ -11,7 +11,7 @@
 
 [README.md → Resume Here](README.md#resume-here) is the only current queue. Work the first incomplete numerical phase. Phase N may depend on completed phases 0 through N−1 and declared external prerequisites. It must not need code from N+1 to validate or close.
 
-There are no backward dependencies, hidden queues, or indefinitely expanding decimal sprints. Use stable tasks inside the owning phase. If a real dependency points forward, correct the boundary/order before introducing a workaround. Later phases extend earlier contracts; they do not silently reverse delete scope, ownership, root isolation, credential ingress, or evidence semantics.
+There are no backward dependencies, hidden queues, or indefinitely expanding decimal sprints. Use stable tasks inside the owning phase. If a real dependency points forward, correct the boundary/order before introducing a workaround. Later phases extend earlier contracts; they do not silently reverse delete scope, ownership, root isolation, credential ingress, or evidence semantics. Each phase owns the bounded lifecycle, host storage included, of the resource families it introduces, so its validation never waits for a later phase; a later phase may extend an earlier contract (for example by registering a component's write threshold) but never takes it over or reverses it.
 
 The accepted engineering contracts describe the target. Current command availability comes from the actual registry/binary. Existing code and historical completion labels are reusable inputs, not proof of the replacement. Every implementation phase activates its completed public slice; the final phase is regression/migration, not the first operational cutover.
 
@@ -29,7 +29,7 @@ The accepted engineering contracts describe the target. Current command availabi
 | Obsolete code/docs/artifact removal | `legacy_tracking_for_deletion.md` |
 | Target service and responsibility catalog | `system-components.md` |
 | Local/AWS projection and resource ownership | `substrates.md` |
-| Evidence storage, identities and availability | `evidence/README.md` |
+| Evidence summaries, identities and local results | `evidence/README.md` |
 
 These Markdown manifests are canonical. Tooling may derive machine-readable views, but must not maintain competing inventories. The old hyphenated ledger and old phase filenames are temporary deprecated forwarding material only; their removal is owned in the new ledger.
 
@@ -56,7 +56,7 @@ Every phase file contains:
 - Introduced resource families and their creation, observation, recovery and deletion obligations.
 - Real happy-path, adverse, interruption/resume and cleanup cases linked by acceptance ID.
 - Independent observers, negative controls and critical mutation IDs with expected assertion failures.
-- Source/build/config identity and evidence availability requirements excluding secret material.
+- Source/build/config identity and the high-level validation summary, excluding secret material.
 - Owned removal rows, documentation changes, completion criteria and remaining work.
 
 Do not give a task an implementation path that does not exist without marking it proposed. Do not list a removed test as current evidence. Optional later capabilities are outside a phase's claim, not skipped requirements counted as passed.
@@ -93,15 +93,17 @@ Elevated AWS input uses the real prompt or the `test-secrets.dhall` prompt simul
 
 Every durable refusal has a bounded self-heal, an exact input requirement, or an explicit supported recovery disposition. Missing evidence is not permission to reset identity or custody.
 
+Host disk is a budgeted resource. The phase that introduces a host storage class owns its bound and its automatic reclaimer, and Phase 1 owns the test-root lifecycle: a live run reserves its measured disk demand before it creates anything, a passing run retires its roots at the end of `test run`, a failed run's settled root stays only within a bounded window, and a root with unsettled or unknown obligations is held until prodbox settles it. Agents reclaim under [AGENTS.md → When host resources run out](../AGENTS.md#when-host-resources-run-out) without asking, never lower a reservation or a component threshold by hand, and never delete a held root; storage never stops a phase. Every later phase declares its scenarios' disk demand and any new storage class in its resource scope. [Storage](../documents/engineering/storage.md#host-disk-budget-and-retention)
+
 ## Evidence and live campaigns
 
-Evidence records scenario/case IDs, source-manifest and binary/image identities, non-secret config projection, environment/deployment/operation scope, commands, timestamps, observations, primary outcome and cleanup. Preserve failed evidence. Never ingest or publicly hash plaintext secrets.
+Evidence records scenario/case IDs, source-manifest and binary/image identities, non-secret config projection, environment/deployment/operation scope, commands, timestamps, observations, primary outcome and cleanup as a high-level validation summary in the owning phase file; that summary and the tracked closure records under `evidence/` are the durable record (operator decision 2026-12-14). Local artifacts under `.test-data` and `.build` are transient and may be deleted once summarized, pass or fail. A failure is summarized, never hidden or rewritten as a success. Never ingest or publicly hash plaintext secrets.
 
 A session makes at most three AWS-spending attempts without a new offline reproducer for the last observed failure. Batch known fixes per image roll. After three consecutive live runs that each stop at a new boundary, review the failure class and sibling states before spending on another run. New-boundary progress is diagnosis, not phase closure.
 
 A defect class closes through a recorded real-behavior regression, the relevant real canary/acceptance, and the declared repeated clean cycles. Two clean cycles are an entry to reliability testing, not proof of permanent correctness. State the actual load, failure schedule, resource envelope, failure domain and repetition/soak budget supported by the evidence.
 
-Ordinary test setup, cleanup, residue injection and recovery use registered prodbox paths. Operator-requested manual changes and fallbacks under the standing [autonomous test cleanup authorization](../AGENTS.md#autonomous-test-cleanup) are hand actions. Record their exact scope and independent postconditions. They can settle failed-run residue, while supported lifecycle qualification requires its own cleanup evidence.
+Ordinary test setup, cleanup, residue injection and recovery use registered prodbox paths. Operator-requested manual changes and fallbacks under the standing [autonomous test cleanup authorization](../AGENTS.md#autonomous-test-cleanup) are hand actions. Record their exact scope and independent postconditions in one line. They can settle failed-run residue, while supported lifecycle qualification requires its own cleanup evidence.
 
 ## Legacy removal ownership
 

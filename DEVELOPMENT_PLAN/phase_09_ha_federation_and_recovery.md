@@ -59,7 +59,7 @@ Dangerous mutants execute offline in an isolated non-secret snapshot. They recei
 
 Gateway/federation test children, exact worker attempts, journal/backup fixtures and bounded network fault resources. Preserve immutable identity and necessary custody until independent retirement; restore normal connectivity and prove each owned cloud/local family clean.
 
-Keep a bounded primary result and cleanup result separately. Preserve the run/operation ID and necessary credentials/custody on incomplete cleanup. Do not delete the test root to hide residue and do not repair resources by hand to qualify a run.
+Keep a bounded primary result and cleanup result separately. On incomplete cleanup the root stays held with its credentials and custody until prodbox settles it; summarize the failure here, and do not repair resources by hand to qualify a run. Declare each live scenario's host disk demand and any new host storage class with its bound and reclaimer, and retire its settled root through the Phase 1 lifecycle under [storage](../documents/engineering/storage.md#host-disk-budget-and-retention).
 
 ## Documentation and removal obligations
 
@@ -75,7 +75,7 @@ Update implemented correspondence and generated references as the active slice c
 ## Completion record
 
 - [ ] All implementation tasks and owned acceptance cases passed.
-- [ ] Source/binary/image/config identity, independent observations, budgets and evidence availability are recorded without secret values.
+- [ ] Source/binary/image/config identity, independent observations, budgets and the high-level validation summary are recorded without secret values.
 - [ ] Required source mutations are killed by intended assertions or carry reviewed equivalence evidence; no invalid/inconclusive substitute is counted.
 - [ ] Exact resource/credential/worker cleanup and retained-state obligations are terminal for the declared scope.
 - [ ] Owned legacy removals and documentation/generated-reference updates are complete.

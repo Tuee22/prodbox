@@ -82,13 +82,15 @@ data ScenarioBinding = ScenarioBinding
   deriving stock (Eq, Show)
 
 -- A zero spend limit is meaningful for an offline/local scenario. The
--- comparison binds these declared limits; it does not enforce them.
+-- comparison binds these declared limits; it does not enforce them. A zero
+-- disk demand means undeclared and is left out of the encoding.
 data ScenarioBudget = ScenarioBudget
   { primaryDeadlineNanos :: !Word64
   , cleanupDeadlineNanos :: !Word64
   , maximumMemoryBytes :: !Word64
   , maximumCpuMicros :: !Word64
   , maximumSpendMicroUsd :: !Word64
+  , maximumDiskBytes :: !Word64
   }
   deriving stock (Eq, Show)
 
@@ -274,13 +276,14 @@ sourceValue source =
 
 budgetValue :: ScenarioBudget -> Aeson.Value
 budgetValue budget =
-  Aeson.object
+  Aeson.object $
     [ "primary_deadline_nanos" Aeson..= primaryDeadlineNanos budget
     , "cleanup_deadline_nanos" Aeson..= cleanupDeadlineNanos budget
     , "memory_bytes" Aeson..= maximumMemoryBytes budget
     , "cpu_micros" Aeson..= maximumCpuMicros budget
     , "spend_micro_usd" Aeson..= maximumSpendMicroUsd budget
     ]
+      ++ ["disk_bytes" Aeson..= maximumDiskBytes budget | maximumDiskBytes budget > 0]
 
 timingValue :: ScenarioTiming -> Aeson.Value
 timingValue timing =

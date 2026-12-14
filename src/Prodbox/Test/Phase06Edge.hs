@@ -44,16 +44,25 @@ import Data.X509.Validation
 import GHC.Clock (getMonotonicTimeNSec)
 import Network.Connection (TLSSettings (TLSSettings))
 import Network.HTTP.Client
-  ( Manager
+  ( CookieJar
+  , HttpException
+  , Manager
   , ManagerSettings (managerConnCount, managerIdleConnectionCount, managerRetryableException)
+  , Request (cookieJar, method, redirectCount, requestBody, requestHeaders)
+  , RequestBody (RequestBodyBS)
+  , Response (responseBody, responseCookieJar, responseHeaders, responseStatus)
+  , brReadSome
+  , createCookieJar
   , managerSetMaxHeaderLength
   , managerSetMaxNumberHeaders
   , managerSetProxy
   , newManager
   , noProxy
+  , parseRequest
+  , withResponse
   )
 import Network.HTTP.Client.TLS (mkManagerSettings)
-import Network.HTTP.Types (Header, Method, renderSimpleQuery)
+import Network.HTTP.Types (Header, Method, renderSimpleQuery, statusCode)
 import Network.Socket
   ( AddrInfo (addrAddress, addrFlags, addrSocketType)
   , AddrInfoFlag (AI_NUMERICHOST)
@@ -75,6 +84,7 @@ import Prodbox.Config.KindPlan (PublicationMapping (publicationListenAddress))
 import Prodbox.Control.PlatformCatalog (kindEdgePublishedHost)
 import Prodbox.Http.Client (defaultHttpConfig, httpRequestRawBoundedWithManager)
 import Prodbox.Settings.Coordinate (ipLiteralText)
+import Prodbox.Test.Phase06Dependency (DependencyOutage (..))
 import System.Timeout (timeout)
 
 withSelectedLocalEdge
@@ -155,6 +165,13 @@ addressBytes info = case addrAddress info of
      in [BS.pack (concatMap bytes [a, b, c, d, e, f, g, h])]
   _ -> []
 
+data Browsed = Browsed
+  { browsedStatus :: !Int
+  , browsedLocation :: !BS.ByteString
+  , browsedBody :: !BS.ByteString
+  , browsedCookies :: !CookieJar
+  }
+
 data AuthenticatedLoadObservation = AuthenticatedLoadObservation
   { authenticatedApiReads :: !Int
   , authenticatedSessionReads :: !Int
@@ -168,12 +185,13 @@ data AuthenticatedLoadObservation = AuthenticatedLoadObservation
 -- validate the issued audience. All inputs are created for the selected test
 -- scope. Diagnostics carry only the failed assertion name.
 observeAuthenticatedRoutes
-  :: Manager
+  :: DependencyOutage
+  -> Manager
   -> String
   -> BS.ByteString
   -> BS.ByteString
   -> IO (Either String AuthenticatedLoadObservation)
-observeAuthenticatedRoutes manager origin credentials sessionId = runExceptT $ do
+observeAuthenticatedRoutes outage manager origin credentials sessionId = runExceptT $ do
   require "the test session identifier is invalid" $
     BS.length sessionId == 32
       && BS.all (\byte -> byte >= 48 && byte <= 57 || byte >= 97 && byte <= 102) sessionId
@@ -203,8 +221,94 @@ observeAuthenticatedRoutes manager origin credentials sessionId = runExceptT $ d
   require "websocket did not publish the scoped payload" (status published == 200)
   let readSession = checkSession websocketHeaders sessionPath payload
   readSession
+  -- Without Redis the same read must fail; with it back, a new round trip works.
+  lost <- liftIO (loseDependency outage)
+  outcome <-
+    liftIO $
+      runExceptT $
+        call "GET" websocketHeaders ("/ws/state" ++ sessionPath) Nothing
+  restored <- liftIO (restoreDependency outage)
+  either throwE pure lost
+  either throwE pure restored
+  require
+    "websocket answered while Redis was absent"
+    (either (const True) ((/= 200) . status) outcome)
+  reconnected <- call "POST" websocketHeaders ("/ws/connect" ++ sessionPath ++ "&reset=true") Nothing
+  require "websocket did not recover its Redis session" (status reconnected == 200)
+  republished <- call "POST" websocketHeaders ("/ws/publish" ++ sessionPath) (Just payload)
+  require "websocket did not publish after recovery" (status republished == 200)
+  readSession
+  observeVsCodeJourney password
   observeLoad (checkApi apiHeaders apiPath) readSession
  where
+  -- The browser journey Envoy's OIDC policy enforces: an anonymous request is
+  -- sent to Keycloak, and signing in there returns the workbench itself.
+  observeVsCodeJourney password = do
+    anonymous <- browse 0 (createCookieJar []) "GET" (origin ++ "/vscode/") [] Nothing
+    require
+      "VS Code did not redirect an anonymous browser to Keycloak"
+      ( browsedStatus anonymous `elem` [302, 303]
+          && "/protocol/openid-connect/auth" `BS.isInfixOf` browsedLocation anonymous
+      )
+    loginPage <- browse 10 (createCookieJar []) "GET" (origin ++ "/vscode/") [] Nothing
+    require "Keycloak did not present a sign-in form" (browsedStatus loginPage == 200)
+    action <-
+      maybe (throwE "the Keycloak sign-in form had no action") pure $
+        formAction (browsedBody loginPage)
+    workbench <-
+      browse
+        10
+        (browsedCookies loginPage)
+        "POST"
+        action
+        [("Content-Type", "application/x-www-form-urlencoded")]
+        (Just (renderSimpleQuery False [("username", "demo-user"), ("password", password)]))
+    require
+      "signing in did not return the VS Code workbench"
+      (browsedStatus workbench == 200 && "workbench" `BS.isInfixOf` browsedBody workbench)
+  formAction page = do
+    let (_, found) = BS.breakSubstring "action=\"" page
+    quoted <- BS.stripPrefix "action=\"" found
+    let encoded = BS8.takeWhile (/= '"') quoted
+    if BS.null encoded then Nothing else Just (BS8.unpack (unescapeAmpersands encoded))
+  unescapeAmpersands text =
+    case BS.breakSubstring "&amp;" text of
+      (before, after)
+        | BS.null after -> before
+        | otherwise -> before <> "&" <> unescapeAmpersands (BS.drop 5 after)
+  browse
+    :: Int
+    -> CookieJar
+    -> Method
+    -> String
+    -> [Header]
+    -> Maybe BS.ByteString
+    -> ExceptT String IO Browsed
+  browse redirects cookies verb url headers payload =
+    ExceptT $ do
+      observed <- try $ do
+        initial <- parseRequest url
+        let request =
+              initial
+                { method = verb
+                , requestHeaders = headers
+                , requestBody = maybe (requestBody initial) RequestBodyBS payload
+                , redirectCount = redirects
+                , cookieJar = Just cookies
+                }
+        timeout 30000000 $ withResponse request manager $ \response -> do
+          body <- brReadSome (responseBody response) 1048576
+          pure
+            Browsed
+              { browsedStatus = statusCode (responseStatus response)
+              , browsedLocation = maybe "" id (lookup "Location" (responseHeaders response))
+              , browsedBody = BL.toStrict body
+              , browsedCookies = responseCookieJar response
+              }
+      pure $ case observed of
+        Right (Just page) -> Right page
+        Right Nothing -> Left "the browser journey exceeded its deadline"
+        Left (_ :: HttpException) -> Left "the browser journey was unobservable"
   checkApi headers path = do
     response <- call "GET" headers path Nothing
     require "the real API token was refused" (status response == 200)

@@ -8,13 +8,13 @@
 > **Purpose**: One retained Authority drives public status/plan/delete/resume. A never-admitted deployment deletes as a truthful no-op while management survives, and missing existing history cannot be relabeled fresh.
 
 **Phase**: 3
-**State**: Complete
+**State**: Active
 **Prerequisites**: Phases 1–2 complete. No AWS account/domain, remote backup bucket, EKS or future cloud adapter is required.
 **Acceptance**: A03-01, A03-02, A03-03, A03-04, A03-05, A03-06 in [acceptance_cases.md](acceptance_cases.md).
-**Critical mutations**: M04, M05 in [mutation_cases.md](mutation_cases.md).
+**Critical mutations**: M04, M05, M18 in [mutation_cases.md](mutation_cases.md).
 **Owned removals**: L08, L09 in [legacy_tracking_for_deletion.md](legacy_tracking_for_deletion.md).
 **Inherited removals**: B029, B042, B051, B066, B074 in [legacy_tracking_for_deletion.md](legacy_tracking_for_deletion.md).
-**Evidence**: [Current validation record](evidence/phase_03_closure_2026_11_26.md). A03-01 to A03-06 and P03-T01 to P03-T06 are done, critical mutations M04 (variants a to d) and M05 are killed, L08, L09, B029, B042, B051, B066 and B074 are removed, and nine inherited rows moved to the phases that deliver their replacements (boundary-correction note in the implementation notes). Dated implementation and validation records below hold the narrative and every failed attempt.
+**Evidence**: [Current validation record](evidence/phase_03_closure_2026_11_26.md). A03-01 to A03-06 and P03-T01 to P03-T06 are done, critical mutations M04 (variants a to d) and M05 are killed, L08, L09, B029, B042, B051, B066 and B074 are removed, and nine inherited rows moved to the phases that deliver their replacements (boundary-correction note in the implementation notes). Dated implementation and validation records below hold the narrative and every failed attempt. Reopened on 2026-12-14 for Authority-aware retirement and a rerun under the Phase 1 storage lifecycle; local test artifacts are not retained, and the dated entries are the record.
 
 [Resume from the numerical queue](README.md#resume-here). Follow [development_plan_standards.md](development_plan_standards.md); this file owns its tasks and closure, not another queue.
 
@@ -1836,6 +1836,21 @@ been reopened for backup content integrity and must be revalidated first.
 
 Fresh admission-history reads authenticate through local/control identity without Vault login/Transit; prove same-Authority metadata startup and read while Vault is sealed. Secret/provider effects remain unavailable without their normal capabilities. A stale projection cannot supply NeverAdmitted.
 
+**2026-12-14 — Reopened for Authority-aware retirement and a lifecycle rerun.**
+[Phase 1](phase_01_cli_contexts_kind_and_evidence.md) reopened on 2026-12-14 to own the bounded test storage lifecycle. Its
+reclaimer holds any root that carries records it cannot classify, and this
+phase introduced the first such records: the Authority journal and its custody.
+Failed roots of Authority-bearing runs therefore stayed forever; on 2026-12-14
+the one-off cleanup had to retire fourteen never-admitted roots
+(13,051,114,695 bytes) by hand from their admission mirrors. This phase now
+classifies its own records for reclamation. The `phase-03` scenario also had no
+fresh-root suite: it ran only from hand-prepared roots, so it never admitted
+disk. It gets one through the shared preparation, and A03-05 is rerun with its
+extended scope.
+
+- [ ] **P03-T07** — Classify Authority-bearing roots for retirement. The non-secret admission mirror decides. A journal with genesis, no operation and no `credentials/` entry is never-admitted, and settles locally once the root's kind objects are absent by recorded ID: control removal answers "Authority unavailable" for such a root. Admitted-settled, admitted-pending and recovery-required roots, and a journal without genesis, stay held for the phase that owns their obligations. This extends the Phase 1 prover (`src/Prodbox/ControlPlane/AdmissionJournalMirror.hs`, `src/Prodbox/Lifecycle/AdmissionHistory.hs`).
+- [ ] **P03-T08** — Add a fresh-root `phase-03` suite through the shared `test run` preparation, admitted before creation. Then revalidate: run `test run phase-03` through automatic retirement, run A03-05 with its extended scope, kill M18 and the affected M04 variants, and pass the canonical gate.
+
 ## Real acceptance and independent observation
 
 After implementing the active slice, run the built operator against explicit owned configs through `prodbox test run phase-03`. This target scenario includes prior accepted cases and the new cases listed below; the runner is delivered in Phase 1. Invoke actual public handlers rather than a second harness-only bring-up/cleanup implementation.
@@ -1846,14 +1861,14 @@ The linked catalog defines the exact real workflow and observer for each case:
 - [x] **A03-02** — sealed-Vault read, restart, adverse identities and exact cleanup qualified in the 19:39 evidence above.
 - [x] **A03-03** — interrupted native journal initialization armed with no journal, never read as fresh, foreign ID refused, exact-ID resume (concurrent duplicates) completed under the original ID; two clean live cycles (07 and 08 runs) with independent reads and exact cleanup, recorded above.
 - [x] **A03-04** — concurrent duplicate resume with one completed owner, missing genesis, corrupt live mirror, replaced journal directory and stale projection all requiring recovery and blocking delete/removal with exact restoration; recorded above.
-- [x] **A03-05** — `control delete` refused for pending and unknown obligations with the plane retained, never-admitted removal and replay, and registered `test cleanup RUN_ID` with a foreign-ID refusal, interrupted replay and unchanged sibling scope; recorded above.
+- [ ] **A03-05** — registered `test cleanup RUN_ID` with a foreign-ID refusal and interrupted replay, and `control delete` refusals for pending and unknown obligations with the plane retained, as qualified on 2026-11-26; plus the 2026-12-14 extension: a never-admitted failed root reclaimed after its window and a pending root held with its plane.
 - [x] **A03-06** — Transit and unlock-bundle rotation, PKI status and real test issuance, and audited ambiguous-init reset through to fresh initialization on the kind topology, with foreign/unconfirmed/stale refusals, independent Vault reads and exact cleanup; two clean cycles, recorded above.
 
 A result is incomplete if its independent read-back, scope/source binding, worker settlement, or required cleanup is unavailable. Fixture-only provider behavior, source scans, manifest rendering, process exit and old receipts cannot close a real-system claim. Actual input prerequisites are declared above; no acceptance result depends on an unimplemented larger phase.
 
 ## Critical source mutations
 
-Run M04, M05 for this phase’s implemented source and applicable delivered adapters, plus affected earlier critical cases. A passing unmodified baseline is required. The actual mutated implementation must compile and trigger its designated unchanged assertion; compilation errors are Invalid, unrelated failures/timeouts are Inconclusive, and a surviving non-equivalent critical fault blocks closure. Record reviewed equivalence exclusions rather than silent skips.
+Run M04, M05 and M18 for this phase’s implemented source and applicable delivered adapters, plus affected earlier critical cases. A passing unmodified baseline is required. The actual mutated implementation must compile and trigger its designated unchanged assertion; compilation errors are Invalid, unrelated failures/timeouts are Inconclusive, and a surviving non-equivalent critical fault blocks closure. Record reviewed equivalence exclusions rather than silent skips.
 
 Dangerous mutants execute offline in an isolated non-secret snapshot. They receive no production roots, real AWS credentials, elevated fixture input, current kubeconfig, unrestricted runtime socket or publication capability. Unmodified outer isolation/cleanup verifies any reviewed disposable local fixture. Real AWS/public-edge evidence uses separately identified unmodified code.
 
@@ -1861,7 +1876,9 @@ Dangerous mutants execute offline in an isolated non-secret snapshot. They recei
 
 Authority journal and metadata, local backup, advanced Vault key/certificate generations and exact operation records. Preserve management trust, unresolved recovery material and bounded completion reports. No cloud resource family is claimed before its implementation phase.
 
-Keep a bounded primary result and cleanup result separately. Preserve the run/operation ID and necessary credentials/custody on incomplete cleanup. Do not delete the test root to hide residue and do not repair resources by hand to qualify a run.
+Host storage: this phase introduced the Authority journal and custody inside test roots. It classifies them for reclamation; a root whose obligations it cannot show settled stays held ([storage contract](../documents/engineering/storage.md#host-disk-budget-and-retention)).
+
+Keep a bounded primary result and cleanup result separately. On incomplete cleanup the root stays held with its credentials and custody until prodbox settles it; summarize the failure here, and do not repair resources by hand to qualify a run.
 
 ## Documentation and removal obligations
 
@@ -1876,12 +1893,13 @@ Update implemented correspondence and generated references as the active slice c
 
 ## Completion record
 
-- [x] All implementation tasks and owned acceptance cases passed.
-- [x] Source/binary/image/config identity, independent observations, budgets and evidence availability are recorded without secret values.
-- [x] Required source mutations are killed by intended assertions or carry reviewed equivalence evidence; no invalid/inconclusive substitute is counted.
-- [x] Exact resource/credential/worker cleanup and retained-state obligations are terminal for the declared scope.
-- [x] Owned legacy removals and documentation/generated-reference updates are complete.
-- [x] Canonical gate and cumulative relevant regressions pass; no hand action is used as qualifying evidence.
+- [ ] All implementation tasks and owned acceptance cases passed, including the 2026-12-14 tasks and the rerun under the Phase 1 lifecycle.
+- [ ] Source/binary/image/config identity, independent observations, budgets and the high-level validation summary are recorded without secret values.
+- [ ] Required source mutations are killed by intended assertions or carry reviewed equivalence evidence; no invalid/inconclusive substitute is counted.
+- [ ] Exact resource/credential/worker cleanup and retained-state obligations are terminal for the declared scope.
+- [ ] Owned legacy removals and documentation/generated-reference updates are complete.
+- [ ] Canonical gate and cumulative relevant regressions pass; no hand action is used as qualifying evidence.
+- [ ] Host storage holds: never-admitted failed roots are reclaimed after their window, held roots stay untouched, and the `phase-03` suite admits before creating anything and leaves no root after passing.
 
 Actual public local/never-admitted and advanced Vault workflows pass, one durable writer survives restart, and all owned legacy routes are retired without depending on later AWS implementation.
 

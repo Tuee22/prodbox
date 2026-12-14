@@ -192,6 +192,7 @@ prodbox
     list
     status
     cleanup
+    storage
     init
     run
     all

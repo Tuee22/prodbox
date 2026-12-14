@@ -238,6 +238,7 @@ library
         Prodbox.Control.PlatformRegistry
         Prodbox.Control.PlatformRegistryMirror
         Prodbox.Control.PlatformRetainedStorage
+        Prodbox.Control.SharedStoreEviction
         Prodbox.Control.PlatformRegistryRestart
         Prodbox.Control.PlatformSelection
         Prodbox.Control.ProviderIamVerifier
@@ -300,6 +301,7 @@ library
         Prodbox.Control.NodeImageIntent
         Prodbox.Control.KindNetworkIntent
         Prodbox.Control.Delete
+        Prodbox.Control.DiskReservationLedger
         Prodbox.Control.HostPorts
         Prodbox.Control.KindController
         Prodbox.Control.KindControllerReceipt
@@ -366,6 +368,8 @@ library
         Prodbox.Control.KindDockerReadProtocol
         Prodbox.Control.KindArchiveTransaction
         Prodbox.Control.TestRunCleanup
+        Prodbox.Control.TestStorageInventory
+        Prodbox.Control.WorkloadRemoval
         Prodbox.Control.TreeInventory
         Prodbox.Control.KindIntent
         Prodbox.Control.KindKubeconfig
@@ -1077,6 +1081,7 @@ library
         Prodbox.Test.MutationDependencyFiles
         Prodbox.Test.MutationDependencyPlan
         Prodbox.Test.MutationDisk
+        Prodbox.Test.MutationDependencyRetirement
         Prodbox.Test.MutationExecutor
         Prodbox.Test.NodeRegistryPreparation
         Prodbox.Test.FixtureTree
@@ -1085,16 +1090,24 @@ library
         Prodbox.Test.Phase03Runner
         Prodbox.Test.Phase04Runner
         Prodbox.Test.Phase05Runner
+        Prodbox.Test.Phase06Dependency
+        Prodbox.Test.Phase06DiskReadings
         Prodbox.Test.Phase06Edge
+        Prodbox.Test.Phase06Endpoints
+        Prodbox.Test.Phase06Gateway
         Prodbox.Test.Phase06MinioEndpoint
         Prodbox.Test.Phase06ObjectStore
         Prodbox.Test.Phase06Persistence
         Prodbox.Test.Phase06PortForward
         Prodbox.Test.Phase06Postgres
         Prodbox.Test.Phase06Pulsar
+        Prodbox.Test.FreshTestRoot
         Prodbox.Test.Phase06Runner
+        Prodbox.Test.Phase06ServiceDeletion
         Prodbox.Test.Phase06Volumes
+        Prodbox.Test.Phase06Workspace
         Prodbox.Test.Phase02Runner
+        Prodbox.Test.RunRegistration
         Prodbox.Test.ScenarioEvidence
         Prodbox.Test.ScenarioEvidenceStore
         Prodbox.Test.TemporalQualification

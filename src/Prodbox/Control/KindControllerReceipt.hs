@@ -27,6 +27,8 @@ module Prodbox.Control.KindControllerReceipt
   , recordFamilyPrePublicationCancellation
   , observeFamilyPrePublicationCancellation
   , matchesRetainedFamilyRequest
+  , earlierBootDomain
+  , startedInEarlierBoot
   , ControllerReceiptObservation (..)
   , recordControllerReceipt
   , observeControllerReceipt
@@ -889,6 +891,20 @@ observeControllerManagerRead bootstrap = do
 withControllerRecoverySettlement :: IO value -> IO (Either String value)
 withControllerRecoverySettlement _ =
   pure (Left "kind controller processing and physical retirement are unconfirmed")
+
+-- | A manager domain recorded before the last restart. Every process, user
+-- unit and runtime directory of that boot is gone. An unreadable boot ID or a
+-- different user proves nothing.
+earlierBootDomain :: Maybe String -> Int -> Identity.HostManagerDomain -> Bool
+earlierBootDomain boot owner domain =
+  maybe False (/= Identity.hostManagerBootId domain) boot
+    && fromIntegral owner == Identity.hostManagerUserId domain
+
+startedInEarlierBoot :: Identity.HostManagerDomain -> IO Bool
+startedInEarlierBoot domain = do
+  boot <- currentBootId
+  owner <- getEffectiveUserID
+  pure (earlierBootDomain boot (fromIntegral owner) domain)
 
 currentBootId :: IO (Maybe String)
 currentBootId = do

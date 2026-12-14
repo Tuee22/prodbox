@@ -5,7 +5,8 @@
 -- | Host-only public build artifacts. No operational AWS credential or retained
 -- Authority state enters this interpreter.
 module Prodbox.Infra.BootstrapImageSourceNative
-  ( BootstrapSourceStage (..)
+  ( removeKilledSourceWrites
+  , BootstrapSourceStage (..)
   , BootstrapSourceError (..)
   , BootstrapSourceArtifact
   , BootstrapSourceEffects (..)
@@ -17,7 +18,7 @@ module Prodbox.Infra.BootstrapImageSourceNative
   ) where
 
 import Control.Exception (IOException, bracket, displayException, onException, try)
-import Control.Monad (unless, void)
+import Control.Monad (forM_, unless, void, when)
 import Control.Monad.Trans.Except (ExceptT (..), runExceptT, throwE)
 import Crypto.Hash (Digest, SHA256, hashlazy)
 import Data.Aeson (Value (..), eitherDecodeStrict', encode, object, (.=))
@@ -27,6 +28,7 @@ import Data.ByteArray.Encoding (Base (Base16), convertToBase)
 import Data.ByteString qualified as ByteString
 import Data.ByteString.Lazy qualified as LazyByteString
 import Data.Char (isAscii, isControl)
+import Data.List (isPrefixOf)
 import Data.Text (Text)
 import Data.Text qualified as Text
 import Data.Text.Encoding qualified as TextEncoding
@@ -48,7 +50,11 @@ import Prodbox.Subprocess
   )
 import System.Directory
   ( createDirectoryIfMissing
+  , doesDirectoryExist
+  , listDirectory
   , makeAbsolute
+  , pathIsSymbolicLink
+  , removePathForcibly
   , renameFile
   )
 import System.Exit (ExitCode (..))
@@ -164,6 +170,7 @@ ensureBootstrapSourceArtifactsWith effects repoRoot architecture =
                         (isRegularFile status && fileOwner status == uid)
                         (ioError (userError "the source build lock is not an owned regular file"))
                       setLock fd (WriteLock, AbsoluteSeek, 0, 0)
+                      removeKilledSourceWrites root
                       runExceptT
                         ( mapM
                             (ensureOne (BootstrapSourceRuntime repoRoot effects) root . (`bootstrapSourceRecipe` architecture))
@@ -173,6 +180,23 @@ ensureBootstrapSourceArtifactsWith effects repoRoot architecture =
             pure $ case leased of
               Left (cause :: IOException) -> Left (BootstrapSourceIo SourceCache (firstLine (displayException cause)))
               Right result -> result
+
+-- | Call only while holding the store lock: every writer holds it, so a
+-- partial file or job directory found here was left by one that was killed.
+removeKilledSourceWrites :: FilePath -> IO ()
+removeKilledSourceWrites root = do
+  entries <- listDirectory root
+  clear root entries
+  kept <- listDirectory root
+  forM_ kept $ \entry -> do
+    let child = root </> entry
+    directory <- doesDirectoryExist child
+    link <- pathIsSymbolicLink child
+    when (directory && not link) $ listDirectory child >>= clear child
+ where
+  clear parent =
+    mapM_ (removePathForcibly . (parent </>))
+      . filter (\name -> any (`isPrefixOf` name) [".bootstrap-partial", "bootstrap-job"])
 
 ensureOne
   :: BootstrapSourceRuntime -> FilePath -> BootstrapSourceRecipe -> Build BootstrapSourceArtifact

@@ -786,6 +786,7 @@ parserForPath path =
           )
     ["test", "init"] -> Just testInitParser
     ["test", "list"] -> Just (pure RunTestList)
+    ["test", "storage"] -> Just (pure RunTestStorage)
     ["test", "status"] -> Just (RunTestStatus <$> strArgument (metavar "RUN_ID"))
     ["test", "cleanup"] -> Just (RunTestCleanup <$> strArgument (metavar "RUN_ID"))
     ["test", "run"] -> Just testRunParser
@@ -3118,6 +3119,12 @@ testGroupSpec =
             ["test", "cleanup", "run-0123456789abcdef0123456789abcdef"]
             "Retire a registered test root and retain its reports."
         ]
+    , leaf
+        "storage"
+        "List retained test roots"
+        "List every retained root under .test-data with its size and whether it is registered for cleanup. Changes nothing."
+        []
+        [example ["test", "storage"] "Inspect retained test roots."]
     , leaf
         "init"
         "Create prodbox.test.dhall"

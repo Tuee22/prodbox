@@ -12,7 +12,8 @@
 | Projection | Placement | Persistent anchor | Deletion contract |
 |---|---|---|---|
 | Production management | Local kind | `.data/<installation-id>` with exact host extra mounts | Retained by ordinary AWS delete; explicit control removal preserves roots |
-| Test management | Separate run-owned local kind | `.test-data/<run-id>` with unique cluster/context/ports | Retire only after the run's cloud/credential cleanup; never reach production |
+| Test management | Separate run-owned local kind | `.test-data/<run-id>` with unique cluster/context/ports | Disk admitted before creation; a passing run's roots retire automatically at the end of `test run`, a failed run's settled root stays within a bounded window, and a root with unsettled obligations is held until prodbox settles it; never reaches production |
+| Shared test store | Host digest store outside every run root, extending the existing `.build` image caches | Content identity per entry | Evicts only positively unreferenced entries within its byte cap; current production and legacy uses of the existing caches count as references |
 | Local application | Distinct namespaces/scopes on selected kind | Declared application volumes under that environment root | Component desired-state removal explicit; ordinary AWS delete reports it separately |
 | AWS application | Optional EKS controlled only by local Authority | Static owned EBS; owned cloud objects and local journal | Ordinary delete removes complete owned AWS scope and updates retained local state |
 | Storage canary | Cheap S3 bucket and versions/markers, not an application cluster | Exact canary identity plus local operation journal | Same shared cloud engine, complete own-family deletion and credential retirement |

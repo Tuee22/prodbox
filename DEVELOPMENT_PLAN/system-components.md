@@ -15,7 +15,7 @@
 |---|---|---|
 | Haskell CLI and typed registry | Explicit public/maintenance/internal requests, config/context selection, truthful outputs; no provider fallback | Authored Dhall and local caller / 1 |
 | Host kind bootstrap adapter | Exact cluster/mount/network/artifact preparation and repair; no cloud resource mutation | Non-secret bootstrap identity and host root generation / 1 |
-| Pinned artifact inventory | Recover management without the registry, cloud, DNS or application platform | `.data` or run-owned artifact root / 1 |
+| Pinned artifact inventory | Recover management without the registry, cloud, DNS or application platform | `.data/<id>/artifacts` (production) or the run root's own imported copy (test, transient with its root) / 1 |
 | Resource/network isolation | Fund management plus concurrent workers and prove actual allow/deny traffic | Explicit quotas/envelopes/CNI and measured checks / 1 |
 | MinIO | Durable scoped object/checkpoint/unlock storage with explicit bootstrap access | Host-backed MinIO volume; test unlock object in exact run / 2 |
 | Vault | Operational secrets, Transit/encryption/PKI; same-data unlock, not implicit reinitialization | Host-backed Vault root / 2; advanced operations 3 |
@@ -27,7 +27,7 @@
 | Admin Action / external-material workers | Closed exceptional action and secret ingress; no arbitrary elevated passthrough | Permit-bound operation and independently settled workload / 4–7 |
 | TLS Retention Adapter | Exact certificate custody/storage/restore with encrypted remote payload and owned lifecycle | Local custody and declared remote objects / 7 |
 | Target Secret Agent | Only allowlisted selected-target secret delivery/retirement; no cloud authority | Scoped target generation and same-operation receipt / local 4–7, EKS 8 |
-| Scenario/evidence/mutation runner | Shared product handlers, owned fixtures, independent read-back and safe mutant isolation | Non-secret result/availability records / 1; real capability cases extend by phase |
+| Scenario/evidence/mutation runner | Shared product handlers, owned fixtures, independent read-back and safe mutant isolation | Non-secret transient result records, summarized in the phase files / 1; Phase 1 owns disk admission, automatic retirement and reclamation, and later phases extend them for the resources they introduce |
 
 The ordinary AWS delete leaves this management projection available. Placement is outside application substrate equivalence; no management Authority moves to EKS. Internal launchers remain authenticated and hidden from ordinary operator help.
 

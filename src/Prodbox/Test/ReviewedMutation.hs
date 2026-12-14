@@ -75,6 +75,19 @@ data ReviewedMutation
   | M09SkipComponentDependencies
   | M09RetainRemovedSelection
   | M09LostPostgresBinding
+  | M15EvictReferenced
+  | M15UnreadableAsUnreferenced
+  | M14AdmitPastHeadroom
+  | M14IgnoreConcurrent
+  | M14SkipStageFence
+  | M14FollowLinks
+  | M14IgnoreRetainedCap
+  | M14IgnoreRetention
+  | M14IgnoreRootIdentity
+  | M14RegisterUnsettled
+  | M15TrustUnverifiedContent
+  | M15KeepSettledDependencies
+  | M15ShareWritableState
   deriving (Eq, Show)
 
 data ReviewedMutationError
@@ -89,6 +102,30 @@ data PreparedMutation = PreparedMutation !PublicEvidenceDigest !ByteString.ByteS
   deriving (Eq, Show)
 
 reviewedSourcePath :: ReviewedMutation -> FilePath
+reviewedSourcePath M15EvictReferenced = "src/Prodbox/Control/SharedStoreEviction.hs"
+reviewedSourcePath M15UnreadableAsUnreferenced = "src/Prodbox/Control/SharedStoreEviction.hs"
+reviewedSourcePath M14AdmitPastHeadroom =
+  "src/Prodbox/Control/PlatformRetainedStorage.hs"
+reviewedSourcePath M14IgnoreConcurrent =
+  "src/Prodbox/Control/PlatformRetainedStorage.hs"
+reviewedSourcePath M14SkipStageFence =
+  "src/Prodbox/Control/PlatformRetainedStorage.hs"
+reviewedSourcePath M14FollowLinks =
+  "src/Prodbox/Control/WorkloadRemoval.hs"
+reviewedSourcePath M14IgnoreRetainedCap =
+  "src/Prodbox/Control/TestStorageInventory.hs"
+reviewedSourcePath M14IgnoreRetention =
+  "src/Prodbox/Control/TestStorageInventory.hs"
+reviewedSourcePath M14IgnoreRootIdentity =
+  "src/Prodbox/Control/TestRunCleanup.hs"
+reviewedSourcePath M14RegisterUnsettled =
+  "src/Prodbox/Test/RunRegistration.hs"
+reviewedSourcePath M15TrustUnverifiedContent =
+  "src/Prodbox/Control/PlatformImages.hs"
+reviewedSourcePath M15ShareWritableState =
+  "src/Prodbox/Config/KindPlan.hs"
+reviewedSourcePath M15KeepSettledDependencies =
+  "src/Prodbox/Test/MutationDependencyRetirement.hs"
 reviewedSourcePath M09LostPostgresBinding =
   "src/Prodbox/Control/PlatformCatalog.hs"
 reviewedSourcePath M09RetainRemovedSelection =
@@ -170,6 +207,32 @@ reviewedSourcePath M04MirrorGenesisAsFresh = "src/Prodbox/ControlPlane/Admission
 reviewedSourcePath M04IgnoreMirrorCommitment = "src/Prodbox/ControlPlane/AdmissionJournalMirror.hs"
 
 reviewedTestPath :: ReviewedMutation -> Text
+reviewedTestPath M15EvictReferenced =
+  "prodbox-unit.P06-T01 platform catalog.never evicts a referenced shared-store entry"
+reviewedTestPath M15UnreadableAsUnreferenced =
+  "prodbox-unit.P06-T01 platform catalog.never evicts an entry whose references are unreadable"
+reviewedTestPath M14AdmitPastHeadroom =
+  "prodbox-unit.P06-T01 platform catalog.never admits a reservation past the filesystem write floor"
+reviewedTestPath M14IgnoreConcurrent =
+  "prodbox-unit.P06-T01 platform catalog.counts other admitted runs against available space"
+reviewedTestPath M14SkipStageFence =
+  "prodbox-unit.P06-T01 platform catalog.refuses a stage whose headroom no longer fits above the write floor"
+reviewedTestPath M14FollowLinks =
+  "prodbox-unit.P06-T01 platform catalog.never follows links out of the removed root"
+reviewedTestPath M14IgnoreRetainedCap =
+  "prodbox-unit.P06-T01 platform catalog.blocks admission over the retained-bytes cap"
+reviewedTestPath M14IgnoreRetention =
+  "prodbox-unit.P06-T01 platform catalog.blocks retirement under a retention record"
+reviewedTestPath M14IgnoreRootIdentity =
+  "prodbox-unit.scenario evidence comparison.resumes a test-root quarantine only for its registered inode"
+reviewedTestPath M14RegisterUnsettled =
+  "prodbox-unit.P06-T01 platform catalog.registers only a published passing run for retirement"
+reviewedTestPath M15TrustUnverifiedContent =
+  "prodbox-unit.P06-T01 platform catalog.never reuses shared content that fails its checksum"
+reviewedTestPath M15ShareWritableState =
+  "prodbox-unit.deployment scope coordinates.kind image and publication validation.gives each test run its own writable node data mount"
+reviewedTestPath M15KeepSettledDependencies =
+  "prodbox-unit.P06-T01 platform catalog.retires the dependency copy only of a settled campaign"
 reviewedTestPath M09LostPostgresBinding =
   "prodbox-unit.P06-T01 platform catalog.binds PostgreSQL claims to named retained volumes of different sizes"
 reviewedTestPath M09RetainRemovedSelection =
@@ -266,6 +329,30 @@ reviewedTestPath M04IgnoreMirrorCommitment =
   "prodbox-unit.admission history.requires recovery when the journal disappears after its genesis reservation was used"
 
 reviewedAssertion :: ReviewedMutation -> Text
+reviewedAssertion M15EvictReferenced = "storage.eviction_preserves_references"
+reviewedAssertion M15UnreadableAsUnreferenced = "storage.unknown_reference_blocks_eviction"
+reviewedAssertion M14AdmitPastHeadroom =
+  "storage.admission_requires_headroom"
+reviewedAssertion M14IgnoreConcurrent =
+  "storage.reservation_counts_concurrent_runs"
+reviewedAssertion M14SkipStageFence =
+  "storage.stage_fence_rechecks_headroom"
+reviewedAssertion M14FollowLinks =
+  "storage.workload_removal_stays_in_root"
+reviewedAssertion M14IgnoreRetainedCap =
+  "storage.retained_cap_blocks_admission"
+reviewedAssertion M14IgnoreRetention =
+  "storage.retention_record_blocks_retirement"
+reviewedAssertion M14IgnoreRootIdentity =
+  "storage.retirement_binds_root_identity"
+reviewedAssertion M14RegisterUnsettled =
+  "storage.retirement_requires_settlement"
+reviewedAssertion M15TrustUnverifiedContent =
+  "storage.shared_content_requires_identity"
+reviewedAssertion M15ShareWritableState =
+  "storage.writable_state_is_per_run"
+reviewedAssertion M15KeepSettledDependencies =
+  "storage.campaign_retires_dependencies"
 reviewedAssertion M09LostPostgresBinding =
   "services.preserves_data_binding"
 reviewedAssertion M09RetainRemovedSelection =
@@ -343,12 +430,38 @@ reviewedAssertion M04MirrorGenesisAsFresh = "lifecycle.uninitialized_mirror_is_n
 reviewedAssertion M04IgnoreMirrorCommitment = "lifecycle.modified_mirror_requires_recovery"
 
 reviewedSourceDigest :: ReviewedMutation -> Text
+reviewedSourceDigest M15EvictReferenced =
+  "b7e21466ce47cd54581f94048ed5c419169052222a46734e52ecb039d9b02712"
+reviewedSourceDigest M15UnreadableAsUnreferenced =
+  "b7e21466ce47cd54581f94048ed5c419169052222a46734e52ecb039d9b02712"
+reviewedSourceDigest M14AdmitPastHeadroom =
+  "afed0a14ed4e8aaff967a569adf6da77ed854a926bec7717d39185d7a2e78439"
+reviewedSourceDigest M14SkipStageFence =
+  "afed0a14ed4e8aaff967a569adf6da77ed854a926bec7717d39185d7a2e78439"
+reviewedSourceDigest M14IgnoreConcurrent =
+  "afed0a14ed4e8aaff967a569adf6da77ed854a926bec7717d39185d7a2e78439"
+reviewedSourceDigest M14FollowLinks =
+  "3c804212b5645302bcf6ae392e1428de056565b57e8296a3225c8795fae8342f"
+reviewedSourceDigest M14IgnoreRetainedCap =
+  "1c14f8483849381bf48f0933e61b071d124c5c54a71616e35b30ae1099c78c02"
+reviewedSourceDigest M14IgnoreRetention =
+  "1c14f8483849381bf48f0933e61b071d124c5c54a71616e35b30ae1099c78c02"
+reviewedSourceDigest M14IgnoreRootIdentity =
+  "8588475b2cdd3c7bf8e2980353b6a91a2062091daa47a058a1dfbd3173c1ced9"
+reviewedSourceDigest M14RegisterUnsettled =
+  "44b5c08e754e994397dd4288873ed69826a8a9ab3dcd8f026ec5cd7d6c9228ab"
+reviewedSourceDigest M15TrustUnverifiedContent =
+  "5d94389dc591dff82e62315125f7bfdde55c808cfeb595aecaf96467937a1e84"
+reviewedSourceDigest M15ShareWritableState =
+  "551d1d6ebf57bdcad6760073c39140716ae89e0a5ca1308b2cc20a01b9de01b1"
+reviewedSourceDigest M15KeepSettledDependencies =
+  "6d3759a01f5c149e79a49efa26ecbb2744d5cd2da9fdb5ab17473a57cea07b3f"
 reviewedSourceDigest M09LostPostgresBinding =
-  "a66f4b51819ea49178a499f22775d1f8e39e8eaaae173b712167ed56e3d58fd1"
+  "4c0351706c2e4172389a80015c50ed9a0f90654919763abf75ac17f2e9d5140a"
 reviewedSourceDigest M09RetainRemovedSelection =
   "6bbc0867a0265ed2e1702439df63dcaf7ee2e7d894a4205c2d0c7895a42494a1"
 reviewedSourceDigest M09SkipComponentDependencies =
-  "da4a87e104d3513e9e6b686345f35cbe6624ec890019c025c364e586c49925a2"
+  "b877adfed98cd3c6570e1c1f3c89af0fae2b6c1561ffae10543523f9fa4df7b1"
 reviewedSourceDigest M07DeleteSkipped =
   "cb926913a6a9ecf497f9925d0ce1a756958a8aa4fb1970befeb73f2fd81ed4dd"
 reviewedSourceDigest M07ReadBackSkipped =
@@ -371,16 +484,16 @@ reviewedSourceDigest M00MissingCurrentSource =
   "e823862ec0a19b2e45734fff6d0fc5d554621eed8a40ef1018e3ce0eff5bf129"
 reviewedSourceDigest M01OverlappingRoots = "cbe991048e8e458a9fb484b50fff0ca4943355a17db29562d350be71f36ddfaa"
 reviewedSourceDigest M01ArtifactBytes = "7284e324f79d558274f7afb567f9f2443920371cc9156128d689bf93de74f4e2"
-reviewedSourceDigest M01UnconfirmedNode = "7036faac60c71259193bb46ab0bda1f7752bb854d81dff5c7de21864ebd292d0"
+reviewedSourceDigest M01UnconfirmedNode = "a2d8a8192fdb6fa34d8d7b7f487983fc9f4c73c72a97f3324500eb77b9b7a3e1"
 reviewedSourceDigest M01UnknownRecreate = "81af68089f13fcc4c3893009ffcac8938d5020f352eb20e4c818d9ca50a49a4b"
 reviewedSourceDigest M01ExternalFamily = "ece7a31811fc8ab93eaddb6ca044bd9f672954878a13415931c3ed1511637461"
-reviewedSourceDigest M01FailedRemoval = "bc0b010a6ab203cf5d7bf4e74316f3583a2807acb42c512469f2cd9becc76381"
+reviewedSourceDigest M01FailedRemoval = "41c9239a7dfd2ef6fcec5732941350382e9b81a0716a5aaedbb6bc8f5b9af498"
 reviewedSourceDigest M01ForeignControl =
-  "7036faac60c71259193bb46ab0bda1f7752bb854d81dff5c7de21864ebd292d0"
+  "a2d8a8192fdb6fa34d8d7b7f487983fc9f4c73c72a97f3324500eb77b9b7a3e1"
 reviewedSourceDigest M01UnboundReceipt =
   "2a7e891c2464c374f4ab15c8b212da8c802063eed09ab797e02485217146f1cf"
 reviewedSourceDigest M01ForeignControllerReceipt =
-  "b8d0a9703e50e4a6289279b760845d148295533fa261187c8eadab4d8f1126ee"
+  "b8b7b2eb9276c9d9306ebae4e8d2a6b08b6a8a9843dbaac5d8605d78d8b56570"
 reviewedSourceDigest M01WrongControllerNode =
   "581ccbbd117ec9ebed9aac3b00df662ada24523673845521b25744794875dc5a"
 reviewedSourceDigest M01ForeignNamespaceCleanup =
@@ -398,14 +511,14 @@ reviewedSourceDigest M01AuthorityUnobservable =
 reviewedSourceDigest M01AuthorityFence =
   "296055972bbab26b243b783cef317f4550528ae22dd87a1b759bf41ec20314fa"
 reviewedSourceDigest M01ReceiptOnlyRemoval =
-  "bc0b010a6ab203cf5d7bf4e74316f3583a2807acb42c512469f2cd9becc76381"
-reviewedSourceDigest M02MissingReport = "e838f617e90537a56bc7ee9af2e113bb9a5bc939dfe95c4c663dece5645b22f1"
+  "41c9239a7dfd2ef6fcec5732941350382e9b81a0716a5aaedbb6bc8f5b9af498"
+reviewedSourceDigest M02MissingReport = "6f2ee7f74e3b9ee59452e790192dd57957a65bff8bf94cbcfff1348435eea7c9"
 reviewedSourceDigest M02StaleSource =
-  "e838f617e90537a56bc7ee9af2e113bb9a5bc939dfe95c4c663dece5645b22f1"
+  "6f2ee7f74e3b9ee59452e790192dd57957a65bff8bf94cbcfff1348435eea7c9"
 reviewedSourceDigest M02WrongScope =
-  "e838f617e90537a56bc7ee9af2e113bb9a5bc939dfe95c4c663dece5645b22f1"
+  "6f2ee7f74e3b9ee59452e790192dd57957a65bff8bf94cbcfff1348435eea7c9"
 reviewedSourceDigest M02FabricatedSuccess =
-  "e838f617e90537a56bc7ee9af2e113bb9a5bc939dfe95c4c663dece5645b22f1"
+  "6f2ee7f74e3b9ee59452e790192dd57957a65bff8bf94cbcfff1348435eea7c9"
 reviewedSourceDigest M03ProductionUnlock = "ca2b33da348d85b5ecd16dd66ff01a6729453b2d7bfe4e4cd3c9ce4f20d4ce09"
 reviewedSourceDigest M03VaultIncarnation = "ca2b33da348d85b5ecd16dd66ff01a6729453b2d7bfe4e4cd3c9ce4f20d4ce09"
 reviewedSourceDigest M03BackupContent = "c04744eb50e05203f065b9b7a075573ea77bfc77aa38b652fbecdae60aa9ffac"
@@ -457,6 +570,32 @@ prepareReviewedMutation mutation bytes
           _ -> Left MutationPatchSiteNotUnique
 
 oldSite :: ReviewedMutation -> Text
+oldSite M15EvictReferenced =
+  "      filter ((== Unreferenced) . entryReference) entries"
+oldSite M15UnreadableAsUnreferenced =
+  "      filter ((== Unreferenced) . entryReference) entries"
+oldSite M14AdmitPastHeadroom =
+  "in available >= claimed && bookieHasWritableStorage total (available - claimed)"
+oldSite M14IgnoreConcurrent =
+  "  let claimed = reservedByOthers + demand"
+oldSite M14SkipStageFence =
+  "stageFenceAdmits total available = diskReservationAdmits total available 0 stageHeadroomBytes"
+oldSite M14FollowLinks =
+  "  , \"-xdev\"\n"
+oldSite M14IgnoreRetainedCap =
+  "  | total <= cap && all testRootComplete retained = Nothing"
+oldSite M14IgnoreRetention =
+  "    Right _ -> True\n    Left failure -> not (isDoesNotExistError failure)"
+oldSite M14IgnoreRootIdentity =
+  "      if observed == registeredRoot record && sameMount"
+oldSite M14RegisterUnsettled =
+  "    | published -> Just operation"
+oldSite M15TrustUnverifiedContent =
+  "        (Right text, Right sum') -> trim text == sum'"
+oldSite M15ShareWritableState =
+  "\"/lib/modules:/lib/modules:ro\", scopeRoot scope ++ \":/var/lib/prodbox\"]"
+oldSite M15KeepSettledDependencies =
+  "    && containers == 0\n"
 oldSite M09LostPostgresBinding =
   "  hostPath: {path: /var/lib/prodbox/postgres/"
 oldSite M09RetainRemovedSelection =
@@ -557,6 +696,32 @@ oldSite M02FabricatedSuccess =
   "  independent <- maybe (Left EvidenceIndependentObservationMissing) Right maybeIndependent\n  require (reportBinding report == expected) EvidenceReportBindingMismatch\n"
 
 newSite :: ReviewedMutation -> Text
+newSite M15EvictReferenced =
+  "      filter ((/= ReferencesUnreadable) . entryReference) entries"
+newSite M15UnreadableAsUnreferenced =
+  "      filter ((`elem` [Unreferenced, ReferencesUnreadable]) . entryReference) entries"
+newSite M14AdmitPastHeadroom =
+  "in available >= claimed && bookieHasWritableStorage total available"
+newSite M14IgnoreConcurrent =
+  "  let claimed = demand + 0 * reservedByOthers"
+newSite M14SkipStageFence =
+  "stageFenceAdmits total available = diskReservationAdmits total available 0 0"
+newSite M14FollowLinks =
+  "  , \"-follow\"\n  , \"-xdev\"\n"
+newSite M14IgnoreRetainedCap =
+  "  | total <= max cap total && all testRootComplete retained = Nothing"
+newSite M14IgnoreRetention =
+  "    Right _ -> False\n    Left failure -> not (isDoesNotExistError failure)"
+newSite M14IgnoreRootIdentity =
+  "      if (observed == registeredRoot record || sameMount) && sameMount"
+newSite M14RegisterUnsettled =
+  "    | published || not published -> Just operation"
+newSite M15TrustUnverifiedContent =
+  "        (Right text, Right sum') -> trim text == sum' || not (null sum')"
+newSite M15ShareWritableState =
+  "\"/lib/modules:/lib/modules:ro\", reverse (dropWhile (/= '/') (reverse (scopeRoot scope))) ++ \"shared:/var/lib/prodbox\"]"
+newSite M15KeepSettledDependencies =
+  "    && containers == 0\n    && containers == 1\n"
 newSite M09LostPostgresBinding =
   "  hostPath: {path: /tmp/prodbox/postgres/"
 newSite M09RetainRemovedSelection =

@@ -42,6 +42,9 @@ module Prodbox.Control.PlatformCatalog
   , applicationVscodeVolumeName
   , applicationVscodeRetainedVolume
   , governanceManifest
+  , governanceManifestFor
+  , fitNamespaceQuota
+  , parseAllocatable
   , PlatformNamespaceQuota (..)
   , platformNamespaceQuota
   , redisNetworkPolicyManifest
@@ -60,10 +63,12 @@ module Prodbox.Control.PlatformCatalog
   , postgresBackupManifest
   , postgresRestoreManifest
   , registryNetworkPolicyManifest
+  , controlPlaneIngressPolicyManifest
   ) where
 
 import Data.Aeson (Value, object, (.=))
 import Data.ByteString qualified as ByteString
+import Data.Char (isDigit)
 import Data.Text qualified as Text
 import Numeric.Natural (Natural)
 import Prodbox.Config.KindPlan (PublicationMapping (..))
@@ -690,19 +695,58 @@ platformNamespaceQuota = PlatformNamespaceQuota 12 4000 4096 8192
 -- requests and limits and the Pod count, and a LimitRange giving every container
 -- a default request and limit so nothing runs unbounded.
 governanceManifest :: String -> ByteString.ByteString
-governanceManifest namespace =
+governanceManifest = governanceManifestFor platformNamespaceQuota
+
+-- | The quota never exceeds what the cluster's nodes can allocate, so a small
+-- host is not promised more than it has.
+fitNamespaceQuota :: Maybe (Natural, Natural) -> PlatformNamespaceQuota
+fitNamespaceQuota allocatable = case allocatable of
+  Nothing -> platformNamespaceQuota
+  Just (cpuMilli, memoryMiB) ->
+    platformNamespaceQuota
+      { quotaCpuRequestsMilli = min (quotaCpuRequestsMilli platformNamespaceQuota) cpuMilli
+      , quotaMemoryRequestsMiB = min (quotaMemoryRequestsMiB platformNamespaceQuota) memoryMiB
+      , quotaMemoryLimitsMiB = min (quotaMemoryLimitsMiB platformNamespaceQuota) memoryMiB
+      }
+
+-- | Sum of node allocatable CPU (milli) and memory (MiB) from lines of
+-- @CPU MEMORY@ quantities; Nothing when any line is unreadable or none exist.
+parseAllocatable :: String -> Maybe (Natural, Natural)
+parseAllocatable output = do
+  let rows = filter (not . null) (lines output)
+  parsed <- traverse row rows
+  if null parsed then Nothing else Just (sum (map fst parsed), sum (map snd parsed))
+ where
+  row line = case words line of
+    [cpu, memory] -> (,) <$> cpuMilli cpu <*> memoryMiB memory
+    _ -> Nothing
+  cpuMilli quantity = case span isDigit quantity of
+    (digits@(_ : _), "m") -> Just (read digits)
+    (digits@(_ : _), "") -> Just (read digits * 1000)
+    _ -> Nothing
+  memoryMiB quantity = case span isDigit quantity of
+    (digits@(_ : _), suffix) -> case suffix of
+      "Ki" -> Just (read digits `div` 1024)
+      "Mi" -> Just (read digits)
+      "Gi" -> Just (read digits * 1024)
+      "" -> Just (read digits `div` 1048576)
+      _ -> Nothing
+    _ -> Nothing
+
+governanceManifestFor :: PlatformNamespaceQuota -> String -> ByteString.ByteString
+governanceManifestFor quota namespace =
   ByteString.pack . map (fromIntegral . fromEnum) . unlines $
     [ "apiVersion: v1"
     , "kind: ResourceQuota"
     , "metadata: {name: platform-quota, namespace: " ++ namespace ++ "}"
     , "spec: {hard: {pods: \""
-        ++ show (quotaPods platformNamespaceQuota)
+        ++ show (quotaPods quota)
         ++ "\", requests.cpu: "
-        ++ show (quotaCpuRequestsMilli platformNamespaceQuota)
+        ++ show (quotaCpuRequestsMilli quota)
         ++ "m, requests.memory: "
-        ++ show (quotaMemoryRequestsMiB platformNamespaceQuota)
+        ++ show (quotaMemoryRequestsMiB quota)
         ++ "Mi, limits.memory: "
-        ++ show (quotaMemoryLimitsMiB platformNamespaceQuota)
+        ++ show (quotaMemoryLimitsMiB quota)
         ++ "Mi}}"
     , "---"
     , "apiVersion: v1"
@@ -1076,3 +1120,27 @@ registryNetworkPolicyManifest =
     , "  - ports: [{protocol: TCP, port: 5000}]"
     , "  egress: []"
     ]
+
+-- | Ingress-only policy for an operator component's control-plane Pods: only the
+-- listed TCP ports accept connections. Egress is left open because these Pods
+-- must reach the API server and, for cert-manager, the issuers; node-network
+-- clients (the API server calling a webhook, the kubelet) are not subject to a
+-- Pod policy. The selector excludes data-plane Pods, whose listener ports are
+-- set at run time.
+controlPlaneIngressPolicyManifest :: String -> String -> String -> [Int] -> ByteString.ByteString
+controlPlaneIngressPolicyManifest namespace name selector ports =
+  ByteString.pack . map (fromIntegral . fromEnum) . unlines $
+    [ "apiVersion: networking.k8s.io/v1"
+    , "kind: NetworkPolicy"
+    , "metadata: {name: " ++ name ++ ", namespace: " ++ namespace ++ "}"
+    , "spec:"
+    , "  podSelector: " ++ selector
+    , "  policyTypes: [Ingress]"
+    , "  ingress:"
+    , "  - ports: [" ++ concatMap' ["{protocol: TCP, port: " ++ show port ++ "}" | port <- ports] ++ "]"
+    ]
+ where
+  concatMap' items = case items of
+    [] -> ""
+    [item] -> item
+    item : rest -> item ++ ", " ++ concatMap' rest

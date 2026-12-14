@@ -1,5 +1,6 @@
 {-# LANGUAGE CApiFFI #-}
 {-# LANGUAGE ForeignFunctionInterface #-}
+{-# LANGUAGE LambdaCase #-}
 {-# LANGUAGE OverloadedStrings #-}
 {-# LANGUAGE ScopedTypeVariables #-}
 
@@ -92,6 +93,7 @@ import Prodbox.Test.MutationDependencies
   ( PreparedMutationDependencies (..)
   , prepareMutationDependencies
   )
+import Prodbox.Test.MutationDependencyRetirement (retireSettledDependencies)
 import Prodbox.Test.MutationDisk
   ( MutationDisk (..)
   , MutationDiskReceipt (..)
@@ -1125,6 +1127,97 @@ catalog =
       (reviewedAssertion M09SkipComponentDependencies)
       []
       MutationKilled
+  , Case
+      "M15a"
+      (Reviewed M15EvictReferenced)
+      (reviewedTestPath M15EvictReferenced)
+      (reviewedAssertion M15EvictReferenced)
+      []
+      MutationKilled
+  , Case
+      "M15b"
+      (Reviewed M15UnreadableAsUnreferenced)
+      (reviewedTestPath M15UnreadableAsUnreferenced)
+      (reviewedAssertion M15UnreadableAsUnreferenced)
+      []
+      MutationKilled
+  , Case
+      "M14a"
+      (Reviewed M14AdmitPastHeadroom)
+      (reviewedTestPath M14AdmitPastHeadroom)
+      (reviewedAssertion M14AdmitPastHeadroom)
+      []
+      MutationKilled
+  , Case
+      "M14b"
+      (Reviewed M14IgnoreConcurrent)
+      (reviewedTestPath M14IgnoreConcurrent)
+      (reviewedAssertion M14IgnoreConcurrent)
+      []
+      MutationKilled
+  , Case
+      "M14h"
+      (Reviewed M14SkipStageFence)
+      (reviewedTestPath M14SkipStageFence)
+      (reviewedAssertion M14SkipStageFence)
+      []
+      MutationKilled
+  , Case
+      "M14c"
+      (Reviewed M14FollowLinks)
+      (reviewedTestPath M14FollowLinks)
+      (reviewedAssertion M14FollowLinks)
+      []
+      MutationKilled
+  , Case
+      "M14d"
+      (Reviewed M14IgnoreRetainedCap)
+      (reviewedTestPath M14IgnoreRetainedCap)
+      (reviewedAssertion M14IgnoreRetainedCap)
+      []
+      MutationKilled
+  , Case
+      "M14e"
+      (Reviewed M14IgnoreRetention)
+      (reviewedTestPath M14IgnoreRetention)
+      (reviewedAssertion M14IgnoreRetention)
+      []
+      MutationKilled
+  , Case
+      "M14f"
+      (Reviewed M14IgnoreRootIdentity)
+      (reviewedTestPath M14IgnoreRootIdentity)
+      (reviewedAssertion M14IgnoreRootIdentity)
+      []
+      MutationKilled
+  , Case
+      "M15e"
+      (Reviewed M15ShareWritableState)
+      (reviewedTestPath M15ShareWritableState)
+      (reviewedAssertion M15ShareWritableState)
+      []
+      MutationKilled
+  , Case
+      "M14g"
+      (Reviewed M14RegisterUnsettled)
+      (reviewedTestPath M14RegisterUnsettled)
+      (reviewedAssertion M14RegisterUnsettled)
+      []
+      MutationKilled
+  , Case
+      "M15d"
+      (Reviewed M15TrustUnverifiedContent)
+      (reviewedTestPath M15TrustUnverifiedContent)
+      (reviewedAssertion M15TrustUnverifiedContent)
+      []
+      MutationKilled
+  , Case
+      "M15c"
+      (Reviewed M15KeepSettledDependencies)
+      (reviewedTestPath M15KeepSettledDependencies)
+      (reviewedAssertion M15KeepSettledDependencies)
+      []
+      MutationKilled
   , -- Calibration: a compiled change the designated test cannot see survives.
     Case
       "calibration-survivor"
@@ -1242,7 +1335,29 @@ phaseFiveCatalog =
 
 phaseSixCatalog :: [Case]
 phaseSixCatalog =
-  filter ((`elem` ["M09a", "M09b", "M09c"]) . caseName) catalog
+  filter
+    ( ( `elem`
+          [ "M09a"
+          , "M09b"
+          , "M09c"
+          , "M15a"
+          , "M15b"
+          , "M14a"
+          , "M14b"
+          , "M14c"
+          , "M14d"
+          , "M14e"
+          , "M14f"
+          , "M14g"
+          , "M14h"
+          , "M15c"
+          , "M15d"
+          , "M15e"
+          ]
+      )
+        . caseName
+    )
+    catalog
 
 runnableCatalog :: [Case]
 runnableCatalog =
@@ -2088,6 +2203,12 @@ runMutationCampaignStatus runId = do
 runMutationCampaignCleanup :: String -> IO ExitCode
 runMutationCampaignCleanup runId = do
   project <- getCurrentDirectory
+  retired <-
+    retireSettledDependencies mutationDockerSocket (project </> ".build" </> "mutants" </> runId)
+  case retired of
+    Right True -> writeOutputLine "Retired the settled campaign's dependency copy."
+    Right False -> pure ()
+    Left failure -> writeOutputLine failure
   result <- withRetainedMutationCampaign 120000000 project runId $ \root stable -> do
     campaign <- getFdStatus root
     creation <- readPrivateMutationRecord root ".mutation-campaign.json" stable
@@ -2102,6 +2223,8 @@ runMutationCampaignCleanup runId = do
         (\(name, _) -> writeOutputLine (name ++ ": unused mutation volume absence confirmed."))
         [item | item@(_, Just True) <- cases]
       pure ExitSuccess
+    Right cases
+      | retired == Right True && all ((/= Just False) . snd) cases -> pure ExitSuccess
     Right cases -> do
       mapM_
         (\(name, _) -> writeOutputLine (name ++ ": retained mutation storage cleanup unconfirmed."))
@@ -2278,6 +2401,7 @@ runMutationCases requested = do
                   )
                 results <- runCasesUntilIncomplete original rootFd stable root dependencies requested
                 let qualified = length results == length requested && all resultQualified results
+                reportDependencyRetirement root qualified
                 writeOutputLine $
                   if qualified
                     then "Mutation campaign completed; retained receipts and prepared inputs: " ++ root
@@ -2293,6 +2417,16 @@ runMutationCases requested = do
       writeOutputLine
         "the pinned node image is not present in the selected Docker daemon; import it first"
         >> pure (ExitFailure 2)
+
+-- A qualified campaign has retired its workers and workspaces, so its copied
+-- dependencies are no longer needed. Receipts stay.
+reportDependencyRetirement :: FilePath -> Bool -> IO ()
+reportDependencyRetirement _ False = pure ()
+reportDependencyRetirement root True =
+  retireSettledDependencies mutationDockerSocket root >>= \case
+    Right True -> writeOutputLine "Retired the settled campaign's dependency copy."
+    Right False -> writeOutputLine "The campaign dependency copy was kept."
+    Left failure -> writeOutputLine failure
 
 -- The private parent may be reused only if it is already owned and private;
 -- a pre-existing campaign directory is never adopted or chmodded.

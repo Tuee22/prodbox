@@ -59,6 +59,7 @@
 | O43 | Canonical dev check, manual tooling, source pinning and useful formal-model correspondence | 0 | [Quality](../documents/engineering/code_quality.md) | Actual adopted checker negatives; toolchain/build proof extends in Phase 1, model/runtime claims in Phase 9 |
 | O44 | Actual fixed local replica selection and resource-fit admission; retain typed fixed/bounded policy validation | 6 | [Resource governance](../documents/engineering/resource_governance.md) | A06-07 real replica reconcile/read-back and invalid local elastic/over-budget rejection |
 | O45 | AWS bounded replica/node policy, Spot price/quota eligibility planning and explicit count reconciliation | 8 | [Resource governance](../documents/engineering/resource_governance.md) | A08-06 real provider price/quota/count observations; no claim of an unwired autonomous autoscaler |
+| O46 | Bounded development-host storage: measured disk admission before live runs, automatic retirement of passing test roots, a bounded failed-root window, holds for unsettled obligations, autonomous reclamation, and transient artifacts summarized in the phase files | 1 | [Storage](../documents/engineering/storage.md#host-disk-budget-and-retention) | A01-09 and A01-10 observations; extensions in A02-07, A03-05, A04-06, A06-08 and A06-09 |
 
 An owning phase establishes an outcome's initial declared scope. Explicit extensions such as EKS service parity or later HA fault domains are separately owned rows above. An earlier phase cannot claim an unimplemented extension, and an extension cannot reverse earlier root, deletion, credential or evidence semantics.
 
@@ -92,5 +93,6 @@ These are disposition records, not an old execution queue. All original text rem
 | Unvalidated macOS/Windows/Lima/WSL/Incus support | No supported claim in this refactor; preserve reusable boundaries and explicitly separate future feature proposals | Phase 0 scope decision, not a hidden prerequisite |
 | Speculative ML/JIT/cache/autoscaling type requirements not used by this product | Remove from mandatory runtime doctrine; actual workload/disk/concurrency budget requirements remain | Phase 0 doctrine; O24 actual resource governance |
 | Account-wide destructive sweep as normal recovery | Remove; exact deployment adoption/cleanup and external ownership boundaries remain | Phase 8 normal routes; Phase 10 legacy import |
+| Indefinitely retained test roots, citation-pinned evidence payloads and per-run copies kept forever | Replace with automatic retirement, a bounded failed-root window, holds only for unsettled obligations, autonomous reclamation and transient artifacts summarized in phase files; per-run copies are transient | O46/Phase 1; L23, L25 to L28 |
 
 No feature may disappear merely because it is absent from a short CLI example. A newly discovered implemented objective gets a row and numerical owner before its source or documentation is removed.

@@ -12,6 +12,7 @@ module Prodbox.Test.Phase02BrokerRunner
   ) where
 
 import Control.Concurrent (threadDelay)
+import Control.Monad (when)
 import Data.Aeson qualified as Aeson
 import Data.Aeson.Key qualified as Key
 import Data.Aeson.KeyMap qualified as KeyMap
@@ -41,7 +42,9 @@ import Prodbox.Config.DeploymentScope
   , scopeRoot
   )
 import Prodbox.Config.KindPlan (renderKindConfig)
+import Prodbox.Control.KindIntent (observeKindOwnerFamilyIntent)
 import Prodbox.Control.ManagementPolicy (managementNamespace)
+import Prodbox.Control.TestRunCleanup (registerSettledTestRun)
 import Prodbox.Subprocess
   ( BoundedSubprocessLimits (..)
   , ProcessOutput (..)
@@ -59,6 +62,7 @@ import Prodbox.Test.Phase01Runner
   , scenarioReport
   )
 import Prodbox.Test.Qualification.SourceManifest (captureSourceIdentity)
+import Prodbox.Test.RunRegistration (settledRunOperation)
 import Prodbox.Test.ScenarioEvidence
   ( ScenarioBinding (..)
   , ScenarioBudget (..)
@@ -103,7 +107,8 @@ scenario selected projection = do
     (_, Left failure) -> writeOutputLine ("scenario entropy refused: " ++ failure) >> pure (ExitFailure 2)
     (Right source, Right randomBytes) -> do
       let second = 1000000000
-          budget = ScenarioBudget (started + 2400 * second) (started + 3000 * second) (2048 * 1048576) 2400000000 0
+          budget =
+            ScenarioBudget (started + 2400 * second) (started + 3000 * second) (2048 * 1048576) 2400000000 0 0
           artifacts =
             [ ("kind.tool", digest (maybe "" artifactDigest (bootstrapKindTool projection)))
             , ("node.archive", digest (maybe "" artifactDigest (bootstrapNodeArtifact projection)))
@@ -295,6 +300,7 @@ scenario selected projection = do
         loginAs "prodbox-bootstrap-broker" "bootstrap-broker" "prodbox-bootstrap-broker"
       loginOther <- loginAs "prodbox-token-accessor-auditor" managementNamespace "default"
       case5Done <- getMonotonicTimeNSec
+      removalOperation <- observeKindOwnerFamilyIntent projection
       deleteRun <- publicWith ["control", "delete", "--yes"] ByteString.empty
       absent <- independentAbsence (bootstrapRuntimeSocket projection) cluster
       retained <- independentHostData root generation (bootstrapNodeArtifact projection)
@@ -389,4 +395,10 @@ scenario selected projection = do
               ]
       reports <- mapM (publishScenario project) [case1, case2, case3, case4, case5]
       writeOutputLine (unlines (map fst reports))
-      pure (if all snd reports then ExitSuccess else ExitFailure 1)
+      registered <- case settledRunOperation (all snd reports) removalOperation of
+        Just operation ->
+          registerSettledTestRun projection operation (scenarioRunId (bindingFor 1 "initialize"))
+        Nothing -> pure False
+      when (all snd reports && not registered) $
+        writeOutputLine "The successful scenario did not register its exact test root for cleanup."
+      pure (if all snd reports && registered then ExitSuccess else ExitFailure 1)

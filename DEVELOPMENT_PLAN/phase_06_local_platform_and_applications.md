@@ -9,10 +9,10 @@
 
 **Phase**: 6
 **State**: Active
-**Prerequisites**: Phase 5 complete for numerical execution. The local composition consumes the Phase 3 control plane, pinned local images and declared host capacity. Local application proof uses local identities and endpoints.
-**Acceptance**: A06-01, A06-02, A06-03, A06-04, A06-05, A06-06, A06-07 in [acceptance_cases.md](acceptance_cases.md).
-**Critical mutations**: M09 in [mutation_cases.md](mutation_cases.md).
-**Owned removals**: L12 in [legacy_tracking_for_deletion.md](legacy_tracking_for_deletion.md).
+**Prerequisites**: Phase 5 complete for numerical execution. The local composition consumes the Phase 3 control plane, pinned local images and declared host capacity, including free disk for the measured reservation ([storage](../documents/engineering/storage.md#host-disk-budget-and-retention)). Local application proof uses local identities and endpoints.
+**Acceptance**: A06-01, A06-02, A06-03, A06-04, A06-05, A06-06, A06-07, A06-08, A06-09 in [acceptance_cases.md](acceptance_cases.md).
+**Critical mutations**: M09, M14, M15 in [mutation_cases.md](mutation_cases.md).
+**Owned removals**: L12, L25 in [legacy_tracking_for_deletion.md](legacy_tracking_for_deletion.md).
 **Inherited removals**: B017, B018, B022, B024, B027, B044, B061, B067, B068 in [legacy_tracking_for_deletion.md](legacy_tracking_for_deletion.md).
 **Evidence**: Phase 5 closed on 2026-12-07. The existing local catalog, image and platform adapters and diagnostic commands are implementation inputs. Current public application acceptance and isolated mutations remain open. [Phase 5 validation](evidence/phase_05_validation_2026_12_07.md).
 
@@ -26,10 +26,12 @@ Only capabilities delivered through this phase may be active in its public comma
 
 ## Ordering note (2026-11-27)
 
-This phase's declared scope needs no AWS input: its prerequisites name pinned
-local images and host capacity, and it states that local application proof does
-not require a public domain, ACME, SES or EKS. Its dependence on Phase 5 was the
-plan's numerical order, not a deliverable it consumes. Phase 4 is `Blocked` on
+This phase's declared scope needs no AWS input; the storage regression reruns
+added on 2026-12-08 moved to their owning phases on 2026-12-14:
+its prerequisites name pinned local images and host capacity, and it states that
+local application proof does not require a public domain, ACME, SES or EKS.
+Its dependence on Phase 5 was the plan's numerical
+order, not a deliverable it consumes. Phase 4 is `Blocked` on
 operator-owned inputs (`test-secrets.dhall` and a declared AWS test account) and
 Phase 5 waits behind it, and the stop condition for this work is progress or
 impossibility, so the prerequisite is relaxed to Phase 3 and this phase is
@@ -598,7 +600,7 @@ retirement still fences both routes. Earlier provider-facing submissions and
 schema 1 proposals remain fenced after retirement. An unchanged Authority
 test scenario now checks the distinction on both sides of the terminal
 transition. A live post-retirement application reconciliation is still due.
-[Ordinary deletion](../documents/engineering/storage.md#deletion-and-retention),
+[Ordinary deletion](../documents/engineering/storage.md#retention-and-destruction),
 [Authority admission](../src/Prodbox/Lifecycle/Authority/Admission.hs#L1343).
 
 **2026-12-07 03:41Z — Validation capacity after full settlement.** The exact
@@ -2412,14 +2414,869 @@ as `original-operator`. The installed operator matches the recovery
 build. The remaining real acceptance stays open pending the capacity
 and independent LAN inputs above.
 
+**2026-12-08 — Development host storage decision.** The 02:47Z cold
+replay stopped at BookKeeper's write threshold after Docker prune had
+raised free space to 28.4 GB. A read-only audit of the host then found
+that prodbox's own retained data, not Docker, fills the shared
+filesystem. `.test-data` held 95.18 GB in 135 run roots and `.build`
+held 33.44 GB; Docker held 9.7 GB. About 72 percent of `.test-data` was
+duplicate reproducible bytes: 3,450 registry blob files with 682
+distinct digests, 27 copies of `artifacts/node.tar`, 94 of the kind
+binary, 37 of the Vault archive and 38 of the runtime archive (14 and 16
+of them gzip-compressed by earlier hand actions). Only five roots were
+ever retired through `test cleanup RUN_ID`, on 2026-11-25 and 26, and
+no current root holds a retirement record. In 117 roots, entries written
+by workloads under other UIDs make the retirement tree check in
+`src/Prodbox/Control/TreeInventory.hs` refuse. Retained growth was about
+9 GB per day. The 26,000,000,000-byte launch minimum, the
+16,200,000,000-byte stage fence and Phase 5's 5,500,000,000-byte gate
+live only in hand-written `.build` launchers. The product admits free
+space only through the BookKeeper floor in
+`src/Prodbox/Control/PlatformRetainedStorage.hs`;
+`src/Prodbox/Control/NodeArchiveStage.hs` only preallocates its own
+staged node archive, and status samples headroom without admitting
+against it. The Phase 1 envelope compares declared storage demand with
+total filesystem size. Docker's 7.25 GB of layers outside every image chain belong to
+the sibling `~/functional-infrastructure` project and stay outside
+prodbox's authority.
+
+The policy is adopted in
+[storage](../documents/engineering/storage.md#host-disk-budget-and-retention)
+and [AGENTS.md](../AGENTS.md#when-host-resources-run-out). This phase owns
+its implementation through P06-T07 to P06-T10, A06-08, A06-09, M14, M15,
+L23 to L27 and objective O46, by the operator's choice. No earlier phase
+reopens. No Phase 0 to 5 claim has a reproducible regression: root
+retention is asserted behavior (A01-02, A03-05, the runner observations
+`host.data-retained` and `preparation.artifacts-retained`, and the
+storage retention table). Retiring Phase 1 roots would need Phase 3's
+retirement code, a forward dependency the
+[standards](development_plan_standards.md#execution-order-and-authority)
+forbid, and the policy itself is new scope. The 2026-12-07 hand actions
+that altered the Phase 4 and Phase 5 qualifying roots are recorded here
+as an evidence-integrity defect, not as precedent. The affected earlier
+scenarios are rerun once under the completion record below; a rerun that
+fails on unchanged code reopens its owning phase. The operator also
+approved one-root container removal of workload-owned files under the
+safeguards in AGENTS.md.
+
+These roots stay protected until the condition named for each holds;
+a root without a named condition stays protected until P06-T07 records
+its disposition:
+`run-10c129ebe5921922e56457c03f8adabf` and
+`run-ff8b20a5d1662ee55e746c55a9703294` hold admitted-pending Authority
+operations, and their leaked networks stay with them;
+`run-ebb5d6bb08f4e50c4785e7c078a38572`,
+`run-fa8a593adfe29d274c8361eef025474d` and
+`run-7be77383cd79d6db4efe873aa59b716d` are refused scopes;
+`run-7ae426bc5f920fb9fb91a516f104e4f7` and
+`run-bb421a1b77e485ca7ff662d7118b8877` source artifacts for the hand
+launchers until P06-T08 imports verified copies;
+`run-de6831f70f1ce27b8267ba10e4f7f705` holds the `config/prodbox.dhall`
+whose digest the Phase 4 closure cites, until that file is preserved
+outside the root; `run-9bafd63392a5a50f38e7568d3c848451` and
+`run-a032d3fce26e5720d644f78fb1dcf16d` are the Phase 5 qualifying roots;
+and `.test-data/legacy-aggregate` is original-install scope. Those two
+Phase 5 roots hold gzip bytes under `.tar` names after the 2026-12-07
+hand action. Eleven `prodbox-t-run-*` networks created on 2026-12-02
+were orphaned when the 2026-12-05 hand action removed only their
+containers and volumes; nine belong to roots that may settle and two to
+the pending-operation roots above. At adoption the 63 receipt-settled
+roots held 44.0 GB, of which 31.7 GB is workload-owned; the other 72
+roots held 51.2 GB and need per-root proof.
+
+Cited evidence is no longer on this host. Phase 1's A01-07 campaigns
+`1783840184764378` and `1827568496146719` and Phase 2's three cited
+campaigns match the 2026-11-27 removal of all but the three newest
+`.build/mutants` campaigns recorded in this phase. Phase 2's two
+qualifying roots were removed by the action recorded in
+`.build/handaction-testroots-20261202.txt`. Neither action checked
+citations. No record names the remover of the 19 `.build` paths cited by
+the Phase 0 validation or of the `.build/sprint-*` inputs cited by L20
+and B001 to B012. P06-T10 records availability notes; prior results are
+not rewritten.
+
+The P06-T09 reservation supersedes the hand-written thresholds; the
+scripts stay unchanged as evidence (L26). The 29.46 GB figure, 16.97 GB
+drawn before BookKeeper started plus its 12,489,606,554-byte floor on
+this filesystem, is a lower bound for a cold full-catalog launch, not a
+budget. Until P06-T09 measures a complete cold replay, the exhaustion
+runbook compares free space with that lower bound. At adoption the
+filesystem had 21.3 GB available, 8.8 GB above the BookKeeper floor, so
+the storage tasks precede the fresh retained-data replay.
+
+**2026-12-08 — P06-T07 first slice: Phase 6 registers a passing root.**
+`src/Prodbox/Test/Phase06Runner.hs` now reads the kind owner-family
+intent before `control delete --yes`, and after publishing a passing,
+cleanup-confirmed report it calls `registerSettledTestRun` with that
+operation and the scenario run ID, as `src/Prodbox/Test/Phase03Runner.hs`
+does. A passing run that cannot register exits 1. The change compiled
+warning-clean (`cabal build --builddir=.build exe:prodbox
+--ghc-options=-Werror`). No live run exercised it: the host has 21.3 GB
+free against the 29.46 GB cold-launch lower bound, and Phase 6 roots
+hold entries owned by other UIDs, so `test cleanup RUN_ID` still refuses
+them until the exact-root removal path lands. P06-T07 stays open, and
+the other Phase 4, 5, 1 and 2 runners do not register yet.
+
+**2026-12-08 — P06-T09 first slice: pure reservation admission.**
+`src/Prodbox/Control/PlatformRetainedStorage.hs` exports
+`diskReservationAdmits`: a run's demand plus other admitted runs'
+reservations must fit within free bytes and leave the filesystem above the
+BookKeeper floor, with no arithmetic underflow. A unit test in
+`test/unit/Main.hs` covers the boundary cases and the 2026-12-08 host
+(21,290,516,480 free against a 29,460,000,000 demand is refused). It
+compiled warning-clean with tests enabled and passes. It is not yet wired
+into `test run`, the scenario budget has no disk field, and no reserve
+file or measured peak exists, so P06-T09 and A06-08 stay open. A dangling
+`docker image prune -f` reclaimed 939.9 MB (21,290,516,480 to
+22,249,611,264 bytes available), keeping the pinned kind node image.
+
+**2026-12-08 — P06-T08 first slice: pure shared-store eviction planner.**
+`src/Prodbox/Control/SharedStoreEviction.hs` plans evictions for the
+shared test store. Only entries observed as unreferenced are evicted,
+oldest first. An entry with unreadable references, a referenced entry, and
+an entry declared by configuration or cited by evidence are never chosen.
+When every evictable entry still leaves the store over its cap, the plan
+refuses new content and reports the shortfall in bytes. A unit test in
+`test/unit/Main.hs` covers within-cap, oldest-first, multi-entry, refusal
+and incoming-content cases; it compiled warning-clean and passes. The
+planner is not yet wired to `.build/platform-images-v1` or
+`.build/bootstrap-images-v1`, no reference records exist, and registry
+content is still copied per run, so P06-T08, A06-09 and L24/L25 stay open.
+
+**2026-12-08 — Runbook pass over the backlog: no root is eligible.**
+A read-only pass applied the exhaustion runbook's step 3.2 conditions to
+all 135 run roots: a recorded network removal result, a scope identity,
+no pending journal state, no protected role, and no citation of the run
+ID, its eight-character prefix or its generation in tracked Markdown or
+`.build` records. 66 roots lack a network removal result and so have no
+positive settlement proof, 59 are cited, and 10 are protected; none
+qualifies. The earlier dangling image prune reclaimed 939.9 MB, Docker
+holds no build cache, and the remaining images are the pinned
+digest-only and mirror images the runbook keeps. Available space is
+22,249,611,264 bytes against the 29,460,000,000-byte cold-launch lower
+bound. Reclaiming more therefore needs one of: retiring cited roots after
+P06-T07 preserves the cited facts outside them, per-root settlement
+proof for the 66 unproven roots, the shared store (P06-T08), or added
+capacity. No root, record or evidence was changed by this pass.
+
+**2026-12-08 — Survey of P06-T03 and P06-T05 against current source and
+records.** P06-T03: the MetalLB pool and host ingress mapping are
+implemented (`src/Prodbox/Host.hs` selects the pool and ingress address),
+and the earlier dated records probe Envoy through the Docker network, the
+kind node and the host's LAN address. What remains is the observation by a
+separate physical LAN peer, which this host cannot supply because a
+request from the host to its own LAN address routes through `lo`.
+P06-T05: the installed operator exposes `admin services
+list|status|logs|reconcile|delete|restart` through shared handlers, and
+M09b already binds the deleted-selection assertion. What remains is
+A06-04's live dependency-loss, deletion and repeat-reconcile run, which
+needs the full catalog and so the disk headroom recorded above. Neither
+task changed code in this pass, and both stay open.
+
+**2026-12-08 — P06-T09 second slice: registered preflight admission.**
+`admitRunDiskReservation` in
+`src/Prodbox/Control/PlatformRetainedStorage.hs` observes the filesystem
+holding the run root and refuses, naming observed, required and reserved
+bytes, when `diskReservationAdmits` fails. `runPhase06Scenario` in
+`src/Prodbox/Test/Phase06Runner.hs` calls it before prompting for the
+Vault password or starting any effect, with the 29,460,000,000-byte
+cold-launch lower bound as the demand. This replaces the out-of-product
+launchers' 26 GB check on the registered path only for Phase 6; their
+scripts remain as evidence. It compiled warning-clean but no live
+refusal was observed (it needs an enrolled test root and the Vault
+password prompt), other admitted runs' reservations are not recorded
+(zero is passed), and no reserve file or measured peak exists. P06-T09,
+A06-08 and L26 stay open.
+
+**2026-12-09 — Hand action: 27 settled roots retired under the narrowed
+citation rule.** The operator decided on 2026-12-09 that appearing only
+in `.build` logs or transcripts does not make a root cited; AGENTS.md now
+says so. The 27 settled roots cited only in `.build` records (none
+protected, none sourced by a pointer or launcher, none with non-terminal
+journal state) were retired one at a time. Each retirement held an
+exclusive non-blocking `flock` on `.test-data` and on the root, checked
+that the root was a real `run-<32 hex>` directory whose
+`scope-generation.json` named the run and matched its device and inode,
+found no mount at or below it, no container mounting it and no leaked
+network, and copied its non-secret regular-file records (kind,
+node-image and Authority journal records, the scope identity and
+`history/` JSON records) with a SHA-256 manifest into
+`.build/phase6-storage-retirement-20261209/<run>/`. Foreign-UID entries
+were then unlinked through one `docker run --rm --pull never --network
+none` container on the existing digest-only image `2b147973fd86` with a
+single non-recursive bind mount, and the operator-owned remainder was
+removed with `rm -rf --one-file-system`. All 27 read back absent; the
+per-root before-sizes and counts are in `hand-action.log` there. The 10
+protected roots, `.test-data/legacy-aggregate` and the cleanup receipts
+are untouched. Available space moved from 22,297,329,664 to
+43,240,796,160 bytes, above the 29,460,000,000-byte cold-launch lower
+bound. This is a hand action and does not qualify any acceptance case.
+
+**2026-12-09 — Registered cold replay of `test run phase-06` passed.**
+On a freshly enrolled test root
+`run-35d2327e9aece110a9022d909807d62c` the scenario exited 0 with
+`PrimarySucceeded`, `CleanupConfirmed` and `EvidenceChecksSatisfied`.
+All 13 catalog components were ready, authenticated API and websocket
+session load ran (48 and 48 reads at concurrency 4, longest request
+355 ms), PostgreSQL, MinIO and Pulsar data survived kind recreation,
+and the scoped removal left no prodbox container or kind runtime behind.
+The passing run registered its root (`test-run-retirement.json`), the
+first live proof of the P06-T07 registration slice; the root is still on
+disk because retirement of its foreign-UID entries is not supported yet.
+The report is
+`.build/scenario-evidence/9054a076930a906aaac1eeda015d0d6b/`, built from
+a dirty worktree at `ef4d7d04`; the launcher record is
+`.build/phase6-cold-replay-20261209b/`. The disk admission check admitted
+the run with about 43 GB free, and 33.7 GB remained afterwards. This
+closes no acceptance box: the scenario does not drive the VS Code journey
+A06-01 requires, and A06-01 and A06-03 still need their adverse controls
+recorded against this build (M09a for A06-03).
+
+**2026-12-09 — M09 rerun on the current source: all three variants killed.**
+Campaign `1687597769057` (`test run mutations:phase-06`) killed M09a
+(`services.preserves_data_binding`) and M09b
+(`services.deleted_selection_stays_absent`) with confirmed isolation and
+cleanup. M09c was Invalid there because its reviewed source digest
+predated the current `src/Prodbox/Control/PlatformReconcile.hs`; the
+patch site was still unique. After rebinding that digest in
+`src/Prodbox/Test/ReviewedMutation.hs` and
+[mutation_cases.md](mutation_cases.md), the single-case rerun
+`mutations:M09c` killed it (`services.requires_dependencies`, isolation
+and cleanup confirmed). M14 and M15 are not implemented, so the phase's
+mutation requirement stays open.
+
+**2026-12-09 — P06-T09 third slice: concurrent reservations are counted.**
+`src/Prodbox/Control/DiskReservationLedger.hs` gives each admitted run a
+private file under `.test-data/.disk-reservations/` that it holds with an
+exclusive `flock` for its lifetime. Admission takes the directory lock,
+sums the other held reservations and publishes its own in one step; a
+file whose lock can be taken belongs to an ended run and is removed, and a
+held but unreadable one refuses admission.
+`src/Prodbox/Test/Phase06Runner.hs` now admits through it, so
+`test run phase-06` counts other admitted runs instead of passing zero. A
+unit test with three nested reservations observed totals 0, 10 and 30 and
+then 0 after release, and passes. No live concurrent runs were observed,
+only Phase 6 uses the ledger, and no physical cleanup reserve or measured
+peak exists, so P06-T09, A06-08 and M14 stay open.
+
+**2026-12-09 — P06-T09 fourth slice: physical cleanup reserve.** The
+reservation ledger now allocates a `<run>.reserve` file of 256 MiB with
+`posix_fallocate` beside each admitted run's reservation, releases it only
+after the run's action and cleanup return, refuses admission when it
+cannot be allocated, and removes an ended run's reserve with its record.
+The unit test observes the reserve present at full size during the action
+and absent afterwards, and passes. No live run exercised it. A measured
+peak and Phase 6-only use remain, so P06-T09 and A06-08 stay open.
+
+**2026-12-09 — P06-T07 second slice: workload-owned entry removal, and a
+replay limitation.** Retirement in `src/Prodbox/Control/TestRunCleanup.hs`
+now runs one disposable `--network none --pull never` container, mounting
+only the root, when the host inventory refuses the tree, and only after
+supported deletion settles under the scope lease
+(`src/Prodbox/Control/WorkloadRemoval.hs`). It prunes subtrees owned by
+another UID or group- or other-writable. A unit test fixes the container
+arguments and passes. It has no live proof: `test cleanup` on the passing
+replay's root `run-35d2327e9aece110a9022d909807d62c` refused earlier, at
+supported deletion. The replayed `control delete` reported
+`KindFamilyRecoverySubmissionUnobservable (ControllerSubmission does not
+exist)`. The host had restarted (`uptime -s` 2026-12-09 11:53) after the
+replay ended, and `/run/user` is volatile, so the inference is that the
+retained controller submission state was lost with it. A registered run
+must be retirable after a reboot; that remains open in P06-T07. The root
+is retained untouched as the reproducer. L23 and A06-09 stay open.
+
+**2026-12-09 — M15a and M15b killed.** The shared-store eviction planner
+has two reviewed mutations bound to unit assertions. Isolated single-case
+campaigns `mutations:M15a` and `mutations:M15b` killed both with the
+intended assertions (`storage.eviction_preserves_references` and
+`storage.unknown_reference_blocks_eviction`) and confirmed isolation and
+cleanup. The remaining M15 faults (identity check, shared writable state,
+campaign dependency retirement, evidence without a manifest) and all of
+M14 have no implementation or binding yet, so the mutation requirement
+stays open.
+
+**2026-12-09 — M14a, M14b and M14c killed.** Isolated single-case
+campaigns killed admission past the write floor, admission ignoring other
+runs' reservations and link-following workload removal with their intended
+assertions, with confirmed isolation and cleanup. M14a and M14b first came
+back Invalid because their patches left an unused binding that `-Werror`
+rejects; the patches were corrected and rerun. M14's retirement-order,
+settlement, retention-cap, stage-fence and identity faults have no
+implementation or binding yet, so the mutation requirement stays open.
+
+**2026-12-09 — P06-T10 first slice: settled campaigns retire their
+dependency copy.** `src/Prodbox/Test/MutationDependencyRetirement.hs`
+retires a campaign's `dependencies/` only when every case record is
+qualified, no case workspace remains and no mutation container for it
+exists; a qualified campaign does this itself, and `test cleanup
+<campaign>` does it for retained ones. Receipts stay. Run through that
+command, 18 of 26 retained campaigns retired their copies and the 8 with
+unqualified cases kept them, moving available space from 19,014,979,584 to
+33,901,223,936 bytes. M15c, which keeps a settled campaign's copy, was
+killed (`storage.campaign_retires_dependencies`) after one Inconclusive run
+caused by an apostrophe in the selected test name; that campaign then
+retired its own copy, a live proof of the automatic path. Evidence
+manifests and L27 remain open.
+
+**2026-12-10 — Second registered cold replay: reservation, measured peak
+and supported retirement proven live.** First, an admission defect was
+fixed: the demand constant already included BookKeeper's floor, which
+`diskReservationAdmits` adds again, so a 32 GB host would have been
+refused. The demand is now the 16,970,000,000-byte draw. On a fresh root
+`run-61de664eee4934d66e1a84a603cae894`, `test run phase-06` exited 0 with
+`PrimarySucceeded`, `CleanupConfirmed` and `EvidenceChecksSatisfied`. The
+run held its 16,970,000,000-byte reservation and 256 MiB reserve file in
+`.test-data/.disk-reservations/`, released both on exit, and available
+space fell from 32,170,209,280 bytes to a minimum of 19,040,657,408 bytes
+(15-second samples in
+`.build/phase6-cold-replay-20261210/free.samples`), a measured peak draw
+of 13,129,551,872 bytes on one run with a warm image cache. `test cleanup`
+then exited 0 on the registered root: the one-root container removed its
+workload-owned entries and the root read back absent, with its cleanup
+receipts retained and the ten protected roots and the earlier reboot
+reproducer unchanged. This is the first supported retirement of a Phase 6
+root. A06-08 still needs its refusal, stage-fence and concurrent cases,
+A06-09 its refusal matrix, and the demand is not yet derived from the
+measured peak by the product.
+
+**2026-12-10 — VS Code browser journey in `test run phase-06`.** The
+edge observer in `src/Prodbox/Test/Phase06Edge.hs` now drives the browser
+flow: an anonymous request to `/vscode/` must redirect to Keycloak's
+authorization endpoint, and signing in through the returned form with the
+test user must return the workbench page. A cold replay on
+`run-d4c58bb1ac02d76606d82b2212066830` exited 0 with `PrimarySucceeded`,
+`CleanupConfirmed` and `EvidenceChecksSatisfied`, drew at most
+12,916 MB (minimum 18,960,072,704 bytes free), and its registered root was
+then retired by `test cleanup` (the third supported retirement). A06-01
+stays open because the run asserts no Gateway endpoint journey beyond
+catalog readiness. A06-03 stays open because persistence is exercised
+through PostgreSQL, MinIO and Pulsar data and directory identities, while
+no VS Code application data is written and read across recreation; M09a
+is its negative control.
+
+**2026-12-10 — A06-03 qualified.** The persistence observer now also
+writes a marker into the running VS Code pod's `/workspace`, only after
+confirming the path is absent, and reads it back after node recreation
+(`src/Prodbox/Test/Phase06Workspace.hs`). A cold replay on `run-cec1aaade627ab380766c14b1433b287` exited 0
+with `PrimarySucceeded`, `CleanupConfirmed` and
+`EvidenceChecksSatisfied`: the PostgreSQL row, MinIO object version,
+Pulsar message and workspace marker were read back, the independent
+storage observer found the same PV/PVC bindings and host directory
+identities before and after, and every fixture, including the marker,
+was retired. M09a (`services.preserves_data_binding`) is the negative
+control and its patched source has not changed since its kill. The
+registered root was then retired by `test cleanup` and read back absent.
+Launcher record: `.build/phase6-cold-replay-20261210c/`.
+
+**2026-12-10 — Gateway claim read, first attempt, and a failed-root hand
+action.** A cold replay on `run-43e1ae7e72dca943a6ea152bbadfc31d` read the
+Gateway state through the API server's pod proxy and exited 1:
+`PrimaryFailed`, `CleanupConfirmed`, `EvidenceChecksUnmet`. Only that read
+failed; the cause is not established, because the message dropped the
+client's own diagnostic. The observer now uses the same loopback
+port-forward as the MinIO observer, requires 200 with the claim from
+`/v1/state` and 404 from an unregistered path, and reports both statuses.
+Launcher record: `.build/phase6-cold-replay-20261210d/`.
+
+Free space after that run was 27.26 GB, below the 29.46 GB launch trigger.
+`test cleanup` refused the failed run, as designed. With no container,
+mount, Docker network or tracked citation, and under the root and
+`.test-data` locks, its non-secret records were copied to
+`.build/phase6-cold-replay-20261210d/retired-root/`, entries owned by
+other UIDs were unlinked through one `--network none` container, and the
+rest was removed unprivileged. The root was read back absent and free
+space rose from 27,259,797,504 to 30,987,399,168 bytes.
+
+**2026-12-10 — A06-01 qualified.** A cold replay on `run-23ef45c7e8b7ba50005f628ad4eaa832` exited 0 with
+`PrimarySucceeded`, `CleanupConfirmed` and `EvidenceChecksSatisfied`, and
+its registered root was retired by `test cleanup`. Endpoints exercised:
+
+- Gateway: `/v1/state` over a loopback port-forward reports `node-a`
+  holding the single active claim; an unregistered path answers 404.
+- Keycloak and API: real password grants; anonymous and wrong-audience
+  calls are refused.
+- websocket and Redis: a published payload is read back; the wrong
+  audience is refused.
+- VS Code: an anonymous browser is redirected to Keycloak, and signing in
+  returns the workbench.
+- registry: its published port lists a populated catalog and answers 404
+  for an absent manifest.
+- MetalLB: the address assigned to the edge Service answers from the host.
+- Envoy and cert-manager: the browser-facing journeys verify TLS against
+  the cluster's own CA.
+- PostgreSQL (operator-managed), MinIO and Pulsar: data written before
+  recreation is read back afterwards.
+
+New code is in `src/Prodbox/Test/Phase06Gateway.hs` and
+`src/Prodbox/Test/Phase06Endpoints.hs`. The load-balancer check proves
+reachability from the development host only; a separate LAN client
+remains A06-05. Launcher record: `.build/phase6-cold-replay-20261210f/`.
+
+**2026-12-10 — A06-04 deletion half observed live.** A cold replay on
+`run-0e1aa48d274d60a27e5a0f82b7a0ea62` exited 0 with `PrimarySucceeded`, `CleanupConfirmed` and
+`EvidenceChecksSatisfied`, and its root was retired by `test cleanup`.
+Through the public surface, `admin services delete redis` was refused
+while `websocket` was selected and left the selection unchanged;
+`websocket` and then `redis` were removed; a repeat reconcile kept both
+out of the selection with no Deployment or StatefulSet in either
+namespace; and the API stayed ready
+(`src/Prodbox/Test/Phase06ServiceDeletion.hs`). A06-04 stays open: the
+run exercises no dependency-loss traffic and recovery, no application
+policy allow and deny, and no protection of pending cloud work. Launcher
+record: `.build/phase6-cold-replay-20261210g/`.
+
+**2026-12-10 — Scoped Docker prune.** A launch at 29,458,464,768 bytes
+free was refused before any effect (minimum 29,460,000,000). On the
+selected `default` daemon, with no containers, 14 per-run
+`prodbox-runtime:phase2-*` tags of earlier replays were removed by exact
+tag (the two newest builds kept) and `docker image prune -f` was run. No
+network was pruned. Free space moved from 29,458,198,528 to
+32,414,679,040 bytes.
+
+**2026-12-10 — A06-04 dependency loss and policy observed live.** A cold
+replay on `run-d99ddfe7718d1ef7adcbc8ca2c5b088c` exited 0 with `PrimarySucceeded`, `CleanupConfirmed` and
+`EvidenceChecksSatisfied`, and its root was retired by `test cleanup`.
+With Redis scaled to zero the authenticated websocket read did not
+succeed, and after it was restored a new connect, publish and read-back
+worked. The `websocket` pod reached the Redis Service on port 6379; the
+Keycloak pod, whose probe could report its own open port, could not
+(`src/Prodbox/Test/Phase06Dependency.hs`). The deletion half above ran
+in the same replay. A06-04 stays open on one clause only: that pending
+cloud capabilities remain protected, which needs a live admitted cloud
+operation. Launcher record: `.build/phase6-cold-replay-20261210i/`.
+
+**2026-12-10 — P06-T05 verified.** A cold replay on `run-18bb7bea19fc4c36e012bfb59c529778` exited 0 with
+`PrimarySucceeded`, `CleanupConfirmed` and `EvidenceChecksSatisfied`, and
+its root was retired by `test cleanup`. `admin services list`, `status`
+and `logs redis` answered for the selected deployment, `restart registry`
+succeeded as its own explicit verb, and the dependency refusal, both
+removals and the repeat reconcile held as recorded above. The
+specification is replaced atomically against its source digest
+(`src/Prodbox/Control/ScopePlatformReconcile.hs`). Launcher record:
+`.build/phase6-cold-replay-20261210j/`.
+
+**2026-12-10 — P06-T06 verified.** A cold replay on `run-ad881f22b5159e51c21e7bf28bf5b871` exited 0 with
+`PrimarySucceeded`, `CleanupConfirmed` and `EvidenceChecksSatisfied`, and
+its root was retired by `test cleanup`. It exercised the SQL, object,
+authentication, API, Redis, websocket, VS Code and Pulsar interactions,
+the Redis outage and recovery, data through node recreation, the bounded
+authenticated load, and `delete --yes` on a deployment with no admitted
+cloud capability, which reported that nothing cloud-owned existed and
+that the local environment is retained, with the node still ready. That
+delete case covers the no-cloud arm only; retention after a real cloud
+delete belongs to the Phase 4 and Phase 5 live evidence. Launcher record:
+`.build/phase6-cold-replay-20261210k/`.
+
+**2026-12-10 — P06-T07 slice: read-only test storage inventory.**
+`prodbox test storage`
+(`src/Prodbox/Control/TestStorageInventory.hs`, row C202) lists every
+`run-<32 hex>` root under `.test-data` with its apparent size and whether
+it holds a retirement record. It follows no link, changes nothing and
+marks a size `at-least` where a directory cannot be listed. On this host
+it reported 109 roots, at least 76,494,241,950 bytes, one registered.
+Not in this slice: retention records, shared-store use, reservations and
+filesystem headroom.
+
+**2026-12-10 — P06-T07 slice: retention records and headroom.** A failed
+`test run phase-06` now writes `test-run-retention.json` in its root with
+the owner, the primary and cleanup results and a review date 14 days out,
+and never replaces an existing record. `prodbox test storage` shows that
+date per root and the filesystem's available and total bytes. Unit-tested
+only: no failing live run has produced a record. Roots retained before
+this slice have none, and no cap or per-scenario bound applies yet.
+
+**2026-12-10 — A06-08 refusals observed live.** Two real
+`test run phase-06` launches ran against a second reservation held under
+`flock` by another process. With that holder claiming 999,999,999,999
+bytes the run exited 2 before any effect, naming 29,930,901,504 bytes
+available of 249,792,131,072, 16,970,000,000 required above the
+BookKeeper floor and the other runs' reservation. With the holder's file
+unreadable as a number it exited 2 naming that file. No container or
+Docker network was created, and no reservation was left behind. Both
+never-started roots (`run-022e036a01810f5af8afb8b695575579`,
+`run-31271e82aa43ecf68832d50feb7471e4`), holding only imported artifacts
+and configuration with no foreign owner or mount, were retired
+unprivileged after their records were copied. Records are under
+`.build/phase6-a06-08-20261210-oversized/` and `-unreadable/`. A06-08
+stays open: no live stage-fence replay, unobservable filesystem,
+retained-bytes cap or interrupted admission, and no independent
+before, peak and after readings per filesystem.
+
+**2026-12-10 — P06-T04: registry policy wired and application isolation
+observed.** `reconcileComponentEffects` now applies
+`registryNetworkPolicyManifest` after the registry rollout; it had been
+proved by a script on 2026-11-27 but never applied by the reconcile. A
+cold replay on `run-027480864dd43e70ee74fbf4c7d89b07` exited 0 with `PrimarySucceeded`,
+`CleanupConfirmed` and `EvidenceChecksSatisfied`, including node pulls
+after recreation, and its root was retired by `test cleanup`. The
+scenario required at least one NetworkPolicy in each of the nine
+application namespaces and showed that the registry Pod, able to reach
+its own port 5000, cannot open a connection to Redis. P06-T04 stays open:
+quotas and limits under simultaneous transient workers are not observed,
+and cert-manager, Envoy Gateway and MetalLB carry no policy. The edit to
+`src/Prodbox/Control/PlatformReconcile.hs` rebinds M09c's reviewed source
+digest, so M09c must be killed again. Launcher record:
+`.build/phase6-cold-replay-20261210l/`.
+
+**2026-12-10 — M09c killed again on the new source.** Campaign
+`83775219482175` (`test run mutations:M09c`) killed it by
+`services.requires_dependencies` with confirmed isolation and cleanup,
+bound to the `PlatformReconcile.hs` that applies the registry policy, and
+retired its own dependency copy.
+
+**2026-12-10 — P06-T09 slice: reservations reported.**
+`prodbox test storage` now lists each disk reservation with its run,
+whether the run still holds it and its size, without creating or removing
+any ledger file (`observeDiskReservations` in
+`src/Prodbox/Control/DiskReservationLedger.hs`; unit-tested, and run on
+this host with an empty ledger). P06-T09 stays open: one reservation
+across every written filesystem, the scenario budget's disk field and a
+demand derived from a measured peak are not done.
+
+**2026-12-10 — A06-09 slice: a retention record blocks retirement.**
+Retirement had ignored retention records. `retireSettledTestRun` now
+refuses a root that holds any entry named `test-run-retention.json`,
+after recovery of an already admitted retirement and before any other
+step. As a hand action, records with review date 2027-01-10 were created
+exclusively in the eleven kept roots listed above
+(`10c129eb`, `ff8b20a5`, `ebb5d6bb`, `fa8a593a`, `7be77383`, `7ae426bc`,
+`bb421a1b`, `de6831f7`, `9bafd633`, `a032d3fc`, `35d2327e`); no existing
+file was changed. Live, `test cleanup` on the registered reproducer root
+`run-35d2327e9aece110a9022d909807d62c` refused as under a retention
+record and the root's entries were unchanged, and a configuration naming
+another run was refused. A06-09 stays open: the shared store,
+interrupted writes, corruption, symlink and hard-link sentinels,
+campaign and evidence manifests and the outer observer are not done.
+
+**2026-12-10 — P06-T10 slice: availability manifests.** Each of the 71
+`.build/phase*` directories cited by tracked Markdown and still present
+now holds `availability-manifest.json`: owner, class, a cached list of
+citing records, review date 2027-01-10 and each file's size and SHA-256.
+Files whose names suggest a secret are listed without a digest. The
+files were created exclusively and no existing file was changed; a second
+pass re-read every recorded digest with no mismatch. The writer is
+`.build/phase6-evidence-manifests-20261210/write.py`. Of 1,538 distinct
+`.build` evidence names cited in tracked Markdown, 950 are no longer
+present on this host. P06-T10 stays open: reproducers are recorded as
+unknown, cited single files and `.build/sprint-*` names have no manifest,
+the Phase 0 to 5 availability notes are only the earlier sentences, and
+hand actions are not yet planted offline cases.
+
+**2026-12-10 — A06-08 interrupted admission observed live.** A real
+`test run phase-06` was held at its password prompt, where
+`test storage` showed its 16,970,000,000-byte reservation `held`, and
+was killed with SIGKILL. The reservation then showed `ended`. The next
+launch, against another holder of 999,999,999,999 bytes, reported
+exactly that figure as reserved by other runs, so the dead run's was not
+counted, and removed its reservation and reserve files. No container was
+created, and both never-started roots were retired unprivileged. Records
+are under `.build/phase6-a06-08-20261210-interrupted/` and
+`.build/phase6-a06-08-20261210-after-interrupt/`.
+
+**2026-12-10 — A06-08 per-filesystem readings.** `test run phase-06` now
+samples available bytes every ten seconds and logs before, lowest and
+after readings (`src/Prodbox/Test/Phase06DiskReadings.hs`); a unit test
+shows an unobservable filesystem refusing admission. A cold replay on
+`run-95902e6ffdc914e969d0a9a824ad49bc` passed with its root retired afterwards. Run root and evidence
+location read 29,737,222,144 before, 17,824,886,784 lowest and
+17,966,313,472 after, a peak draw of 11,912,335,360 bytes. The Docker data
+root `/var/lib/docker` read as unobservable: this unprivileged user cannot
+stat it, so the run neither measures nor admits against it. On this host
+it is not a separate mount, so its use is inside the readings above;
+that is not established in general. A06-08 stays open on that gap, a live
+stage-fence refusal with replay, a live unobservable filesystem and the
+retained-bytes cap. Launcher record:
+`.build/phase6-cold-replay-20261210m/`.
+
+**2026-12-10 — A06-08: the Docker filesystem is admitted and measured.**
+The run now finds the mount point holding `/var/lib/docker` from
+`mountinfo`, requires the disk admission on it as well as on the run
+root, and samples it; a unit test covers the mount choice. A cold replay
+on `run-67e02ca1037739e0d1fb3744b8232815` passed and its root was retired. On this host that filesystem is
+`/`, read at 29,708,304,384 before, 17,524,490,240 lowest and
+17,664,294,912 after (peak draw 12,183,814,144 bytes). This closes the
+gap in the entry below for admission and readings; a separate Docker
+filesystem has not been exercised live. Launcher record:
+`.build/phase6-cold-replay-20261210n/`.
+
+**2026-12-10 — P06-T10: cited single files.** The 517 cited top-level
+`.build` files still present are recorded with size, SHA-256, citing
+records and review date 2027-01-10 in
+`.build/phase6-evidence-manifests-20261210/cited-files.json`, re-verified
+with no mismatch. The same record lists 993 cited `.build` names,
+nested paths included, that are absent from this host, and no cited
+`.build/sprint-*` directory is present. P06-T10 stays open on
+reproducers, the Phase 0 to 5 availability notes and planted offline
+cases for hand actions.
+
+**2026-12-10 — P06-T07: retirement works after a restart.** Replaying
+deletion after a reboot cannot work: the family's published inputs lived
+in `/run/user`, and the recreated Docker socket no longer matches the
+identity recorded for the node. `test cleanup` now detects, from the
+retained launch request's boot ID, that a registered run belongs to an
+earlier boot of the same user. It then skips the replay and confirms
+read-only that the daemon ID is the recorded one and holds no node
+container, node name or cluster network, using the bridge network as
+positive control. Registration already records that removal was read back.
+Same-boot retirement is unchanged. A unit test fixes the boot rule. Live:
+`test cleanup` retired the reboot reproducer
+`run-35d2327e9aece110a9022d909807d62c` (exit 0, receipts retained, about
+3.5 GB freed). Its retention record, kept only for this defect, was moved
+to `.build/phase6-reboot-retirement-20261210/` with the cleanup log. A
+changed daemon or a surviving cluster object after a restart has no live
+case yet. P06-T07 stays open on the backlog.
+
+**2026-12-10 — Phase 1 mutation bindings rebound.** The restart check added
+functions to `KindNodeRemovalReadback.hs` and `KindControllerReceipt.hs`
+without changing existing ones. The source digests of
+`M01-failed-removal`, `M01-receipt-only-removal` and
+`M01-foreign-controller-receipt` were rebound, and isolated campaigns
+`112851867948279`, `115896255274034` and `114388663504902` killed them with
+their intended assertions, isolation and cleanup confirmed.
+
+**2026-12-10 — P06-T08 slice: the node-load staging archive is removed.**
+`loadImageIntoNode` in `src/Prodbox/Control/PlatformRegistry.hs` now deletes
+the host `platform-load.tar` after every load, successful or not; a unit
+test with a fake Docker covers both outcomes. Roots written before this
+keep their copy. This is one part of L25; the shared store, caps and
+eviction are not implemented, so P06-T08, L24 and L25 stay open. A cold
+replay on `run-bd9a12e49833264976e8cda9fc577bb5` passed with no `platform-load.tar` left in
+its root, which was then retired. Launcher record:
+`.build/phase6-cold-replay-20261210p/`.
+
+**2026-12-10 — A06-09: planted links and interrupted retirement observed
+live.** A cold replay passed on
+`run-e72915308818040ce34585b8edfe22b3`. A symlink and a hard link planted
+in the root, both to a sentinel outside it, made `test cleanup` refuse to
+quarantine the root; the root stayed and the sentinel kept its content,
+owner and mode. With the links removed, retirement was killed with SIGKILL
+after quarantine. Repeating it with `--config` failed, because that form
+read the config the retirement had already moved; without `--config` it
+resumed to exact absence with both receipts retained.
+`src/Prodbox/App.hs` now resumes a quarantined run before reading the
+selected config, and the `--config` form was observed to succeed on the
+retired run. The interrupted case was not repeated live with the corrected
+`--config` form. A06-09 stays open on the replaced-root, mounted and cited
+refusals, unknown-run retention and the store and evidence clauses. Records
+are under `.build/phase6-a06-09-20261210/`.
+
+**2026-12-11 — A06-09 store clauses in the platform image store.** A killed
+write left its staging directory in `.build/platform-images-v1` for good.
+Stages are now named for their image digest and removed by the next holder
+of that image's lease; another image's stage is left alone. A unit test
+with a fake Docker also shows a corrupted archive refused and re-acquired.
+The bootstrap source store now does the same under its store lock, for
+partial files and job directories, with a unit test. No live killed write
+was observed in either store. A06-09 and P06-T08 stay open.
+
+**2026-12-11 — P06-T10: planted hand-action case and newer manifests.** A
+unit test runs the product's removal predicates with the real `find` over a
+planted tree: shared-writable entries and, for a different operator UID,
+all foreign entries are removed, while private entries and a file outside
+the root, reached through a link, are untouched. A foreign UID cannot be
+planted unprivileged, so that branch is exercised by changing the operator
+UID. The cited evidence directories created since 2026-12-10 now have
+availability manifests, and all manifests re-verify with no mismatch.
+P06-T10 stays open on unrecorded reproducers.
+
+**2026-12-11 — A06-08: retained-bytes cap enforced and observed.**
+Admission reads an optional operator-authored byte count in
+`.test-data/retained-bytes-cap`. Over it, or with an unmeasurable retained
+root or an unusable file, the run refuses before effects and lists the
+retained inventory; nothing is deleted. A unit test covers the cases. A
+live `test run phase-06` with a 1,000-byte cap refused with the inventory,
+created no container and left no reservation; the cap file was removed and
+the never-started root retired unprivileged. No cap value is set: that is
+the operator's choice, and authoring it in the test plan rather than this
+file is still open, as is the M14 retention-cap fault. Records are under
+`.build/phase6-a06-08-20261211-cap/`.
+
+**2026-12-11 — M14d killed.** Isolated campaign `138923480172450`
+(`mutations:M14d`) patched admission to ignore the retained-bytes cap and
+was killed by `storage.retained_cap_blocks_admission`, with isolation and
+cleanup confirmed. M14's retirement-order, settlement, stage-fence and
+identity faults still have no binding.
+
+**2026-12-11 — M14e killed.** Isolated campaign `mutations:M14e` made a
+retention record stop blocking retirement and was killed by
+`storage.retention_record_blocks_retirement`, with isolation and cleanup
+confirmed.
+
+**2026-12-11 — M15d killed.** Isolated campaign `mutations:M15d` let the
+platform image store reuse content that fails its checksum and was killed by
+`storage.shared_content_requires_identity`, with isolation and cleanup
+confirmed. M15's shared-writable-state and evidence-manifest faults have no
+binding.
+
+**2026-12-11 — M14f killed.** Isolated campaign `mutations:M14f` let a
+quarantined test root be purged although its inode differed from the registered
+one, and was killed by `storage.retirement_binds_root_identity`, with isolation
+and cleanup confirmed. `M14`'s publication-order, unsettled-result and
+ownership-record-alone faults have no binding.
+
+**2026-12-11 — P06-T09: the scenario budget declares disk demand.**
+`ScenarioBudget` in `src/Prodbox/Test/ScenarioEvidence.hs` now carries a disk
+byte count. The Phase 6 runner declares the 16,970,000,000-byte draw it
+reserves; earlier phases declare none, and a zero value is left out of the
+encoding. A unit test refuses a stored report whose disk demand differs. The
+change rebinds the four M02 variants, and campaigns `mutations:M02`,
+`M02-stale-source`, `M02-wrong-scope` and `M02-fabricated-success` were each
+killed again with isolation and cleanup confirmed. P06-T09 stays open: one
+reservation across every written filesystem and a demand derived from a
+qualifying measured peak are not done.
+
+**2026-12-11 — P06-T09: every written filesystem is admitted; cold replay
+passes.** Phase 6 admission now checks the filesystem holding `.build` (the
+shared store and evidence) as well as the run root and the Docker data root,
+and a refusal names the path (`admitEveryFilesystem`, unit-tested). A
+registered cold replay on `run-868aedabc87b151910290813e76ae1ce` exited 0
+with `PrimarySucceeded`, `CleanupConfirmed` and `EvidenceChecksSatisfied`; its
+stored report declares the 16,970,000,000-byte disk demand, available space
+went 32,570,048,512 before, 20,531,011,584 lowest and 20,533,137,408 after
+(a 12,039,036,928-byte draw), and `test cleanup` retired the root. On this
+host the three paths are one filesystem, so a separate-filesystem refusal is
+unit coverage only. Launcher record: `.build/phase6-cold-replay-20261211a/`.
+
+**2026-12-11 — A06-09: a symlinked quarantine is refused.** A unit test
+admits a retirement whose quarantine name is a link to a directory with the
+registered inode; resuming it is refused and the target's content is kept.
+This is offline coverage of the symlinked-root refusal, not a live attempt.
+The product has no citation check: a cited root is protected from retirement
+only by its retention record.
+
+**2026-12-11 — M15e killed.** Isolated campaign `mutations:M15e` made the node
+create request bind a directory shared between test runs as its data mount, and
+was killed by `storage.writable_state_is_per_run`, with isolation and cleanup
+confirmed. `M15`'s evidence-manifest fault has no binding because the product
+has no evidence-expiry path to mutate.
+
+**2026-12-11 — M14g killed.** The rule for which operation a Phase 6 run may
+register is now `settledRunOperation` in `src/Prodbox/Test/RunRegistration.hs`:
+only a published run whose primary and cleanup passed, with a positively
+observed owner operation. Isolated campaign `mutations:M14g` registered an
+unpublished or failed run and was killed by
+`storage.retirement_requires_settlement`, with isolation and cleanup
+confirmed. The change to the runner is unit and mutation covered; no cold
+replay has run on it.
+
+
+**2026-12-11 — P06-T04: operator-component policies observed.** The reconcile now applies ingress-only policies (`controlPlaneIngressPolicyManifest`) to cert-manager (all Pods, ports 9402 and 10250), the Envoy Gateway control plane (selected by `control-plane: envoy-gateway`, so run-time data-plane listeners stay open) and the MetalLB controller. Egress stays open because these Pods reach the API server and issuers. The scenario now requires a policy in those three namespaces too. A cold replay on `run-953e9fe963fa20f50a1a38a615125df5` exited 0 and the root was retired by `test cleanup`; record `.build/phase6-cold-replay-20261211b/`. The edit rebinds M09c's source digest and campaign `mutations:M09c` killed it again by `services.requires_dependencies`. P06-T04 stays open only for quotas under simultaneous transient workers.
+
+
+**2026-12-11 — P06-T04: simultaneous transient workers observed.** The scenario now creates the namespace quota plus four labelled worker Pods at once in the Redis namespace, requires at least one refusal with `exceeded quota`, no more admissions than the quota, every request accounted for, and removal of the workers (`observeQuotaBurst`, `quotaBurstVerdict`). A cold replay on `run-7f33c32a4efe6cf7bf631ac30625ecd1` exited 0 with "simultaneous transient workers were refused at the namespace quota" and the root was retired by `test cleanup`; record `.build/phase6-cold-replay-20261211c/`. Quotas sized from a host-fitted capacity plan and a load test are not done, so P06-T04 stays open.
+
+
+**2026-12-11 — P06-T04: namespace quota fitted to node allocatable.** `fitNamespaceQuota` clamps each namespace's CPU request, memory request and memory limit to the sum of the nodes' allocatable CPU and memory (`parseAllocatable`, unit-tested), read by `kubectl` before the governance manifest is applied; an unreadable value keeps the fixed quota. Two further cold replays passed; the last (`run-43d2af47a93dbc62842c628b94866486`, record `.build/phase6-cold-replay-20261211e/`, root retired by `test cleanup`) read the applied quota back as pods 12, requests.cpu 4, requests.memory 4Gi, limits.memory 8Gi against nodes allocating 8 CPU and 16,312,636 KiB. On this host the clamp does not bind, so only the read path is observed live; the clamping is unit coverage. The edit rebinds M09c's source digest and campaign `mutations:M09c` killed it again by `services.requires_dependencies`. A load test is not done, so P06-T04 stays open.
+
+
+**2026-12-11 — P06-T04: registry load observed.** After the endpoint checks the scenario sends 64 simultaneous catalog reads to the published registry port and requires every one to answer 200 and the catalog to hold afterwards (`observeRegistryLoad` over `mapConcurrently`, `loadVerdict`, unit-tested; a first replay on a forked-thread version passed but the style lint refused unlinked threads, so this replay is on the linked version). A cold replay on `run-a48b79bb645f6febfd16bd43be64cd80` exited 0 with the endpoints line unchanged ("registry and load-balancer endpoints answered"); its root was retired by `test cleanup`. Record `.build/phase6-cold-replay-20261211g/`. This is a bounded burst against one component, not a sustained or whole-platform load, and the sizing is the fixed quota clamped to node allocatable. P06-T04 is checked off below on that basis: policies on every component namespace, quota refusal under a simultaneous worker burst, a fitted quota and a registry load burst are each observed live.
+
+
+**2026-12-11 — A06-09: a cited run is refused retirement.** `test cleanup` now refuses a run whose full identifier, or its `run-` plus first eight hex digits, appears in any Markdown file under `DEVELOPMENT_PLAN/` or `documents/`; an unreadable directory or file also refuses (`runIsCited`, `citesRun` in `src/Prodbox/Control/TestStorageInventory.hs`, called from `retireSettledTestRun`). A unit test plants a full-ID citation, a prefix citation and an uncited run. This is offline coverage, not a live attempt, and the check is limited to those two trees: citations in `.build` pointers, launchers and cleanup receipts are not searched, so the runbook's wider citation search still applies. The edits rebound the M14d, M14e and M14f source digests, and isolated campaigns killed all three again, by `storage.retained_cap_blocks_admission`, `storage.retention_record_blocks_retirement` and `storage.retirement_binds_root_identity`, with isolation confirmed. A06-09 stays open on the replaced-root and mounted-root live attempts, unknown-run retention and the store and evidence clauses.
+
+
+**2026-12-11 — A06-09: a replaced root is refused live.** A cold replay on `run-ff4dcbe9c498e3c43e9365bee16d4276` passed (record `.build/phase6-cold-replay-20261211h/`). The root was then renamed aside and an empty operator-owned directory of the same name created in its place (identities `2050:3164896` and a different one, in `.build/phase6-a06-09-20261211-replaced/`). `test cleanup` with the original config exited 1 with "the selected test run has no successful registered cleanup evidence"; the replacement stayed empty and nothing was quarantined or removed. The refusal came from the missing registration in the replacement, before the root-identity comparison, so this shows the replaced root is refused, not that the identity check itself fired; the identity check is covered by M14f. The original was restored with the same identity and retired by `test cleanup`. A06-09 stays open on the mounted-root live attempt, unknown-run retention and the store and evidence clauses.
+
+
+**2026-12-11 — A06-09: a failed run keeps its root under a retention record, live.** A variant of the cold-replay launcher held the run's registry host port with a listener, so kind node creation failed ("phase-06 stopped at kind reconcile", exit 1, every observation violated). The scenario wrote `test-run-retention.json` in `run-b3fc908edd41847e3bc01882fedacd37` (owner `phase-06`, reason `PrimaryFailed CleanupFailed`, review by 2026-12-26) and kept the 393,785,343-byte root; no container or network named for it remained. `test cleanup` on it exited 1 with "the test root is under a retention record", and `test storage` lists it as unregistered and retained until 2026-12-26. The root is kept as this case's evidence until that review date and is not to be removed before then. The launcher variant is a scratch script that is not kept in the repository; the record is `.build/phase6-a06-09-20261211-failed/`. A06-09 stays open on the mounted-root live attempt and the store and evidence clauses.
+
+
+**2026-12-11 — A06-09: the mounted-root live attempt is not possible unprivileged.** Planting a mount under a test root needs `mount`, and this unprivileged user cannot create a user namespace to do it (`unshare -rm` fails writing `/proc/self/uid_map`); `sudo` is not used. The product's mount check (`sameTreeMount`, comparing `mnt_id` from descriptor information, applied to the root and to every entry the inventory opens) now has a unit test that tells `/dev` from the `/dev/shm` tmpfs mounted on it and the same directory from itself. That is coverage of the detection primitive, not a live refusal of a retirement over a mount, so the mounted-root clause of A06-09 stays open until a privileged operator runs it. A06-09 also stays open on the store and evidence clauses.
+
+
+**2026-12-12 — A06-09 outer observer: per-run Docker tags left behind, then fixed.** A metadata-only snapshot (test-root entries, the operator's `.data`, Docker containers, networks, volumes and images; script kept with the record) was taken before and after a cold replay on `run-15a195901d7a744c2fdb98cdfc20fca3` and its retirement (`.build/phase6-cold-replay-20261212a/`). Everything unrelated was unchanged and the only test-root additions were that run's two cleanup receipts, but the host Docker store gained 20 tags `127.0.0.1:<the run's registry port>/prodbox/...` that outlived the run, and a count of the store shows 20 for each of at least a dozen earlier ports. `publishImage` in `src/Prodbox/Control/PlatformRegistry.hs` now removes the tag after the push settles, success or failure (an untag only; the source reference stays), with a unit test of the command order. A second replay on `run-669a84653727cd6e73606b0b8d5b6048` (`.build/phase6-cold-replay-20261212b/`) added none of those tags; its only new tag is the runtime image's fixed-port `127.0.0.1:30080/prodbox/prodbox-runtime:phase2-...`, a per-build tag published by `RuntimeImagePublication`, which is unchanged. The 498 stale per-run tags from earlier runs are left in place: 17 of their images carry no other tag, so untagging them would delete those images, and the remaining ones free no space. Retiring them needs a per-image decision and is not done. This closes the outer-observer part of A06-09 for the Docker and test-root surfaces; the shared store and evidence clauses and the mounted-root live attempt remain.
+
+
+**2026-12-12 — P06-T09 and A06-08: a stage fence before every component.** `reconcileComponent` now calls `admitStageHeadroom` (`src/Prodbox/Control/PlatformRetainedStorage.hs`) before a component's first effect. It re-reads the run root's filesystem and requires 1 GiB (`stageHeadroomBytes`) above the BookKeeper write floor, whatever other writers have taken since admission; a refusal names the stage, the available and total bytes and the remedy, performs no effect, and leaves the stage to be replayed by repeating the same operation, which the reconcile already resumes. A unit test checks the unobservable-filesystem message, the named stage on refusal and the constant. A cold replay on `run-f9a74f4eac61ca1d9a3219797b1b2823` passed with the fence in place (`.build/phase6-cold-replay-20261212c/`) and its root was retired, so the fence does not refuse a healthy run on this host (available bytes read 29,300,310,016 before and 17,318,617,088 lowest, against a fence of roughly 13.5 GB). The edit rebinds M09c, which a campaign killed again by `services.requires_dependencies`. A live refusal at a fence followed by a replay was not exercised: it needs headroom consumed mid-run, and the M14 stage-fence fault has no binding. A06-08 and P06-T09 stay open.
+
+
+**2026-12-12 — A06-08: a stage fence refused live and the same operation replayed.** A watcher script (`fence_watch.sh`, copied into the record directory) waited for the scenario to log "Authority deploy completed", then allocated a ballast file leaving 12,999,888,896 bytes available (24,940,941,312 before), above the 12.49 GB BookKeeper floor but below the fence's roughly 13.5 GB, and released it five seconds later. On `run-f237099ff68139724b6ce03769691ef1` (`.build/phase6-a06-08-20261212-fence3/`) the first component's `admitStageHeadroom` refused: the scenario logged "local platform reconcile failed" and "retained application operation local-platform:operator/cli:1", `operations list` showed that operation as admitted-pending, and the kind cluster stayed up. After the space was back, `prodbox reconcile --target local` run against the retained root reported "Local application operation recorded local-platform:operator/cli:1", and afterwards `operations list` read never-admitted with nothing pending, so the same operation ID was replayed to completion. The scenario's own verdict was `PrimaryFailed CleanupUnobservable` and it wrote a retention record (review by 2026-12-26). `control delete --yes` then removed the node, volume and network with independent observations, leaving no container or network for the run. Two earlier attempts in `.build/phase6-a06-08-20261212-fence/` and `-fence2/` were refused at admission (29,269,962,752 available against about 29.9 GB needed once artifacts are copied); their never-started roots were removed as exact settled leftovers (hand-action records in each directory) and 914.4 MB of dangling Docker images were pruned. The replayed root now holds about 3.4 GB including workload-owned data and, under its retention record, is kept until the review date. A06-08 stays open on the retained-bytes cap value and an independent per-filesystem read-back of the fence itself; P06-T09 on one reservation across filesystems.
+
+
+**2026-12-12 — M14h killed.** The stage-fence decision is now the pure `stageFenceAdmits` in `src/Prodbox/Control/PlatformRetainedStorage.hs`, and mutation M14h (`M14SkipStageFence`) replaces the required headroom with zero. Isolated campaign `mutations:M14h` was killed by `storage.stage_fence_rechecks_headroom` in the test "refuses a stage whose headroom no longer fits above the write floor". Because the source file changed, M14a and M14b were rebound and rerun; both were killed again by `storage.admission_requires_headroom` and `storage.reservation_counts_concurrent_runs`. The M14h row in [mutation_cases.md](mutation_cases.md) carries the patch and candidate digests. The full `prodbox dev check` then exited 0 with the added unit test.
+
+
+**2026-12-12 — P06-T07 (L23): the Phase 4 runner registers its settled root.** `src/Prodbox/Test/Phase04Runner.hs` now observes the kind owner operation before `control delete` and, only when every published report passed, calls `registerSettledTestRun` with that operation (through `settledRunOperation`, as the Phase 3 and Phase 6 runners do). A passing run that cannot register its root now exits non-zero and says so. This is a source change only: no Phase 4 scenario was run, because it needs live AWS and a replay's worth of free disk, so the registration is not yet observed live. The Phase 1, 2, 2-broker and 5 runners were given the same registration in the same slice (`src/Prodbox/Test/Phase01Runner.hs`, `Phase02Runner.hs`, `Phase02BrokerRunner.hs`, `Phase05Runner.hs`): each observes the kind owner operation before its last `control delete` of the run root and registers it only when every published report passed. None was run live, so no scenario's registration is observed yet. Every scenario route now ends in a registration attempt, but L23 and P06-T07 stay open: the registration is unobserved live, the registered-UID retirement of workload-owned data and the backlog remain. The rerun of the Phase 4 scenarios is already a Phase 6 completion item.
+
+
+**2026-12-12 — P06-T07 (L23) and A06-09: Phase 1 observed registering and retiring live; two defects found and fixed.** After a scoped Docker action (20 stale `prodbox/prodbox-runtime` builds removed by ID, keeping the two newest, and a dangling-image prune; available bytes 27.19 GB to 32.40 GB, then 26.26 GB to 27.19 GB for the prune), `prodbox test run phase-01` was run live. Its first attempt (`run-e47eb17293749f0bb1e6b7180cee0121`, log kept in the session scratch only) failed A01-03: both sibling cases were refused with "Settle the retained management restore before reconciling control" instead of the expected port and name refusals, because `managementRestoreIdle` treated a scope whose root does not exist as unobservable, not idle. `src/Prodbox/Control/ManagementRestore.hs` now reports idle when the root is absent (any other unobservable state still is not), with a unit test in `test/unit/DeploymentScopeTests.hs`. Two further attempts failed only A01-08's `preparation.image-absent`, because the previous run had left the pinned node image loaded; after the dangling image was pruned the next attempt passed all seven cases with exit 0, which also means the Phase 1 runner registered its root (`test storage` showed `run-8c1193d0f96a742e6c376e86f15c1ed0` as registered). `test cleanup` then refused ("could not prepare or retire the runtime build context in the selected root") because a Phase 1 root has no `service-images` directory for the cleanup's runtime-image build; `buildRuntimeImageInScratch` in `src/Prodbox/Control/BrokerDeploy.hs` now creates that directory first. The retry retired the root, including its root-owned `a01-02-marker`, through the supported container path ("The test root is absent and its cleanup receipts are retained"). The three failed attempts' roots (`run-e47eb172…`, `run-5d383a98…`, `run-fc90770a…`) and their second scopes remain unretired and unregistered; they are my own uncited leftovers awaiting per-root proof. Phases 2, 2-broker, 4 and 5 registration is still unobserved live, so L23 and P06-T07 stay open.
+
+
+**2026-12-12 — L23/L26: Phase 4 and Phase 5 cannot be launched through `test run`.** `prodbox test run phase-04` exits 1 with "The Phase 4 scenario requires --config for a fresh test identity": a fresh root, its imported node archive and kind tool, and the test Vault password are prepared today only by the hand-written launchers that L26 removes. The registration added to `Phase04Runner.hs`, `Phase05Runner.hs`, `Phase02Runner.hs` and `Phase02BrokerRunner.hs` is therefore unobserved live, and observing it needs either a product launcher (P06-T09, L26) or a hand-launched run that cannot count as qualifying evidence. Phase 2 and Phase 2-broker have no `test run` suite at all.
+
+
+**2026-12-12 — P06-T09 (L26) first slice: `test run phase-06` prepares its own fresh root; the cold replay passed through it and its root retired by the supported path.** `src/Prodbox/Test/FreshTestRoot.hs` (first written as `Phase06Fresh.hs`, since renamed) replaces the hand-written Phase 6 launcher for the default workflow. Without `--config`, `prodbox test run phase-06` allocates a fresh identity and ports on the loopback address, enrolls it through the public `config setup --fresh-test --registry-host-port`, acquires and imports the pinned node archive and kind tool through the reviewed preparation paths (`prepareFreshNodeArchive`, `prepareKind`), declares the full platform catalog in the retained config (atomic replace, mode 0600), validates it publicly and runs the existing scenario; the test Vault password is still read from standard input. A physical LAN address is not part of this workflow, so P06-T03 and A06-05 are unchanged. `step` now also prints a bounded one-line exit code and diagnostic start for a failed public command.
+
+Records are in `.build/phase6-fresh-20261212c/`. The first launch (`run-2f2f81d17e15ed8cb9e574db97407806`) stopped at "kind reconcile failed" with the node bootstrapped and then torn down; the cause was not captured (the detail line did not exist yet) and a replayed `control reconcile` on that root only reported the teardown records, so the cause is **undiagnosed**; an identical retry passed. Two later launches were refused at admission before any effect (28,591,742,976 and 29,379,219,456 bytes available against the roughly 29.46 GB admission), because the preparation itself draws about 0.4 GB first. Space was recovered by Docker image removal by ID (two stale runtime builds, then the last one) and by removing five never-registered leftover roots of this session as exact settled leftovers: no container or network, no mount, no foreign-owned entry, not cited; their non-secret records are copied to `.build/phase6-fresh-20261212a/` and `.build/phase6-fresh-20261212b/` with hand-action records (the Phase 1 failed roots `run-e47eb172…`, `run-5d383a98…` and `run-fc90770a…` hold root-owned entries and remain). The passing launch, `run-ec97892b2f25d4e71ad4403ec6d6ae6f`, ran the whole catalog (`phase-06.log`, `scenario.rc` 0; available bytes 29,400,088,576 before, 17,241,661,440 lowest, 17,419,743,232 after), registered its root, and `test cleanup` retired it ("The test root is absent and its cleanup receipts are retained") with about 3.5 GB including workload-owned data and no container left. Phase 4 and Phase 5 still have no such launcher, so their registration remains unobserved and L26 and P06-T09 stay open.
+
+
+**2026-12-12 — P06-T09 (L26) second slice and P06-T07 (L23): `test run phase-04` and `phase-05` prepare their own fresh roots; both registered and retired live.** The fresh-root preparation became `src/Prodbox/Test/FreshTestRoot.hs`, parameterized by whether a registry port and the platform catalog are declared, and `phase-04`, `phase-04-reply-loss`, `phase-04-recovery`, `aws-iam`, `phase-05` and `aws-lifecycle-canary` now use it when no `--config` is given (the hand launchers' systemd memory scope is not reproduced). The launcher sets `XDG_RUNTIME_DIR` when unset, because the scoped Provider and Authority workers start through the user service manager.
+
+Records are in `.build/phase6-fresh-20261212d/`. The first `phase-05` launch (`run-0f7463f57eec757cbc87d38c38810b08`, `phase-05-attempt1-no-runtime-dir.log`) ran without that variable and failed at the Provider credential exercise ("Provider Worker refused"; the replayed command printed "Failed to connect to bus: No medium found"), leaving a real admitted-pending Authority operation (`registered-slot/100/generation/1:1`) and a live Provider IAM principal. The public `status` reported admitted-pending, and `delete --yes` refused with "deletion needs a settled, known operation history ... Nothing was changed". With the runtime directory set, replaying `admin aws credentials reconcile` and then `admin aws credentials privileges --exercise` settled the operation (`admitted-settled`), `delete --yes` retired the AWS resources with "AWS reports user absent, access keys 0, inline policies [], role absent" and "aws-retirement-confirmed", and `control delete --yes` removed the node, volume and network with no container or network left. Only prodbox commands were used for the AWS mutation; no hand cleanup. This observes that a pending cloud operation blocks deletion and keeps the management plane for recovery, but it is not the component-delete case A06-04 names, so A06-04 stays open.
+
+After the fix, `phase-05` (`run-df72e9df273e0de81720313da6be7fff`, `phase-05.log`, exit 0) and `phase-04` (`run-2d7b3fb7e0cb1c16511b3113c55f75b9`, `phase-04.log`, exit 0, cases 1 and 2 satisfied) each ran live against the real test AWS account, ended with their exact cleanup confirmed, and registered their roots (`test storage` listed both as registered). `test cleanup` retired each ("The test root is absent and its cleanup receipts are retained"), 1.37 GB each. The Phase 1, Phase 4, Phase 5 and Phase 6 runners now all show a live registration; Phase 2 and Phase 2-broker have no `test run` suite, so their registration stays unobserved, and L23, L26, P06-T07 and P06-T09 stay open.
+
+
+**2026-12-12 — P06-T07 (L23): `phase-02` and `phase-02-broker` became named suites; the broker scenario registered and retired live, the Phase 2 scenario failed twice on a Docker kill timeout.** `src/Prodbox/TestRunner.hs` now lists `phase-02` and `phase-02-broker` and prepares their fresh roots through `FreshTestRoot` when no `--config` is given. `phase-02-broker` passed all five cases with exit 0 (`.build/phase6-fresh-20261212e/phase-02-broker.log`), registered its root, and `test cleanup` retired it (1.25 GB). `phase-02` passed cases 1 to 4 and 6 to 8 twice but case 5's cleanup failed both times (`phase-02-attempt1.log`, `phase-02-attempt2.log`): the last `control delete --yes` left the node container exited with a recorded removal result, and later `control delete --yes` refused with `NodeRemoveAttemptRefused`. The Docker daemon journal (`dockerd-journal-excerpt.txt`) shows the cause: "Container failed to exit within 10s of kill - trying direct SIGKILL", then the `DELETE /containers` handler returned "could not kill container ... did not receive an exit event" and the container exited one second later; the node does not die within Docker's 10 second kill window after the Vault and MinIO restarts of case 5 (daemon 29.10.1). Prodbox recorded that non-204 reply as the removal result, and the retry predecessor (`observeKindNodeRemoveRecoveryPredecessor` in `src/Prodbox/Control/KindNodeCreateIntent.hs`) requires the result to be missing, so a recorded error reply cannot be retried through the product. The two exact containers and their networks were removed by id as hand actions (`hand-action.txt`; the roots `run-801be190b8e863519e4c550370c0a984` and `run-38c289579285a9a0ca6ebd6e805988b1` stay as failed evidence, unregistered). This is an unresolved Phase 2 live regression (retry of a recorded non-204 node removal), not yet fixed or mutation-covered, and Phase 2's registration is therefore unobserved. L23, P06-T07 and A01/A02 reruns stay open.
+
+
+**2026-12-12 — P06-T07 (L23): a node removal that the daemon answered with an error is now retried, and `phase-02` passed live and retired.** `nodeRemovalMayRetry` (`src/Prodbox/Control/KindNodeCreateIntent.hs`) names the recorded initial results that leave the removal to the distinct retry record: no result, an unconfirmed outcome, or a 5xx daemon reply (a 2xx or 4xx reply, a conflicting, invalid or unobservable record never retries). The retry predecessor in `observeKindNodeRemoveRecoveryPredecessor` and the absence read-back in `observeRecordedNodeAbsent` (`src/Prodbox/Control/KindNodeRemovalReadback.hs`) use it, and `control delete` (`src/Prodbox/Control/Delete.hs`) runs the retry pass in the same invocation when the first removal returns such a reply, after which absence is still read back independently. A unit test covers the predicate. Editing the two bound files rebound four reviewed mutations; all four campaigns were rerun in isolation and killed: `M01-failed-removal` by `delete.rejects_failed_removal`, `M01-receipt-only-removal` by `delete.requires_independent_removal`, `M01-unconfirmed-node` by `delete.rejects_unconfirmed_node` and `M01-foreign-control` by `delete.rejects_foreign_control`. The new retry rules have no mutation of their own yet.
+
+The same `phase-02` scenario that failed twice at case 5 then passed all eight cases with exit 0 (`.build/phase6-fresh-20261212e/phase-02-after-retry-fix.log`), registered its root, and `test cleanup` retired it (1.25 GB); the daemon's slow kill (its own 10 second window) is environmental, and the product now recovers from it. Phases 1, 2, 2-broker, 4, 5 and 6 have each been observed registering and retiring a root live. Two process notes: the campaigns require the pinned node image in the Docker daemon, which a scenario run leaves behind and which my earlier dangling-image prune removed (it was reloaded by running `phase-02-broker`), so that prune should not be repeated; and the node image archive cannot be loaded with `docker load`. L23 and P06-T07 stay open for the retention-record step and the old-root backlog.
+
+
+**2026-12-12 — P06-T10 (L27) observation: settled campaigns retire their dependency copies.** The five campaigns run this session (`M01-failed-removal`, `M01-receipt-only-removal`, `M01-unconfirmed-node`, `M01-foreign-control`, `M09a`) each printed "Retired the settled campaign's dependency copy." and left about 132 KB under `.build/mutants/<id>`, against about 1.7 GB for each of the 56 older campaigns, which predate the retirement and remain. Retiring those older roots needs a citation search per campaign first, so it stays open; the manifest fields and the Phase 0 to 5 availability notes of P06-T10 also remain. M09a was rebound after `src/Prodbox/Control/PlatformCatalog.hs` changed (new source, patch and candidate digests in `DEVELOPMENT_PLAN/mutation_cases.md`) and killed again by `services.preserves_data_binding`.
+
+**2026-12-14 — Storage refactor: each phase owns its resources' storage
+lifecycle.** The 2026-12-08 policy placed admission, retirement, reclamation and
+evidence retention for every phase here, together with reruns of the Phase 1 to
+5 scenarios. A later phase therefore owned the cleanup of resources that earlier
+phases create, and earlier phases could not be revalidated without this one. Its
+one-way rules also left the host at 23.6 GB free, with an agent stopped for
+about 1,900 turns.
+
+On 2026-12-14 the operator decided that test results are transient and that the
+phase files' summaries are the record. The plan was then reordered under the
+[standards](development_plan_standards.md#execution-order-and-authority):
+- [Phase 1](phase_01_cli_contexts_kind_and_evidence.md) owns the generic
+  lifecycle: P01-T09 to P01-T12, A01-09, A01-10, M16, L23, L26 and L27.
+- Phases 2 to 5 own their extensions and reruns.
+- This phase keeps only platform storage: P06-T07 to P06-T09, A06-08, A06-09,
+  M14, M15 and L25.
+The dated storage entries above remain as the history of what was built and
+observed; their code is reused by those owners.
+
+Three scope decisions are recorded:
+- The shared test store (the former P06-T08 and L24) is withdrawn. Automatic
+  retirement makes per-run copies transient, the budget holds without it, and a
+  store kept across runs would contradict A01-08's clean start.
+- The failed-root window and caps are agent-chosen defaults in the storage
+  contract, not operator inputs.
+- The operator re-scoped P06-T03 and A06-05. Intended LAN reachability is shown
+  by a read-back of the listener bound to the host's LAN address, plus real
+  requests from a container on a separate Docker bridge. A physical LAN peer is
+  a recorded practical limit of this Wi-Fi-only single-machine host.
+
+Two corrections:
+- The 2026-12-12 note that 56 older campaigns held about 1.7 GB each was wrong:
+  9 campaigns held 9.41 GB, and the rest held only records.
+- On 2026-12-13 a dangling-image prune raised available space from 17.0 GB to
+  17.9 GB, and removing per-run mirror tags raised it to about 22.5 GB. Neither
+  action was recorded at the time.
+
+The 2026-12-14 one-off host cleanup is recorded in Phase 1.
+
 ## Implementation tasks
 
 - [x] **P06-T01** — Deploy gateway, Keycloak and its PostgreSQL, VS Code, API, Redis, websocket, MinIO, registry:2, Percona operator, MetalLB, Envoy Gateway, cert-manager and retained Pulsar broker/client/topic behavior from one typed catalog. All 13 component controllers and workloads converged in the fixed-replica replay. The matching Keycloak import and live token results are recorded separately above.
 - [x] **P06-T02** — Node registry mirrors, independent bootstrap, and image publication and retention delivered through scoped reconciliation. The A06-02 follow-up verifies the retained manifest and uncached pulls before and after node recreation.
-- [ ] **P06-T03** — Implement the fixed MetalLB kind-network pool and explicit host ingress mappings into Envoy. Observe Docker-network, host and intended LAN connectivity; do not inherit RKE2 LAN assumptions.
-- [ ] **P06-T04** — Extend real resource governance and NetworkPolicy from management to the complete application projection, including simultaneous transient workers, actual persistence and service readiness.
-- [ ] **P06-T05** — Expose services diagnostics and component desired-state reconcile/delete through shared handlers. Deletion changes the selected specification atomically so ordinary reconcile does not recreate it; temporary stop/restart is explicit.
-- [ ] **P06-T06** — Exercise real SQL/object/auth/API/Redis/websocket/VS Code/Pulsar interactions, failure/recovery, data through node recreation, full load, gateway role configuration and M09. Ordinary cloud delete retains and reports local scope accurately.
+- [ ] **P06-T03** — Implement the fixed MetalLB kind-network pool and explicit host ingress mappings into Envoy. Observe Docker-network and host connectivity, and intended LAN connectivity as the operator re-scoped it on 2026-12-14: a read-back of the listener bound to the host's LAN address and real requests from a container on a separate Docker bridge. A physical LAN peer is a recorded practical limit of this single-machine host. Do not inherit RKE2 LAN assumptions.
+- [x] **P06-T04** — Extend real resource governance and NetworkPolicy from management to the complete application projection, including simultaneous transient workers, actual persistence and service readiness.
+- [x] **P06-T05** — Expose services diagnostics and component desired-state reconcile/delete through shared handlers. Deletion changes the selected specification atomically so ordinary reconcile does not recreate it; temporary stop/restart is explicit. Observed live in the 2026-12-10 diagnostics replay above; M09b is the negative control for deletion.
+- [x] **P06-T06** — Exercise real SQL/object/auth/API/Redis/websocket/VS Code/Pulsar interactions, failure/recovery, data through node recreation, full load, gateway role configuration and M09. Ordinary cloud delete retains and reports local scope accurately. Verified in the 2026-12-10 ordinary-delete replay above, with A06-06 for the Gateway role configuration and the 2026-12-09 M09 kills.
+- [ ] **P06-T07** — Register the platform's storage in the Phase 1 lifecycle. Charge each component's write threshold, such as BookKeeper's 5 percent floor, only to the filesystem that holds its data, through the Phase 1 reservation. Keep stage fences before components with write thresholds, and replay a fenced operation under its original ID (`src/Prodbox/Control/PlatformRetainedStorage.hs`, `src/Prodbox/Test/Phase06Runner.hs`). Replace the `coldLaunchDrawBytes` placeholder with the measured per-filesystem full-catalog demand. `test run phase-06` uses the Phase 1 admission and automatic retirement.
+- [ ] **P06-T08** — Bound the platform image store. Evict `.build/platform-images-v1` entries that no current catalog or pin names, through the existing eviction planner (`src/Prodbox/Control/SharedStoreEviction.hs`), and remove the `platform-load.tar` staging file after publication. Removes L25.
+- [ ] **P06-T09** — Measure the full-catalog budget. Run a cold replay of `test run phase-06` through the lifecycle and record before, peak and after bytes per filesystem. Record the host budget as a dated summary: the caps, held roots, one admitted run and every write threshold must fit within the filesystem with margin.
 
 Gateway config generation is delivered through `dev config gateway OUTPUT_PATH` in this phase, using the same validated context and role-config builder; Phase 9 only extends fault/reload scope.
 
@@ -3058,11 +3915,11 @@ Run the built operator against explicit owned configs through `prodbox test run 
 
 The linked catalog defines the exact real workflow and observer for each case:
 
-- [ ] **A06-01** — execute and record the cataloged case, its independent observation, adverse control and exact cleanup result.
+- [x] **A06-01** — every cataloged service answered on an actual endpoint with its adverse controls in the 2026-12-10 endpoint replay above, with exact fixture and run cleanup.
 - [x] **A06-02** — registry restart, retained manifest, uncached pulls on both nodes, wrong-operation refusal and exact cleanup verified in the December 7 follow-up above.
-- [ ] **A06-03** — execute and record the cataloged case, its independent observation, adverse control and exact cleanup result.
+- [x] **A06-03** — PostgreSQL, MinIO, Pulsar and VS Code workspace data survived kind recreation with unchanged PV/PVC bindings and directory identities; M09a is the negative control; exact fixture and run cleanup are recorded in the 2026-12-10 workspace entry above.
 - [ ] **A06-04** — execute and record the cataloged case, its independent observation, adverse control and exact cleanup result.
-- [ ] **A06-05** — execute and record the cataloged case, its independent observation, adverse control and exact cleanup result.
+- [ ] **A06-05** — full application and management capacity, published ports, and the re-scoped LAN check: a listener read-back on the LAN address and real requests from a separate Docker bridge.
 
 A result is incomplete if its independent read-back, scope/source binding, worker settlement, or required cleanup is unavailable. Fixture-only provider behavior, source scans, manifest rendering, process exit and old receipts cannot close a real-system claim. Actual input prerequisites are declared above; no acceptance result depends on an unimplemented larger phase.
 
@@ -3070,9 +3927,12 @@ A result is incomplete if its independent read-back, scope/source binding, worke
 
 - [x] **A06-07** — public Fixed 1 → Fixed 2 reconciliation, independent exact controller counts and no HPA, adverse specification and capacity controls, and exact cleanup verified in the December 7 record.
 
+- [ ] **A06-08** — platform admission: component write thresholds charged to their own filesystem, a stage-fence refusal replayed under the same operation, interrupted admission and the measured full-catalog demand, with independent per-filesystem read-back.
+- [ ] **A06-09** — the bounded platform image store: uncataloged entries evicted, a corrupted entry refused and re-acquired from its pin, staging archives removed, and uncached pulls unchanged.
+
 ## Critical source mutations
 
-Run M09 for this phase’s implemented source and applicable delivered adapters, plus affected earlier critical cases. A passing unmodified baseline is required. The actual mutated implementation must compile and trigger its designated unchanged assertion; compilation errors are Invalid, unrelated failures/timeouts are Inconclusive, and a surviving non-equivalent critical fault blocks closure. Record reviewed equivalence exclusions rather than silent skips.
+Run M09, M14 and M15 for this phase’s implemented source and applicable delivered adapters, plus affected earlier critical cases. A passing unmodified baseline is required. The actual mutated implementation must compile and trigger its designated unchanged assertion; compilation errors are Invalid, unrelated failures/timeouts are Inconclusive, and a surviving non-equivalent critical fault blocks closure. Record reviewed equivalence exclusions rather than silent skips.
 
 Dangerous mutants execute offline in an isolated non-secret snapshot. They receive no production roots, real AWS credentials, elevated fixture input, current kubeconfig, unrestricted runtime socket or publication capability. Unmodified outer isolation/cleanup verifies any reviewed disposable local fixture. Real AWS/public-edge evidence uses separately identified unmodified code.
 
@@ -3080,7 +3940,9 @@ Dangerous mutants execute offline in an isolated non-secret snapshot. They recei
 
 Application namespaces, local PVs, registry images, messaging topics and actual publication/network resources. Component cleanup preserves management and pending-cloud capabilities. Whole disposable test environment cleanup follows proven cloud retirement; production local data is not ordinary AWS delete scope.
 
-Keep a bounded primary result and cleanup result separately. Preserve the run/operation ID and necessary credentials/custody on incomplete cleanup. Do not delete the test root to hide residue and do not repair resources by hand to qualify a run.
+Host storage families introduced here: the platform image and chart stores under `.build`, per-run registry content and staging archives inside test roots, and the write thresholds of platform components such as BookKeeper. Components register their thresholds in the Phase 1 reservation, and the platform image store holds only cataloged entries ([storage contract](../documents/engineering/storage.md#host-disk-budget-and-retention)).
+
+Keep a bounded primary result and cleanup result separately. On incomplete cleanup the root stays held with its credentials and custody until prodbox settles it; summarize the failure here, and do not repair resources by hand to qualify a run.
 
 ## Documentation and removal obligations
 
@@ -3090,17 +3952,22 @@ Keep a bounded primary result and cleanup result separately. Preserve the run/op
 - [documents/engineering/gateway_and_messaging.md](../documents/engineering/gateway_and_messaging.md)
 - [documents/engineering/resource_governance.md](../documents/engineering/resource_governance.md)
 - [documents/engineering/testing.md](../documents/engineering/testing.md)
+- [documents/engineering/cli_command_surface.md](../documents/engineering/cli_command_surface.md)
+- [documents/engineering/configuration.md](../documents/engineering/configuration.md)
+- [documents/operator/testing.md](../documents/operator/testing.md)
+- [documents/operator/recovery.md](../documents/operator/recovery.md)
 
 Update implemented correspondence and generated references as the active slice changes, while preserving accepted target semantics. Close every owned ledger row only after replacement acceptance and absence of its old active route. Original-install-only residue with a different remover remains explicitly scoped; it cannot serve new ordinary work.
 
 ## Completion record
 
 - [ ] All implementation tasks and owned acceptance cases passed.
-- [ ] Source/binary/image/config identity, independent observations, budgets and evidence availability are recorded without secret values.
+- [ ] Source/binary/image/config identity, independent observations, budgets and the high-level validation summary are recorded without secret values.
 - [ ] Required source mutations are killed by intended assertions or carry reviewed equivalence evidence; no invalid/inconclusive substitute is counted.
 - [ ] Exact resource/credential/worker cleanup and retained-state obligations are terminal for the declared scope.
 - [ ] Owned legacy removals and documentation/generated-reference updates are complete.
 - [ ] Canonical gate and cumulative relevant regressions pass; no hand action is used as qualifying evidence.
+- [ ] Platform storage holds: component thresholds are charged to their own filesystems, the platform image store holds only cataloged entries, and the measured full-catalog budget fits the filesystem with margin.
 
 The full local projection passes real protocol/storage/isolation/capacity assertions and its component controls. Later EKS work reuses the catalog instead of replacing its semantics.
 

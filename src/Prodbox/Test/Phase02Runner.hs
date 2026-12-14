@@ -18,6 +18,7 @@ module Prodbox.Test.Phase02Runner
 import Control.Concurrent (threadDelay)
 import Control.Concurrent.Async qualified as Async
 import Control.Exception (IOException, try)
+import Control.Monad (when)
 import Data.Aeson ((.=))
 import Data.Aeson qualified as Aeson
 import Data.Aeson.Key qualified as Key
@@ -52,7 +53,11 @@ import Prodbox.Config.DeploymentScope
   , scopeRoot
   )
 import Prodbox.Config.KindPlan (renderKindConfig)
-import Prodbox.Control.KindIntent (KindIntentObservation (KindIntentMatches), observeKindIntent)
+import Prodbox.Control.KindIntent
+  ( KindIntentObservation (KindIntentMatches)
+  , observeKindIntent
+  , observeKindOwnerFamilyIntent
+  )
 import Prodbox.Control.KindNodeBootstrap
   ( JournalRecordObservation (JournalRecordObserved)
   , observeJournalRecord
@@ -60,6 +65,7 @@ import Prodbox.Control.KindNodeBootstrap
   )
 import Prodbox.Control.ManagementPolicy (managementNamespace)
 import Prodbox.Control.NetworkEnforcement (createdNamespaceUid)
+import Prodbox.Control.TestRunCleanup (registerSettledTestRun)
 import Prodbox.ControlPlane.ListenPort (controlPlaneListenPort)
 import Prodbox.Subprocess
   ( BoundedSubprocessLimits (..)
@@ -80,6 +86,7 @@ import Prodbox.Test.Phase01Runner
   , scenarioReport
   )
 import Prodbox.Test.Qualification.SourceManifest (captureSourceIdentity)
+import Prodbox.Test.RunRegistration (settledRunOperation)
 import Prodbox.Test.ScenarioEvidence
   ( ScenarioBinding (..)
   , ScenarioBudget (..)
@@ -134,7 +141,8 @@ scenario selected projection = do
     (_, Left failure) -> writeOutputLine ("scenario entropy refused: " ++ failure) >> pure (ExitFailure 2)
     (Right source, Right randomBytes) -> do
       let second = 1000000000
-          budget = ScenarioBudget (started + 2400 * second) (started + 3000 * second) (2048 * 1048576) 2400000000 0
+          budget =
+            ScenarioBudget (started + 2400 * second) (started + 3000 * second) (2048 * 1048576) 2400000000 0 0
           artifacts =
             [ ("kind.tool", digest (maybe "" artifactDigest (bootstrapKindTool projection)))
             , ("node.archive", digest (maybe "" artifactDigest (bootstrapNodeArtifact projection)))
@@ -757,6 +765,7 @@ scenario selected projection = do
       unlock4 <- public ["control", "unlock"]
       healthFinal <- health
       persist3 <- readPersistent
+      removalOperation <- observeKindOwnerFamilyIntent projection
       delete2 <- public ["control", "delete", "--yes"]
       absent2 <- independentAbsence (bootstrapRuntimeSocket projection) cluster
       retained2 <- independentHostData root generation (bootstrapNodeArtifact projection)
@@ -1064,7 +1073,13 @@ scenario selected projection = do
             ++ " | replacement-services="
             ++ take 650 (unlines (filter (isInfixOf "NOT completed") (lines (textOf services5))))
         )
-      pure (if all snd reports then ExitSuccess else ExitFailure 1)
+      registered <- case settledRunOperation (all snd reports) removalOperation of
+        Just operation ->
+          registerSettledTestRun projection operation (scenarioRunId (bindingFor 1 "initialize"))
+        Nothing -> pure False
+      when (all snd reports && not registered) $
+        writeOutputLine "The successful scenario did not register its exact test root for cleanup."
+      pure (if all snd reports && registered then ExitSuccess else ExitFailure 1)
  where
   replaceGeneration generation text =
     let marker = "\"root_generation\":\"" ++ generation ++ "\""

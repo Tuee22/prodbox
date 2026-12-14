@@ -27,7 +27,7 @@ validated context and host capacity
   -> application platform only when requested
 ```
 
-Bootstrap cannot depend on the registry it creates, AWS credentials it has not provisioned, remote backup, DNS/TLS, SES, or gateway readiness. Retain the necessary images/manifests by digest and architecture and load them into new kind nodes. Failed acquisition is a specific capability result, not permission to fetch a mutable image or ignore identity.
+Host capacity includes the live run's disk reservation on every filesystem it writes ([Storage](storage.md#host-disk-budget-and-retention)). Bootstrap cannot depend on the registry it creates, AWS credentials it has not provisioned, remote backup, DNS/TLS, SES, or gateway readiness. Retain the necessary images/manifests by digest and architecture and load them into new kind nodes. Failed acquisition is a specific capability result, not permission to fetch a mutable image or ignore identity.
 
 The dependency graph has a separate narrow branch from established local kind identity, mounted journal and pinned Authority image to **fresh non-secret Authority reads**. That branch is available before Vault unlock; the linear sequence above describes secret-dependent execution readiness. It uses the same Authority and cannot submit provider effects. Do not recreate authentication-before-classification by requiring Vault Transit merely to read provider-admission history.
 
@@ -51,7 +51,7 @@ Status reports independently observable component facts even when Broker or Auth
 
 `control reconcile` repairs stopped/absent kind against preserved identity and mounts. Recreate only the capability closure needed by the requested operation. Restore the exact local journal/backup before new admission. Keep unknown/missing old history unresolved and enter explicit recovery.
 
-`control delete --yes` is separate from cloud deletion. It refuses unresolved cloud obligations, preserves host roots and a usable local completion record. Early Phase 1 removal is restricted to new identities for which cloud admission is impossible; it cannot decide for a foreign/legacy identity. Full data purge is a separate operator-confirmed operation.
+`control delete --yes` is separate from cloud deletion. It refuses unresolved cloud obligations, preserves host roots and a usable local completion record. A test root then retires through registered `test cleanup RUN_ID` under [Storage](storage.md#host-disk-budget-and-retention). Early Phase 1 removal is restricted to new identities for which cloud admission is impossible; it cannot decide for a foreign/legacy identity. Full data purge is a separate operator-confirmed operation.
 
 ## Required evidence
 

@@ -33,6 +33,6 @@ Run checks appropriate to a change. After success, repeat/broaden only for new e
 
 ## Source and evidence hygiene
 
-Keep operational/generated roots, secret fixtures and credentials outside source/build contexts. Source manifests use an explicit non-secret policy and exclude secret/data/build roots. Evidence retains source/build/config projections and availability without plaintext secret hashes. Never prune historical inputs still required by a registered regression merely to reduce workspace size.
+Keep operational/generated roots, secret fixtures and credentials outside source/build contexts. Source manifests use an explicit non-secret policy and exclude secret/data/build roots. Evidence records source/build/config projections without plaintext secret hashes. Never remove an input that source, the gate or a held test root still reads. Test results are transient once summarized in the phase files; [Storage](storage.md#host-disk-budget-and-retention) defines what reclamation may remove.
 
 Code-local tests, compiler warnings and test counts do not establish public lifecycle correctness. Every new resource family, refusal and migration route needs real completion/recovery evidence in its introducing phase and removal ownership for its predecessor.

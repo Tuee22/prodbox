@@ -11,7 +11,7 @@ where
 
 import Control.Concurrent (threadDelay)
 import Control.Exception (IOException, bracket, mask, onException, try)
-import Control.Monad (forM, unless)
+import Control.Monad (forM, unless, when)
 import Data.Aeson (Value, decodeStrict')
 import Data.ByteString qualified as ByteString
 import Data.ByteString.Char8 qualified as ByteString8
@@ -52,12 +52,14 @@ import Prodbox.Control.AwsCredentialFlow
   , readScopeCredentialLineage
   , runScopeStorageCanary
   )
+import Prodbox.Control.KindIntent (observeKindOwnerFamilyIntent)
 import Prodbox.Control.ProviderIamVerifier (observeProviderIam, providerIamClean)
 import Prodbox.Control.ScopeCredentialProvisioning
   ( observeLifecycleProviderTarget
   , observeScopeLifecycleProviderInstall
   )
 import Prodbox.Control.ScopeStorageQuota (inspectScopeStorageQuota)
+import Prodbox.Control.TestRunCleanup (registerSettledTestRun)
 import Prodbox.Lifecycle.CredentialProvisioner.AwsAdminExecution
   ( allAwsAdminWorkerTerminalCauses
   , renderAwsAdminWorkerTerminalCause
@@ -87,6 +89,7 @@ import Prodbox.Test.Phase01Runner
   , scenarioReport
   )
 import Prodbox.Test.Qualification.SourceManifest (captureSourceIdentity)
+import Prodbox.Test.RunRegistration (settledRunOperation)
 import Prodbox.Test.ScenarioEvidence
   ( ScenarioBinding (..)
   , ScenarioBudget (..)
@@ -144,6 +147,7 @@ runFreshCanary selected projection = do
               (1024 * 1048576)
               1200000000
               1000000
+              0
           binding =
             ScenarioBinding
               5
@@ -265,6 +269,7 @@ runFreshCanary selected projection = do
       vaultAfterReplay <- observeLifecycleProviderTarget projection project
       healthy <- independentClusterReady (bootstrapRuntimeSocket projection) root cluster
       done <- getMonotonicTimeNSec
+      removalOperation <- observeKindOwnerFamilyIntent projection
       control <- run "control delete" ["control", "delete", "--yes"]
       runtimeAbsent <- independentAbsence (bootstrapRuntimeSocket projection) cluster
       retained <- independentHostData root generation (bootstrapNodeArtifact projection)
@@ -351,7 +356,12 @@ runFreshCanary selected projection = do
         )
       (message, qualified) <- publishScenario project evidence
       writeOutputLine message
-      pure (if qualified then ExitSuccess else ExitFailure 1)
+      registered <- case settledRunOperation qualified removalOperation of
+        Just operation -> registerSettledTestRun projection operation (scenarioRunId binding)
+        Nothing -> pure False
+      when (qualified && not registered) $
+        writeOutputLine "The successful scenario did not register its exact test root for cleanup."
+      pure (if qualified && registered then ExitSuccess else ExitFailure 1)
     _ ->
       writeOutputLine "phase-05 could not bind the source, test identity and operation"
         >> pure (ExitFailure 2)

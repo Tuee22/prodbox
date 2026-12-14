@@ -14,6 +14,7 @@
 | Initialized sealed Vault with usable custody | Unlock, verify and continue only if the operation needs it |
 | Protected input unavailable | NeedsInput names the exact prompt/input requirement |
 | Registry unavailable | Recover management from pinned retained images, not dependent application rollout |
+| Host disk below a run's reservation or a component storage threshold | Reclaim prodbox's own disposable data automatically, then admit; if still short, refuse before effects, or keep the admitted operation for replay, and report observed, required and reserved bytes per filesystem. Free more with the target `test reclaim --needed BYTES`; held roots are settled through prodbox, never deleted. Then rerun the refused command or resume the retained operation |
 | Wrong/unlinked/missing existing storage generation | Preserve original identity and diagnose the exact mismatch; no automatic reinitialization |
 | Provider mutation reply lost | Independently observe its actual postcondition before retry or successor admission |
 | Checkpoint missing while resource remains | Recover exact registered/adopted ownership; missing bookkeeping is not absence |

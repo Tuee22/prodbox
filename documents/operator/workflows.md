@@ -25,6 +25,6 @@ Repeating satisfied deletion reports Nothing to delete without unnecessary eleva
 
 ## Remove control or data separately
 
-`control delete --yes` removes kind only after exact cloud obligations are clean or positively never admitted. It preserves the host roots. `admin control purge-data` additionally requires exact root identity, no mounted consumers, satisfied obligations and explicit typed operator confirmation. A normal AWS delete cannot imply either action.
+`control delete --yes` removes kind only after exact cloud obligations are clean or positively never admitted. It preserves the host roots. A test root then retires through registered `test cleanup RUN_ID` ([Storage](../engineering/storage.md#host-disk-budget-and-retention)). `admin control purge-data` additionally requires exact root identity, no mounted consumers, satisfied obligations and explicit typed operator confirmation. A normal AWS delete cannot imply either action.
 
 `operations list/show/resume/cancel` manages durable work. Cancellation requests settlement and eligible cleanup; it never certifies that a provider stopped. See [recovery](recovery.md).

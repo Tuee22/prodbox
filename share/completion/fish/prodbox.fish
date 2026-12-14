@@ -119,6 +119,7 @@ complete -c prodbox -f -n '__fish_seen_subcommand_from services' -a 'logs' -d 'S
 complete -c prodbox -f -n '__fish_seen_subcommand_from test' -a 'list' -d 'List locally registered test suites'
 complete -c prodbox -f -n '__fish_seen_subcommand_from test' -a 'status' -d 'Inspect a retained test campaign'
 complete -c prodbox -f -n '__fish_seen_subcommand_from test' -a 'cleanup' -d 'Retire a registered test run'
+complete -c prodbox -f -n '__fish_seen_subcommand_from test' -a 'storage' -d 'List retained test roots'
 complete -c prodbox -f -n '__fish_seen_subcommand_from test' -a 'init' -d 'Create prodbox.test.dhall'
 complete -c prodbox -f -n '__fish_seen_subcommand_from test' -a 'run' -d 'Run a named test suite'
 complete -c prodbox -f -n '__fish_seen_subcommand_from test' -a 'all' -d 'Run the full test suite'

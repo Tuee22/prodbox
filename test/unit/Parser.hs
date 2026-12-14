@@ -441,6 +441,7 @@ commandPathOfRequest request =
     RunTestList -> ["test", "list"]
     RunTestStatus _ -> ["test", "status"]
     RunTestCleanup _ -> ["test", "cleanup"]
+    RunTestStorage -> ["test", "storage"]
     RunControlStatus -> ["control", "status"]
     RunControlLifecycleStatus -> ["control", "lifecycle-status"]
     RunLifecycleStatus -> ["status"]

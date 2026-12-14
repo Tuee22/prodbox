@@ -139,7 +139,9 @@ buildRuntimeImageInScratch :: FilePath -> FilePath -> String -> IO (Either Strin
 buildRuntimeImageInScratch socket directory tag = do
   result <-
     try
-      (withTempDirectory directory "runtime-build-" (\scratch -> buildRuntimeImage socket scratch tag))
+      ( createDirectoryIfMissing False directory
+          >> withTempDirectory directory "runtime-build-" (\scratch -> buildRuntimeImage socket scratch tag)
+      )
   pure $ case result of
     Left (_ :: IOException) -> Left "could not prepare or retire the runtime build context in the selected root"
     Right built -> built

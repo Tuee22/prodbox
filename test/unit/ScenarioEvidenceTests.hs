@@ -443,7 +443,9 @@ scenarioEvidenceSuite = describe "scenario evidence comparison" $ do
       writeClaim (toInteger (fileID info) + 1)
       renameDirectory original quarantine
       refused <- resumeTestRunCleanup project run
-      refused `shouldSatisfy` either (const True) (const False)
+      assertMutationInvariant
+        "storage.retirement_binds_root_identity"
+        (either (const True) (const False) refused)
       doesDirectoryExist quarantine `shouldReturn` True
       doesPathExist moved `shouldReturn` False
       writeClaim (toInteger (fileID info))
@@ -454,6 +456,34 @@ scenarioEvidenceSuite = describe "scenario evidence comparison" $ do
       doesPathExist moved `shouldReturn` True
       ByteString.readFile (sibling </> "untouched") `shouldReturn` "separate fixture"
       resumeTestRunCleanup project run `shouldReturn` Right True
+  it "refuses a quarantined test root that is a link to the registered tree" $
+    withSystemTempDirectory "prodbox-linked-test-run" $ \project -> do
+      let run = "run-" ++ replicate 32 'a'
+          parent = project </> ".test-data"
+          elsewhere = project </> "elsewhere"
+          quarantine = parent </> (".cleanup-" ++ run ++ "-root")
+          admitted = parent </> (".cleanup-" ++ run ++ "-admitted.json")
+      createDirectory parent
+      createDirectory elsewhere
+      mapM_ (`setFileMode` 0o700) [parent, elsewhere]
+      ByteString.writeFile (elsewhere </> "sentinel") "kept"
+      setFileMode (elsewhere </> "sentinel") 0o600
+      info <- getFileStatus elsewhere
+      Aeson.encodeFile admitted $
+        Aeson.object
+          [ "schema_version" .= (1 :: Int)
+          , "kind" .= ("settled-test-run" :: String)
+          , "run_id" .= run
+          , "root_generation" .= replicate 32 'b'
+          , "kind_operation" .= replicate 32 'c'
+          , "scenario_evidence_run" .= replicate 32 'd'
+          , "root_identity" .= (toInteger (deviceID info), toInteger (fileID info))
+          ]
+      setFileMode admitted 0o600
+      createSymbolicLink elsewhere quarantine
+      refused <- resumeTestRunCleanup project run
+      refused `shouldSatisfy` either (const True) (const False)
+      ByteString.readFile (elsewhere </> "sentinel") `shouldReturn` "kept"
   it "refuses a symlinked mutation output before the action runs" $
     withSystemTempDirectory "prodbox-mutation-bindings" $ \directory -> do
       let source = directory </> "source"
@@ -1523,6 +1553,10 @@ scenarioEvidenceSuite = describe "scenario evidence comparison" $ do
       stale <- sourceIdentity "stale source"
       readScenarioReport root binding {scenarioSource = stale}
         `shouldReturn` Left (ScenarioStoreCodec ScenarioReportBindingMismatch)
+      readScenarioReport
+        root
+        binding {scenarioBudget = (scenarioBudget binding) {maximumDiskBytes = 1}}
+        `shouldReturn` Left (ScenarioStoreCodec ScenarioReportBindingMismatch)
       foreignScope <- either (fail . show) pure (deploymentScope "/foreign" Test "run" 26443)
       readScenarioReport root binding {scenarioScope = foreignScope}
         `shouldReturn` Left ScenarioStoreUnsafe
@@ -1864,7 +1898,7 @@ fixtureAt project = do
           [("kind.node", hashPublicEvidence "public node image")]
           (hashPublicEvidence "public config")
           (hashPublicEvidence "public command")
-          (ScenarioBudget 200 400 1048576 1000 0)
+          (ScenarioBudget 200 400 1048576 1000 0 0)
       timing = ScenarioTiming 10 20 30
       required = ["context.scope", "cleanup.absence"]
       values = map (`ScenarioObservation` ObservationSatisfied) required

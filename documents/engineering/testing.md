@@ -77,7 +77,9 @@ Production-policy cases use an isolated project anchor owned beneath the test ru
 
 Register every resource, generated config/artifact and credential obligation before creation. Use the same Authority operation and exact desired-absence adapters as production. Cleanup runs on success/failure/cancellation and preserves the primary failure plus each independent cleanup result. Scheduling a cleanup callback is not resource absence.
 
-A real run passes only after all required resource/state/credential read-backs. No manual/ad-hoc resource mutation or cleanup counts toward qualification. An authorized hand action is recorded and turned into a planted offline case; it never becomes a product success receipt.
+A run reserves its disk demand before it creates anything. At the end of `test run` a passing run registers and retires its roots, second scopes included, after control removal is read back; an ownership record alone never authorizes cleanup. A failed run's settled root stays within a bounded failed-root window and its outcome is summarized in the owning phase file; a root with unsettled or unknown obligations is held until prodbox settles it. Reclamation frees space automatically and never asks the operator. [Storage](storage.md#host-disk-budget-and-retention)
+
+A real run passes only after all required resource/state/credential read-backs. No manual/ad-hoc resource mutation or cleanup counts toward qualification. An authorized hand action is recorded in one line; it never becomes a product success receipt.
 
 Independent observers verify actual consequences, not the executor's success string. They carry exact context/field/query results and fail when a required query or positive control is unavailable. Include deliberate wrong-account/region/identity/host, missing observation, denied action and retained-resource controls. A service Ready flag or copied receipt cannot replace observation.
 
@@ -85,7 +87,7 @@ Independent observers verify actual consequences, not the executor's success str
 
 Bind scenario/case, source-manifest policy and digest, binary/image identity, non-secret config projection, environment/deployment/operation, selected commands, timestamps/durations, primary and cleanup outcomes and independent observations. Do not hash or log plaintext secrets, environment credentials, fixture contents or private keys. Secret-dependent facts use opaque generation/receipt references.
 
-An evidence artifact needs a retained location and availability manifest. State its actual source/topology/load/fault scope and practical limits. Old source/test receipts remain historical, not current closure. Tests that no longer exist cannot support an active claim. Repeat the required complete clean cycles before soak; two cycles are an entry criterion rather than a guarantee of reliability.
+The durable record of a result is the owning phase file's high-level validation summary; local artifacts are transient and may be deleted once summarized, pass or fail ([Storage](storage.md#host-disk-budget-and-retention)). State a result's actual source/topology/load/fault scope and practical limits. Old source/test receipts remain historical, not current closure. Tests that no longer exist cannot support an active claim. Repeat the required complete clean cycles before soak; two cycles are an entry criterion rather than a guarantee of reliability.
 
 ## Targeted mutation testing
 

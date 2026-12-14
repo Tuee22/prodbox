@@ -53,6 +53,7 @@ module Prodbox.Control.KindNodeCreateIntent
   , observeKindNodeRemoveAttempt
   , recordKindNodeRemoveRecoveryAttempt
   , observeKindNodeRemoveRecoveryPredecessor
+  , nodeRemovalMayRetry
   , observeKindNodeRemoveAttemptFor
   , KindNodeRemoveResultWrite (..)
   , KindNodeRemoveResultObservation (..)
@@ -1692,6 +1693,20 @@ recordKindNodeRemoveRecoveryAttempt bootstrap intent identifier stable = do
     after <- stable
     pure (predecessor && after)
 
+-- | Whether the recorded result of the initial removal leaves the node's
+-- removal to be retried on the distinct retry record: no result was written, or
+-- the daemon answered with a server error or the outcome was not confirmed.
+-- A server error is not absence (the daemon may have failed to kill the
+-- container within its own deadline), so the exact node is removed again and
+-- its absence is then read back independently. Any 2xx or 4xx reply, an
+-- unreadable record or a conflicting record never retries.
+nodeRemovalMayRetry :: KindNodeRemoveResultObservation -> Bool
+nodeRemovalMayRetry result = case result of
+  NodeRemoveResultMissing -> True
+  NodeRemoveResultObserved DockerNodeContainerRemoveUnconfirmed -> True
+  NodeRemoveResultObserved (DockerNodeContainerRemoveReply status) -> status >= 500 && status <= 599
+  _ -> False
+
 observeKindNodeRemoveRecoveryPredecessor
   :: BootstrapProjection -> KindNodeCreateIntent -> String -> IO Bool
 observeKindNodeRemoveRecoveryPredecessor bootstrap intent identifier = do
@@ -1701,7 +1716,7 @@ observeKindNodeRemoveRecoveryPredecessor bootstrap intent identifier = do
   pure
     ( original == NodeRemoveAttemptMatches
         && control == NodeRemoveControlMatches
-        && result == NodeRemoveResultMissing
+        && nodeRemovalMayRetry result
     )
 
 recordNodeRemoveAttemptAfterControl

@@ -25,7 +25,7 @@ Runtime images include the dependencies their shipped roles actually execute: na
 
 Keep host builds under the configured `.build` boundary and canonical container builds under `/opt/build`. Reuse dependency/cache layers across source-only changes; changing solver manifests invalidates the appropriate layer. Shipped images contain runtime artifacts and exact provider programs, not GHC/Cabal stores, source trees or secret/test fixtures.
 
-Container source context and ignore rules exclude `.data`, `.test-data`, `test-secrets.dhall`, generated secrets and local operational credentials. The same exclusion applies to mutation workspaces and public source manifests. Do not destroy global build caches as a routine repair step.
+Container source context and ignore rules exclude `.data`, `.test-data`, `test-secrets.dhall`, generated secrets and local operational credentials. The same exclusion applies to mutation workspaces and public source manifests. Do not destroy the global Cabal/GHC stores as a routine repair step. Docker image and build-cache pruning follows [AGENTS.md → Autonomous test cleanup](../../AGENTS.md#autonomous-test-cleanup), and prodbox image stores follow [Storage](storage.md#host-disk-budget-and-retention).
 
 ## Upgrades and compatibility
 

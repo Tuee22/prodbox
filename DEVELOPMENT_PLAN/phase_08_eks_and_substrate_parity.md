@@ -12,7 +12,7 @@
 **Prerequisites**: Phase 7 complete; actual EKS/service quotas and declared live budget. Reuse existing credentials, journal, catalog and observers; do not introduce another auth architecture.
 **Acceptance**: A08-01, A08-02, A08-03, A08-04, A08-05, A08-06 in [acceptance_cases.md](acceptance_cases.md).
 **Critical mutations**: M11 in [mutation_cases.md](mutation_cases.md).
-**Owned removals**: L14, L15, L16 in [legacy_tracking_for_deletion.md](legacy_tracking_for_deletion.md).
+**Owned removals**: L14, L15, L16, L28 in [legacy_tracking_for_deletion.md](legacy_tracking_for_deletion.md).
 **Inherited removals**: B015, B023, B030, B036, B038, B043, B045, B046, B047, B049, B050, B052, B056, B075, B077, B079, B080 in [legacy_tracking_for_deletion.md](legacy_tracking_for_deletion.md).
 **Evidence**: No current implementation/completion evidence recorded. Historical results are regression inputs only.
 
@@ -59,7 +59,9 @@ Dangerous mutants execute offline in an isolated non-secret snapshot. They recei
 
 All registered EKS/EC2/EBS/network/DNS/storage/IAM families and controller dependants. Delete owns production-retained as well as test volumes under its explicit destructive confirmation contract. Never force unrelated/requester-managed objects; preserve bounded report and recovery credentials if any family is unresolved.
 
-Keep a bounded primary result and cleanup result separately. Preserve the run/operation ID and necessary credentials/custody on incomplete cleanup. Do not delete the test root to hide residue and do not repair resources by hand to qualify a run.
+L28 holds the pre-fix Phase 4 test roots that could not be settled because their unlock input was discarded. The exact ordinary delete and decommission of this phase settle each one through prodbox with independent AWS read-back, or decommission it under L15, before the root and its network are retired under the Phase 1 lifecycle.
+
+Keep a bounded primary result and cleanup result separately. On incomplete cleanup the root stays held with its credentials and custody until prodbox settles it; summarize the failure here, and do not repair resources by hand to qualify a run. Declare each live scenario's host disk demand and any new host storage class with its bound and reclaimer, and retire its settled root through the Phase 1 lifecycle under [storage](../documents/engineering/storage.md#host-disk-budget-and-retention).
 
 ## Documentation and removal obligations
 
@@ -74,7 +76,7 @@ Update implemented correspondence and generated references as the active slice c
 ## Completion record
 
 - [ ] All implementation tasks and owned acceptance cases passed.
-- [ ] Source/binary/image/config identity, independent observations, budgets and evidence availability are recorded without secret values.
+- [ ] Source/binary/image/config identity, independent observations, budgets and the high-level validation summary are recorded without secret values.
 - [ ] Required source mutations are killed by intended assertions or carry reviewed equivalence evidence; no invalid/inconclusive substitute is counted.
 - [ ] Exact resource/credential/worker cleanup and retained-state obligations are terminal for the declared scope.
 - [ ] Owned legacy removals and documentation/generated-reference updates are complete.

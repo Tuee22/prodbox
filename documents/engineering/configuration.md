@@ -195,7 +195,12 @@ host memory and total filesystem sizes for `/` and the retained root. It also
 samples host `MemAvailable` and filesystem space available to unprivileged
 users for both paths. These volatile host observations are not reservations
 and do not establish cgroup limits, quotas or workload fit. A failed or
-changed observation is reported as unobservable.
+changed observation is reported as unobservable. Run disk reservations are a
+separate target admission
+([Storage](storage.md#host-disk-budget-and-retention)). Target: the failed-root
+window, its byte cap and the `.build` artifact caps are product defaults named
+in the storage contract; the authored test plan may override them once a
+loader reads them.
 Status also checks whether the selected root's kubeconfig can be read safely
 and has the expected structural scope. This local check does not authenticate
 the cluster or validate its certificates.
@@ -258,6 +263,9 @@ handles a staging discard interrupted after its quarantine rename. If both
 the pending and quarantine files are present, discard reports incomplete after
 removing the quarantine; repeat it to discard the remaining pending file.
 Digest agreement does not establish image contents or provenance.
+Target: for test roots, import places pinned artifacts in the shared test
+store and the root references them by identity instead of holding a copy;
+production keeps its own copies.
 `prodbox --config PATH control inspect-node-archive` reads a retained,
 uncompressed OCI layout, including Docker schema-2 manifests, and checks the configured image digest, selected
 Linux platform, and the digest and size of its referenced config and layers.

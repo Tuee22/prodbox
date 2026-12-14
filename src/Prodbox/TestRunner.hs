@@ -217,6 +217,7 @@ import Prodbox.Test.CascadeQualification
   , qualificationCyclePurpose
   )
 import Prodbox.Test.CounterexampleValidation (runCreateInterruptedValidation)
+import Prodbox.Test.FreshTestRoot (FreshTestRoot (..), phase06Root, runFreshTestScenario)
 import Prodbox.Test.LifecycleCleanupClient
   ( HarnessBodyScope
   , HarnessCredentialDisposition (..)
@@ -396,6 +397,8 @@ data NamedLocalSuite
   | NamedCli
   | NamedEvidence
   | NamedPhaseOne
+  | NamedPhaseTwo
+  | NamedPhaseTwoBroker
   | NamedPhaseFour
   | NamedPhaseFive
   | NamedPhaseSix
@@ -410,6 +413,8 @@ namedLocalSuites =
   , ("cli", NamedCli)
   , ("evidence", NamedEvidence)
   , ("phase-01", NamedPhaseOne)
+  , ("phase-02", NamedPhaseTwo)
+  , ("phase-02-broker", NamedPhaseTwoBroker)
   , ("phase-04", NamedPhaseFour)
   , ("phase-04-reply-loss", NamedPhaseFour)
   , ("phase-04-recovery", NamedPhaseFour)
@@ -522,9 +527,47 @@ runTests repoRoot command =
           Just NamedEvidence -> runNamedEvidenceTests repoRoot command
           Just NamedMutations -> runSelectedMutationCatalog command
           Just NamedPhaseOne -> either failWith (const (runFreshPhase01Scenario repoRoot)) (validatePhaseOneOptions command)
-          Just NamedPhaseFour -> failWith "The Phase 4 scenario requires --config for a fresh test identity."
-          Just NamedPhaseFive -> failWith "The Phase 5 scenario requires --config for a fresh test identity."
-          Just NamedPhaseSix -> failWith "The Phase 6 scenario requires --config for a fresh test identity."
+          Just NamedPhaseTwo ->
+            either
+              failWith
+              ( const
+                  (runFreshTestScenario (FreshTestRoot suiteName False False) repoRoot runSelectedPhaseTwoScenario)
+              )
+              (validateHomeScenarioOptions "Phase 2" command)
+          Just NamedPhaseTwoBroker ->
+            either
+              failWith
+              ( const
+                  ( runFreshTestScenario
+                      (FreshTestRoot suiteName False False)
+                      repoRoot
+                      runSelectedPhaseTwoBrokerScenario
+                  )
+              )
+              (validateHomeScenarioOptions "Phase 2 broker" command)
+          Just NamedPhaseFour ->
+            either
+              failWith
+              ( const
+                  ( runFreshTestScenario
+                      (FreshTestRoot suiteName False False)
+                      repoRoot
+                      (`runSelectedPhaseFourScenario` command)
+                  )
+              )
+              (validateHomeScenarioOptions "Phase 4" command)
+          Just NamedPhaseFive ->
+            either
+              failWith
+              ( const
+                  ( runFreshTestScenario
+                      (FreshTestRoot suiteName False False)
+                      repoRoot
+                      (`runSelectedPhaseFiveScenario` command)
+                  )
+              )
+              (validateHomeScenarioOptions "Phase 5" command)
+          Just NamedPhaseSix -> runFreshTestScenario phase06Root repoRoot runPhase06Scenario
           Just NamedCreateInterrupted ->
             either
               failWith

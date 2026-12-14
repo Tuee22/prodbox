@@ -8,13 +8,13 @@
 > **Purpose**: Actual Vault/MinIO/Broker services boot and recover from retained artifacts; test-only MinIO self-unseal and protected production unlock behave distinctly and preserve the same Vault identity.
 
 **Phase**: 2
-**State**: Complete
+**State**: Active
 **Prerequisites**: Phase 1 complete. No registry service, AWS, public DNS, SES, application platform or later Authority implementation is needed for this bootstrap-owned scope.
-**Acceptance**: A02-01, A02-02, A02-03, A02-04, A02-05, A02-06 in [acceptance_cases.md](acceptance_cases.md).
-**Critical mutations**: M03 in [mutation_cases.md](mutation_cases.md).
+**Acceptance**: A02-01, A02-02, A02-03, A02-04, A02-05, A02-06, A02-07 in [acceptance_cases.md](acceptance_cases.md).
+**Critical mutations**: M03, M17 in [mutation_cases.md](mutation_cases.md).
 **Owned removals**: L06, L07 in [legacy_tracking_for_deletion.md](legacy_tracking_for_deletion.md).
 **Inherited removals**: B026, B041, B053, B054 in [legacy_tracking_for_deletion.md](legacy_tracking_for_deletion.md).
-**Evidence**: [Current validation record](evidence/phase_02_closure_2026_11_25.md) and [historical baseline](evidence/phase_02_validation.md). L06, L07, B026, B041, B053 and B054 are closed for the new bootstrap path, with original-install residuals under L18.
+**Evidence**: [Current validation record](evidence/phase_02_closure_2026_11_25.md) and [historical baseline](evidence/phase_02_validation.md). L06, L07, B026, B041, B053 and B054 are closed for the new bootstrap path, with original-install residuals under L18. Reopened on 2026-12-14 for runtime-build retention and a rerun under the Phase 1 storage lifecycle; local test artifacts are not retained, and the dated entries are the record.
 
 [Resume from the numerical queue](README.md#resume-here). Follow [development_plan_standards.md](development_plan_standards.md); this file owns its tasks and closure, not another queue.
 
@@ -1120,6 +1120,28 @@ does not establish that the scenario ran.
 - [x] **P02-T05** — Exercise actual policy traffic and actual concurrent secret workers within Phase 1’s capacity reservation. Observe workload settlement or durable recoverable ownership on every failure/cancellation. The real replay proved policy traffic, both bounded workers and repeat service admission. The dedicated interruption canary observed refusal before another effect, exact cleanup and retention of the original attempt through same-root recreation.
 - [x] **P02-T06** — Run secret round-trips, real seal/unseal, wrong input/missing custody/outage cases, kind recreation, direct status and M03. Explicit audited Authority-mediated rotation/PKI/reset features belong to Phase 3 and are not a bootstrap closure dependency.
 
+**2026-12-14 — Reopened for runtime-build retention and a lifecycle rerun.**
+[Phase 1](phase_01_cli_contexts_kind_and_evidence.md) reopened on 2026-12-14 to
+own the bounded test storage lifecycle, so this phase's completion claim now
+waits on Phase 1 and on two items of its own.
+
+First, the Bootstrap Broker's runtime image builds are a resource family that
+this phase introduced on the host's container daemon, and nothing bounded them.
+Each binary left a build of about 289 MB of unique bytes; on 2026-12-12 twenty
+were removed by hand, and on 2026-12-14 five more. The digest-only base that
+these builds and the removal container start from had no local tag, so a
+dangling-image prune could delete it, as one once deleted the pinned kind node
+image.
+
+Second, this phase's suites (`phase-02`, `phase-02-broker`) ran from roots that
+were never retired. They now run through `test run` with Phase 1's admission and
+automatic retirement. The 2026-12-12 Docker kill-timeout failure of `phase-02`
+case 5, a node that outlived Docker's kill window, is covered by the Phase 1
+node-removal retry and is revalidated by this rerun.
+
+- [ ] **P02-T07** — Bound runtime builds. Keep only the current binary's runtime build, the newest other build and builds younger than 6 hours; the reclaimer removes older builds by exact image ID. Give the digest-only base a local keep-tag and read it back before any removal (`src/Prodbox/Control/BrokerDeploy.hs`; a pinned-base module, proposed). Put the binary in the last image layer so the earlier layers are shared between builds.
+- [ ] **P02-T08** — Revalidate under the Phase 1 lifecycle. Run `test run phase-02` and `test run phase-02-broker` through admission before creation and automatic retirement. Run A02-07 and the A02 cases those suites cover, kill M17 and the affected M03 variants, and pass the canonical gate.
+
 ## Real acceptance and independent observation
 
 After implementing the active slice, run the built operator against explicit owned configs through `prodbox test run phase-02`. This target scenario includes prior accepted cases and the new cases listed below; the runner is delivered in Phase 1. Invoke actual public handlers rather than a second harness-only bring-up/cleanup implementation.
@@ -1132,12 +1154,15 @@ The linked catalog defines the exact real workflow and observer for each case:
 - [x] **A02-04** — execute and record the cataloged case, its independent observation, adverse control and exact cleanup result.
 - [x] **A02-05** — execute and record the cataloged case, its independent observation, adverse control and exact cleanup result.
 - [x] **A02-06** — Real case 7 in run `fda9580c961d88c09f4d93a5fa4debb1` independently confirmed same-size corruption refusal, legacy backup retention, successful rollback and the same Vault identity. Both kind operations retired through the supported command.
+- [ ] **A02-07** — runtime-build retention by exact image ID, keep-tag protection of the digest base, and both Phase 2 suites admitted before creation and retired after passing.
+
+A02-01 to A02-06 keep their 2026-11-25 results; P02-T08 reruns the cases the Phase 2 suites cover under the 2026-12-14 lifecycle before this phase closes again.
 
 A result is incomplete if its independent read-back, scope/source binding, worker settlement, or required cleanup is unavailable. Fixture-only provider behavior, source scans, manifest rendering, process exit and old receipts cannot close a real-system claim. Actual input prerequisites are declared above; no acceptance result depends on an unimplemented larger phase.
 
 ## Critical source mutations
 
-Run M03 for this phase’s implemented source and applicable delivered adapters, plus affected earlier critical cases. A passing unmodified baseline is required. The actual mutated implementation must compile and trigger its designated unchanged assertion; compilation errors are Invalid, unrelated failures/timeouts are Inconclusive, and a surviving non-equivalent critical fault blocks closure. Record reviewed equivalence exclusions rather than silent skips.
+Run M03 and M17 for this phase’s implemented source and applicable delivered adapters, plus affected earlier critical cases. A passing unmodified baseline is required. The actual mutated implementation must compile and trigger its designated unchanged assertion; compilation errors are Invalid, unrelated failures/timeouts are Inconclusive, and a surviving non-equivalent critical fault blocks closure. Record reviewed equivalence exclusions rather than silent skips.
 
 Dangerous mutants execute offline in an isolated non-secret snapshot. They receive no production roots, real AWS credentials, elevated fixture input, current kubeconfig, unrestricted runtime socket or publication capability. Unmodified outer isolation/cleanup verifies any reviewed disposable local fixture. Real AWS/public-edge evidence uses separately identified unmodified code.
 
@@ -1145,7 +1170,9 @@ Dangerous mutants execute offline in an isolated non-secret snapshot. They recei
 
 Real management namespaces/PVs, test unlock object/access material and short-lived workers. Never persist AWS elevated input here. Exact test cleanup retires run-owned unlock material and workers after their dependencies settle; production retained volumes are not erased.
 
-Keep a bounded primary result and cleanup result separately. Preserve the run/operation ID and necessary credentials/custody on incomplete cleanup. Do not delete the test root to hide residue and do not repair resources by hand to qualify a run.
+Host storage families introduced here: the Bootstrap Broker's runtime image builds on the host's container daemon and the digest-only base they start from, and the per-run Vault and runtime archives inside test roots. Runtime builds keep the current, the newest other and recent builds; the archives leave with their root under the Phase 1 lifecycle ([storage contract](../documents/engineering/storage.md#host-disk-budget-and-retention)).
+
+Keep a bounded primary result and cleanup result separately. On incomplete cleanup the root stays held with its credentials and custody until prodbox settles it; summarize the failure here, and do not repair resources by hand to qualify a run.
 
 ## Documentation and removal obligations
 
@@ -1159,12 +1186,13 @@ Update implemented correspondence and generated references as the active slice c
 
 ## Completion record
 
-- [x] All implementation tasks and owned acceptance cases passed in two current clean cycles.
-- [x] Source/binary/image/config identity, independent observations, budgets and evidence availability are recorded without secret values.
-- [x] Required source mutations were killed by their intended unchanged assertions. The inconclusive baseline failure is retained with its original outcome.
-- [x] Exact resource, credential and worker cleanup and retained-state obligations are terminal for the declared scope.
-- [x] Owned legacy removals and documentation/generated-reference updates are complete.
-- [x] Canonical gate and cumulative gated regressions pass on the current operator. The supported qualification supplies its own cleanup evidence.
+- [ ] All implementation tasks and owned acceptance cases passed, including the 2026-12-14 tasks and the reruns under the Phase 1 lifecycle.
+- [ ] Source/binary/image/config identity, independent observations, budgets and the high-level validation summary are recorded without secret values.
+- [ ] Required source mutations were killed by their intended unchanged assertions; no invalid/inconclusive substitute is counted.
+- [ ] Exact resource, credential and worker cleanup and retained-state obligations are terminal for the declared scope.
+- [ ] Owned legacy removals and documentation/generated-reference updates are complete.
+- [ ] Canonical gate and cumulative gated regressions pass on the current operator. The supported qualification supplies its own cleanup evidence.
+- [ ] Host storage holds: runtime builds stay within their bound, both Phase 2 suites leave no root after passing, and failed roots stay within their window.
 
 Closure requires advertised bootstrap cases against actual services, retained Vault data through kind recreation, and observed policy and capacity evidence without a future cloud/Authority substitute.
 

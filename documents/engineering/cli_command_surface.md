@@ -28,7 +28,7 @@ prodbox [--config PATH] [--json] <command>
   operations list|show|resume|cancel
   config setup|generate|show|validate|schema
   users invite|list|revoke
-  test init|list|run|status|cleanup
+  test init|list|run|status|storage|cleanup
   dev check|lint|docs|tla-check
   admin ...
   commands [--tree|--json|--include-internal]
@@ -43,12 +43,14 @@ prodbox [--config PATH] [--json] <command>
 | `reconcile` | Ensure configured targets or explicit `local`/`aws`, acquiring only required capabilities and resuming incomplete work |
 | `delete --yes` | Delete all selected-deployment-owned AWS, retire obsolete cloud state/credentials, retain kind, trust/journal, local services/data |
 | `control reconcile` | Create/repair kind and minimal management without implicitly provisioning cloud applications |
-| `control delete --yes` | Require exact clean/NeverAdmitted cloud obligations, remove kind, retain host data and completion identity |
+| `control delete --yes` | Require exact clean/NeverAdmitted cloud obligations, remove kind, retain host data and completion identity; test roots then retire through `test cleanup RUN_ID` |
 | `services list/status/logs` | Explicit target/component diagnostics; distinguish control and application instances |
 | `operations resume ID` | Resume the same scoped operation through the same engine; no scope/permission escalation |
 | `operations cancel ID` | Request cancellation, settle effects and eligible cleanup, preserve unresolved ownership; cancellation itself is not completion |
 | `test run NAME` | One scenario registry/runner for unit, CLI, integration, mutation, fault and aggregate cases |
-| `test cleanup RUN_ID` | Delete exact test-owned cloud resources, then retire disposable control/run state only after absence proof |
+| `test cleanup RUN_ID` | Delete exact test-owned cloud resources, then retire disposable control/run state only after absence proof; remove the run root, including data its workloads wrote. `test run` calls it automatically for a passing run; a failed run's settled root is retired after its bounded window; a held root only after prodbox settles it |
+| `test storage` | Read-only inventory of every host storage class, with each class's bytes, reclaimable bytes and blockers, reservations and filesystem headroom; registered with each root's size and cleanup registration, the rest still target |
+| `test reclaim [--needed BYTES]` | Target. Run the storage contract's reclamation order until the needed bytes are free, removing only reclaimable prodbox data by exact identity; never a held or live root. `test run` runs it before admission would refuse |
 
 Cloud delete never accepts `--cascade` and never uninstalls its engine. It includes formerly long-lived SES, production EBS, backing buckets and generated IAM. An explicit future reconcile may recreate a deleted deployment from retained specification. [Exact scope](lifecycle.md#deletion-order-and-completion)
 

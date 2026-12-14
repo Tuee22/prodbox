@@ -54,11 +54,11 @@ Keep diagrams small and consistent with their owning contract. Mermaid diagrams 
 
 ## Evidence and history
 
-A current claim must resolve to an actual test, source/build identity, observation and retained evidence. A test count, a successful command exit, or a constructed witness alone does not prove external behavior. Link to the phase's acceptance and mutation evidence rather than embedding copies in engineering prose.
+A current claim must resolve to an actual test, source/build identity, observation and its recorded validation summary. A test count, a successful command exit, or a constructed witness alone does not prove external behavior. Link to the phase's acceptance and mutation evidence rather than embedding copies in engineering prose.
 
 Record source, binary/image and non-secret configuration identities as appropriate. Exclude `test-secrets.dhall`, data roots, generated secrets and plaintext secret hashes. Bind secret-dependent work through opaque receipt/generation identifiers rather than revealing values.
 
-Historical evidence keeps its original source and runtime scope. It is regression input, not automatic qualification of a replacement. Needed non-versioned artifacts have an availability manifest and a retention/removal owner. Never delete evidence merely because an old scratch path looks obsolete.
+Historical evidence keeps its original source and runtime scope. It is regression input, not automatic qualification of a replacement. The owning phase file's high-level validation summary is the durable record; non-versioned local artifacts are transient and may be deleted once summarized ([storage](engineering/storage.md#host-disk-budget-and-retention)). A deleted artifact never changes or hides a recorded verdict.
 
 [History navigation](history/README.md) points to superseded material and preserved adoption inputs. Historical material is excluded from active doctrine/status ownership. Do not reactivate old requirements by quoting them without a new accepted decision.
 

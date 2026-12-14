@@ -32,7 +32,13 @@ import Foreign.C.Error (eAGAIN, eWOULDBLOCK, getErrno)
 import Foreign.C.Types (CInt (..))
 import Prodbox.Control.ServiceSupport (runWithEnvironment)
 import Prodbox.PublicImagePins (isImageDigest)
-import System.Directory (createDirectoryIfMissing, doesFileExist, renameFile)
+import System.Directory
+  ( createDirectoryIfMissing
+  , doesFileExist
+  , listDirectory
+  , removeDirectoryRecursive
+  , renameFile
+  )
 import System.FilePath ((<.>), (</>))
 import System.IO.Temp (withTempDirectory)
 import System.Posix.Files (fileMode, fileOwner, getFdStatus, isRegularFile, linkCount)
@@ -118,7 +124,7 @@ ensurePinnedImageWith
 ensurePinnedImageWith docker root (source, digest) = case pinnedImageReference source digest of
   Left failure -> pure (Left failure)
   Right reference -> do
-    withImageArchiveLease root (archive <.> "lock") (acquire reference)
+    withImageArchiveLease root (archive <.> "lock") (removeStaleStages >> acquire reference)
  where
   archive = platformImageArchivePath root digest
   checksumFile = archive <.> "sha256"
@@ -196,8 +202,18 @@ ensurePinnedImageWith docker root (source, digest) = case pinnedImageReference s
       Right (_, _, err) -> pure (Left ("pull by digest failed for " ++ reference ++ ": " ++ take 200 err))
       Left failure -> pure (Left ("pull by digest failed for " ++ reference ++ ": " ++ failure))
 
+  stagePrefix = ".publish-image-" ++ drop 7 digest ++ "-"
+
+  -- This image's lease is held, so any stage carrying its name was left by a
+  -- writer that was killed. It was never published or referenced.
+  removeStaleStages = do
+    names <- listDirectory root
+    mapM_
+      (removeDirectoryRecursive . (root </>))
+      (filter (stagePrefix `isPrefixOf`) names)
+
   retain observation identifier =
-    withTempDirectory root ".publish-image-" $ \stage -> do
+    withTempDirectory root stagePrefix $ \stage -> do
       let stagedArchive = stage </> "archive"
           stagedId = stage </> "id"
           stagedChecksum = stage </> "sha256"

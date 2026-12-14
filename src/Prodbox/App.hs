@@ -73,6 +73,7 @@ import Prodbox.CLI.Vault
   , runVaultMaintenanceSelected
   , runVaultPkiSelected
   )
+import Prodbox.Capacity.NativeHostProbe (observeNativeFilesystemBefore)
 import Prodbox.Config.BootstrapProjection
   ( BootstrapProjection
   , bootstrapKindPlan
@@ -132,6 +133,10 @@ import Prodbox.Control.AwsCredentialFlow
 import Prodbox.Control.Backup (backupServices, renderBackupOutcome, restoreServices)
 import Prodbox.Control.BrokerClientCommand (brokerVaultStatus)
 import Prodbox.Control.Delete (DeleteStep (..), deleteNewTestIdentity, recoverProbeForDelete)
+import Prodbox.Control.DiskReservationLedger
+  ( observeDiskReservations
+  , renderDiskReservations
+  )
 import Prodbox.Control.DockerConnectedInfo
   ( DockerConnectedInfoFailure
   , DockerConnectedInfoResult (..)
@@ -302,6 +307,11 @@ import Prodbox.Control.Status
   )
 import Prodbox.Control.TargetAgentDeploy (deployTargetAgent)
 import Prodbox.Control.TestRunCleanup (resumeTestRunCleanup, retireSettledTestRun)
+import Prodbox.Control.TestStorageInventory
+  ( inventoryTestStorage
+  , renderHeadroom
+  , renderTestStorage
+  )
 import Prodbox.Control.Unlock (renderUnlockOutcome, unlockVault)
 import Prodbox.ControlPlane.AdmissionJournalMirror (JournalInitialization (..))
 import Prodbox.Error (fatalError)
@@ -349,7 +359,7 @@ import Prodbox.TestRunner
   , runSelectedPhaseTwoScenario
   , validatePhaseOneOptions
   )
-import System.Directory (doesFileExist)
+import System.Directory (doesFileExist, makeAbsolute)
 import System.Environment (getArgs, getExecutablePath, getProgName, withArgs)
 import System.Exit (ExitCode (ExitFailure), exitSuccess, exitWith)
 import System.FilePath ((</>))
@@ -491,7 +501,7 @@ runSelectedCommand selected request = case request of
   RunControlArtifactDiscard role -> runControlArtifactDiscard selected role
   RunControlInspectNodeArchive -> runControlInspectNodeArchive selected
   RunControlInspectImageAttempt operation -> runControlInspectImageAttempt selected operation
-  RunTestCleanup runId -> runSelectedTestRunCleanup selected runId
+  RunTestCleanup runId -> runConfiguredTestRunCleanup selected runId
   RunNative (NativeConfig (ConfigSetup options registryPort)) ->
     runSelectedBootstrapSetup selected options registryPort >>= exitWith
   RunNative (NativeConfig (ConfigSetupFreshTest options registryPort)) ->
@@ -540,6 +550,19 @@ runCommandRequest request =
     RunTestList -> writeOutput renderNamedLocalTestList
     RunTestStatus runId -> runSelectedMutationStatus runId >>= exitWith
     RunTestCleanup runId -> runTestRunCleanup runId
+    RunTestStorage -> do
+      listed <- inventoryTestStorage ".test-data"
+      testData <- makeAbsolute ".test-data"
+      start <- getMonotonicTimeNSec
+      headroom <- observeNativeFilesystemBefore (start + 3000000000) testData
+      reservations <- observeDiskReservations (testData </> ".disk-reservations")
+      either
+        failWith
+        ( writeOutput
+            . (++ (renderHeadroom (either (Left . show) Right headroom) ++ renderDiskReservations reservations))
+            . renderTestStorage
+        )
+        listed
     RunControlStatus -> resolveTier0ConfigPath "." >>= runControlStatus
     RunControlLifecycleStatus -> resolveTier0ConfigPath "." >>= runControlLifecycleStatus
     RunLifecycleStatus -> resolveTier0ConfigPath "." >>= runLifecycleStatus
@@ -1301,6 +1324,19 @@ runTestRunCleanup runId = do
             runSelectedTestRunCleanup
               (project </> ".test-data" </> runId </> "config" </> "prodbox.dhall")
               runId
+
+-- | An interrupted retirement may already have moved the selected config with
+-- its root, so finish a quarantined run before reading it.
+runConfiguredTestRunCleanup :: FilePath -> String -> IO ()
+runConfiguredTestRunCleanup selected runId = do
+  found <- findRepoRoot
+  recovered <- case found of
+    Left reason -> pure (Left reason)
+    Right project -> resumeTestRunCleanup project runId
+  case recovered of
+    Left reason -> failWith ("Test cleanup refused: " ++ reason)
+    Right True -> writeOutputLine "The test root is absent and its cleanup receipts are retained."
+    Right False -> runSelectedTestRunCleanup selected runId
 
 runSelectedTestRunCleanup :: FilePath -> String -> IO ()
 runSelectedTestRunCleanup selected runId = withLifecycleScope selected $ \projection -> do

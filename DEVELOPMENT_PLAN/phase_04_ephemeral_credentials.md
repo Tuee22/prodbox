@@ -8,13 +8,13 @@
 > **Purpose**: The operator prompt and test simulator use the same real Provisioner workflow to create, use and retire least-privilege prodbox credentials without persisting elevated input.
 
 **Phase**: 4
-**State**: Complete
+**State**: Active
 **Prerequisites**: Phase 3 complete; declared real test AWS account, allowed region, explicit spend/time budgets and owner-safe test-secrets.dhall fixture. These are external inputs, not later product deliverables.
-**Acceptance**: A04-01, A04-02, A04-03, A04-04, A04-05 in [acceptance_cases.md](acceptance_cases.md).
-**Critical mutations**: M06 in [mutation_cases.md](mutation_cases.md).
+**Acceptance**: A04-01, A04-02, A04-03, A04-04, A04-05, A04-06 in [acceptance_cases.md](acceptance_cases.md).
+**Critical mutations**: M06, M19 in [mutation_cases.md](mutation_cases.md).
 **Owned removals**: L10 in [legacy_tracking_for_deletion.md](legacy_tracking_for_deletion.md).
 **Inherited removals**: B016, B037, B078 in [legacy_tracking_for_deletion.md](legacy_tracking_for_deletion.md).
-**Evidence**: [Current validation record](evidence/phase_04_closure_2026_12_06.md). All five real acceptance cases, all four M06 variants, the affected Authority-fence mutation and the canonical gate passed. The dated records below preserve the exact cleanup, older scopes' recovery dispositions and earlier failures.
+**Evidence**: [Current validation record](evidence/phase_04_closure_2026_12_06.md). All five real acceptance cases, all four M06 variants, the affected Authority-fence mutation and the canonical gate passed. The dated records below preserve the exact cleanup, older scopes' recovery dispositions and earlier failures. Reopened on 2026-12-14 for a recoverable test unlock, held AWS test roots and a rerun under the Phase 1 storage lifecycle; local test artifacts are not retained, and the dated entries are the record.
 
 [Resume from the numerical queue](README.md#resume-here). Follow [development_plan_standards.md](development_plan_standards.md); this file owns its tasks and closure, not another queue.
 
@@ -33,6 +33,8 @@ Only capabilities delivered through this phase may be active in its public comma
 - [x] **P04-T05** — The 13:56Z real acceptance run reacquired elevated input after the worker exited and the Provisioner permit expired. It resumed the same Authority operation after both interruption and reply loss, with exactly one Vault generation and version, and retired every dependant before the credential.
 - [x] **P04-T06** — Real IAM/STS/Vault allow, deny, use, retirement, interruption, malformed fixture, redaction, token and workload observations are recorded under A04-01 through A04-05. The final offline run qualified all four M06 variants and independently verified exact campaign cleanup.
 - [x] **P04-T07** — The Authority owns the backup binding, settles the exact writer and retires the scoped backing objects before the backup IAM and Vault generation. Both 2026-12-06 deletion runs retained the terminal Authority result and subsequently confirmed test control removal. Their buckets were already owned externally.
+- [ ] **P04-T08** — Make the test unlock recoverable and hold AWS-bearing roots. Derive each test run's Broker unlock input from the fixture's Vault operator password and the run ID with HMAC-SHA-256, in the runners and `src/Prodbox/Vault/Host.hs`. Never print or write it, so an unsettled root stays settleable for its whole life. Extend the Phase 1 prover: only a confirmed AWS retirement is Clean, and admitted-settled, admitted-pending and recovery-required roots stay held. Add the supported settlement path for a held root, within the live-campaign limits: revive it with `control reconcile`, `control services`, `control broker-unseal` and `control authority-deploy`, then run `admin aws credentials reconcile` or `delete --yes`.
+- [ ] **P04-T09** — Settle and revalidate. Attempt settlement once for each held root that has a preserved unlock input, and retire each one that reads back AWS retirement. Record each of the others with one disposition under L28. Run `test run aws-iam` and `test run phase-04-recovery` through the Phase 1 lifecycle, run A04-06, kill M19 and the affected M06 variants, and pass the canonical gate.
 
 ## Implementation notes
 
@@ -139,6 +141,43 @@ phase stays `Blocked` for its real work: the checkout has no operator-owned
   P04-T01 to P04-T05 work is the permit-driven flow end to end, and its first
   step is gated on the external inputs.
 
+**2026-12-14 — Reopened: held AWS test roots and a recoverable test unlock.**
+[Phase 1](phase_01_cli_contexts_kind_and_evidence.md) reopened on 2026-12-14 to own the bounded test storage lifecycle. This phase
+introduced the obligations that make a test root unsafe to delete, and two of
+its gaps blocked storage.
+
+First, each run's Broker unlock password was generated per run and only piped
+(`src/Prodbox/Test/Phase04Runner.hs`, `src/Prodbox/Test/Phase05Runner.hs`).
+Once the scope stopped, no supported path could unseal it, so a root left with
+unsettled AWS obligations became permanently unsettleable. That breaks the
+[standard](development_plan_standards.md#resource-and-credential-lifecycle) that
+credentials and recovery capability outlive their dependants.
+
+Second, nothing classified AWS-bearing roots for reclamation. The reclaimer
+could neither release settled roots nor be trusted to keep unsettled ones.
+
+On 2026-12-14 the one-off cleanup retired the 19 roots whose mirrors confirm
+AWS retirement. It kept 19 held roots (30,705,781,401 bytes) and their 11
+networks:
+- sixteen whose mirrors read provider-credential settled without confirmed AWS
+  retirement: `run-057ff8d0…`, `run-2ae78b8f…`, `run-35b990d7…`,
+  `run-3fd782a8…`, `run-51c7b7af…`, `run-6b755d1d…`, `run-7072bad4…`,
+  `run-76650bad…`, `run-982f05d2…`, `run-a7002616…`, `run-b6a6e2e1…`,
+  `run-c3750d75…`, `run-ccaf12a3…`, `run-eb836f61…`, `run-fc5e82e9…` and
+  `run-fcfa5ddd…`;
+- two with an unresolved provider-credential operation: `run-10c129eb…` and
+  `run-ff8b20a5…`;
+- one whose journal directory was bound but never initialized, so it is
+  recovery-required: `run-7a5ca27c…`.
+
+Only four of them have a preserved test unlock input, under
+`.build/phase4-live-tooling-20261202/`: `run-76650bad…`, `run-2ae78b8f…`,
+`run-eb836f61…` and `run-7072bad4…`. No supported path can unseal the others.
+Each that P04-T09 cannot settle moves to L28, whose remover is Phase 8's exact
+ordinary delete and decommission. This phase's closure covers the obligations
+of its current runs, not those pre-fix roots.
+
+
 ## Real acceptance and independent observation
 
 The built operator ran `test run phase-04` and its `aws-iam` entrypoint against explicit owned configs. `test run phase-04-recovery` ran the same public handlers with additional interruption, expired-permit continuation and lost-reply cases.
@@ -150,12 +189,15 @@ The linked catalog defines the exact real workflow and observer for each case:
 - [x] **A04-03** — The 13:56Z fresh public recovery run interrupted the real Provider after IAM creation and withheld its reply after Vault delivery. Independent reads and the public retry showed the same Authority operation and Vault identity, then exact cleanup.
 - [x] **A04-04** — The protected prompt, wrong region, unsafe mode, symlink, wrong owner and missing-input cases are recorded. The live redaction probes found no elevated input in worker argv/environment or retained outputs. The 10:18Z controller expiry, 13:37Z exact IAM retirement and 13:49Z Provisioner accessor read-back establish the real token observations.
 - [x] **A04-05** — The 13:56Z run independently observed credential and Target workers under the actual management stack, with the funded bounds and exact post-cancellation recovery and retirement. The older cgroup OOM transcript separately records a limit-driven death with a recoverable owner.
+- [ ] **A04-06** — held AWS test roots never reclaimed; a held root revived with its derived unlock input, settled through prodbox with AWS retirement read back, then retired; an admitted-settled root without confirmed retirement stays held.
+
+A04-01 to A04-05 keep their 2026-12-06 results; P04-T09 reruns the Phase 4 suites under the 2026-12-14 lifecycle before this phase closes again.
 
 A result is incomplete if its independent read-back, scope/source binding, worker settlement, or required cleanup is unavailable. Fixture-only provider behavior, source scans, manifest rendering, process exit and old receipts cannot close a real-system claim. Actual input prerequisites are declared above; no acceptance result depends on an unimplemented larger phase.
 
 ## Critical source mutations
 
-Run M06 for this phase’s implemented source and applicable delivered adapters, plus affected earlier critical cases. A passing unmodified baseline is required. The actual mutated implementation must compile and trigger its designated unchanged assertion; compilation errors are Invalid, unrelated failures/timeouts are Inconclusive, and a surviving non-equivalent critical fault blocks closure. Record reviewed equivalence exclusions rather than silent skips.
+Run M06 and M19 for this phase’s implemented source and applicable delivered adapters, plus affected earlier critical cases. A passing unmodified baseline is required. The actual mutated implementation must compile and trigger its designated unchanged assertion; compilation errors are Invalid, unrelated failures/timeouts are Inconclusive, and a surviving non-equivalent critical fault blocks closure. Record reviewed equivalence exclusions rather than silent skips.
 
 Dangerous mutants execute offline in an isolated non-secret snapshot. They receive no production roots, real AWS credentials, elevated fixture input, current kubeconfig, unrestricted runtime socket or publication capability. Unmodified outer isolation/cleanup verifies any reviewed disposable local fixture. Real AWS/public-edge evidence uses separately identified unmodified code.
 
@@ -163,7 +205,9 @@ Dangerous mutants execute offline in an isolated non-secret snapshot. They recei
 
 Real generated IAM identities/keys/roles/policies, short operation sessions, Vault generations, worker workloads and the Authority's first real S3 backup. Record and observe resource-before-IAM-before-Vault retirement. A shared externally owned bucket requires declared ownership before use and an independent inventory of the deployment's exact prefix. Phase 4 must also retire any bucket it creates and owns. Preserve the operator-owned bootstrap principal/credential and external account; incomplete cleanup remains resumable.
 
-Keep a bounded primary result and cleanup result separately. Preserve the run/operation ID and necessary credentials/custody on incomplete cleanup. Do not delete the test root to hide residue and do not repair resources by hand to qualify a run.
+Host storage: a test root that carries this phase's AWS obligations is held, with its credentials, journal, custody, network and node volume, until prodbox reads back its AWS retirement. Its unlock input stays recoverable for the root's whole life ([storage contract](../documents/engineering/storage.md#host-disk-budget-and-retention)).
+
+Keep a bounded primary result and cleanup result separately. On incomplete cleanup the root stays held with its credentials and custody until prodbox settles it; summarize the failure here, and do not repair resources by hand to qualify a run.
 
 ## Documentation and removal obligations
 
@@ -177,12 +221,13 @@ Update implemented correspondence and generated references as the active slice c
 
 ## Completion record
 
-- [x] All implementation tasks and owned acceptance cases passed.
-- [x] The validation record binds source, binary, image and non-secret config identities, independent observations, budgets and evidence availability.
-- [x] M06a through M06d and the affected M01 Authority-fence case each compiled and failed on its designated assertion. Their exact workers, disks and case directories are independently confirmed absent.
-- [x] Exact resource, credential and worker cleanup is independently terminal for the qualified real scopes. The three older failed local-delete cases retain their original refusals, with separate exact hand-action evidence for the local residue and retained data.
-- [x] L10, B016, B037 and B078 are removed. The scoped credential, backup writer, Authority runtime and workload-envelope references pass `dev docs check`.
-- [x] The 15:51Z canonical gate passed on the corrected CLI fixtures. All four gated suites and the five targeted CLI integration cases passed. The fresh supported scope supplies the local removal acceptance.
+- [ ] All implementation tasks and owned acceptance cases passed, including the 2026-12-14 tasks and the reruns under the Phase 1 lifecycle.
+- [ ] The validation record binds source, binary, image and non-secret config identities, independent observations, budgets and the high-level validation summary.
+- [ ] Required source mutations are killed by intended assertions, including M19 and the affected M06 variants; no invalid/inconclusive substitute is counted.
+- [ ] Exact resource, credential and worker cleanup is independently terminal for the qualified real scopes; each pre-fix held root is settled or recorded under L28.
+- [ ] Owned legacy removals and documentation/generated-reference updates are complete.
+- [ ] Canonical gate and cumulative relevant regressions pass; no hand action is used as qualifying evidence.
+- [ ] Host storage holds: AWS-bearing roots are never reclaimed while held, a settled root retires after its AWS retirement reads back, and every run's unlock input stays recoverable without being stored.
 
 The actual credential family completes create/use/restart/recover/delete with independent IAM and Vault absence. No elevated runtime persistence or future EKS dependency remains.
 

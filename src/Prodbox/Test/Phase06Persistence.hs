@@ -1,7 +1,8 @@
 {-# LANGUAGE OverloadedStrings #-}
 {-# LANGUAGE RankNTypes #-}
 
--- | Seed and observe the phase's three durable application stores across one
+-- | Seed and observe the phase's durable application stores and the VS Code
+-- workspace across one
 -- supported kind recreation. Cleanup uses the exact fixture identities.
 module Prodbox.Test.Phase06Persistence
   ( ApplicationKubernetes
@@ -31,6 +32,11 @@ import Prodbox.Test.Phase06Pulsar
   , writePulsarFixture
   )
 import Prodbox.Test.Phase06Volumes (observeRetainedDirectories)
+import Prodbox.Test.Phase06Workspace
+  ( retireWorkspaceMarker
+  , seedWorkspaceMarker
+  , verifyWorkspaceMarker
+  )
 import System.FilePath ((</>))
 
 type ApplicationKubernetes =
@@ -69,9 +75,10 @@ observeApplicationPersistence withKubernetes scope nonce recreate = do
               pure (Left failure, databaseCleanup >> Left "the MinIO object write has no exact receipt")
             Right version -> do
               committedMessage <- withKubernetes (\kubeconfig _ -> writePulsarFixture kubeconfig cache topic)
-              primary <- case committedMessage of
+              committedWorkspace <- withKubernetes (\_ kubectl -> seedWorkspaceMarker kubectl nonce)
+              primary <- case (,) <$> committedMessage <*> committedWorkspace of
                 Left failure -> pure (Left failure)
-                Right message -> runExceptT $ do
+                Right (message, ()) -> runExceptT $ do
                   ExceptT recreate
                   ExceptT $ withKubernetes $ \kubeconfig kubectl -> runExceptT $ do
                     after <- ExceptT (observeRetainedDirectories kubectl scope)
@@ -79,13 +86,15 @@ observeApplicationPersistence withKubernetes scope nonce recreate = do
                     ExceptT (verifyDatabaseFixture kubectl database databaseBinding)
                     ExceptT (withApplicationMinio kubeconfig cache (\config -> readMinioFixture config object version))
                     ExceptT (readPulsarFixture kubeconfig cache topic message)
+                    ExceptT (verifyWorkspaceMarker kubectl nonce)
               databaseCleanup <- withKubernetes (\_ kubectl -> retireDatabaseFixture kubectl database)
               objectCleanup <- withKubernetes $ \kubeconfig _ ->
                 withApplicationMinio kubeconfig cache (\config -> retireMinioFixture config object version)
               topicCleanup <- case committedMessage of
                 Left _ -> pure (Left "the Pulsar fixture write has no exact receipt")
                 Right _ -> withKubernetes (\kubeconfig _ -> retirePulsarFixture kubeconfig cache topic)
-              pure (primary, databaseCleanup >> objectCleanup >> topicCleanup)
+              workspaceCleanup <- withKubernetes (\_ kubectl -> retireWorkspaceMarker kubectl)
+              pure (primary, databaseCleanup >> objectCleanup >> topicCleanup >> workspaceCleanup)
     (Left failure, _, _) -> noEffect failure
     (_, Left failure, _) -> noEffect failure
     (_, _, Left failure) -> noEffect failure

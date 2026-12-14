@@ -11,6 +11,7 @@ module Prodbox.Control.KindNodeRemovalReadback
   , observeIndependentNodeRemoval
   , observeRecordedNodeAbsent
   , observeProposedNodeNameAbsent
+  , observeClusterAbsentAfterRestart
   , observeNodeRemovalPositiveControl
   , confirmRecordedRemovalReadback
   , nodeRemovalPositive
@@ -30,6 +31,7 @@ import Prodbox.Control.DockerConnectedInfo
   , DockerNodeContainerRemoveResult (DockerNodeContainerRemoveReply)
   , readDockerSessionContainerNotFound
   , readDockerSessionKindContainers
+  , readDockerSessionKindNetworksControlled
   , readDockerSessionKindNodeNameNotFound
   , withConnectedDockerInfo
   )
@@ -48,6 +50,7 @@ import Prodbox.Control.KindNodeCreateIntent
   , KindNodeRemovePass (..)
   , KindNodeRemoveResultObservation (..)
   , kindNodeCreateDaemon
+  , nodeRemovalMayRetry
   , observeKindNodeCreateResult
   , observeKindNodeRemoveAttempt
   , observeKindNodeRemoveAttemptFor
@@ -92,6 +95,30 @@ observeProposedNodeNameAbsent bootstrap intent held = do
           else pure False
   pure (observed == DockerPeerCompleted (DockerConnectedInfoCompleted True))
 
+-- | A restart recreates the daemon socket, so only the daemon ID can still
+-- match. Read-only: no node container, no node name and, with the bridge
+-- network as positive control, no cluster network on that daemon.
+observeClusterAbsentAfterRestart
+  :: BootstrapProjection -> KindNodeCreateIntent -> IO Bool -> IO Bool
+observeClusterAbsentAfterRestart bootstrap intent held = case kindNodeCreateDaemon intent of
+  DockerDaemonObserved recorded _ -> do
+    observed <-
+      withConnectedDockerInfo 15000000 (bootstrapRuntimeSocket bootstrap) $
+        \session (DockerConnectedInfo daemon (DockerPeer {})) peerStable -> do
+          before <- held
+          if before && daemon == recorded
+            then do
+              let scope = bootstrapScope bootstrap
+              byLabel <- readDockerSessionKindContainers session scope
+              byName <- readDockerSessionKindNodeNameNotFound session scope
+              networks <- readDockerSessionKindNetworksControlled session scope
+              peer <- peerStable
+              closing <- held
+              pure (byLabel == Right [] && byName && networks == Right (Just []) && peer && closing)
+            else pure False
+    pure (observed == DockerPeerCompleted (DockerConnectedInfoCompleted True))
+  _ -> pure False
+
 -- | The caller holds the exact operation lease and retirement owner. The
 -- prior positive control and one admitted successful removal bind the ID.
 -- Independently require empty scoped inventories and the exact-ID response.
@@ -106,11 +133,12 @@ observeRecordedNodeAbsent bootstrap intent identifier held = do
       then
         (== NodeRemoveAttemptMissing)
           <$> observeKindNodeRemoveAttemptFor RetryNodeRemoval bootstrap intent identifier held
-      else case initial of
-        NodeRemoveResultMissing ->
-          priorNodeRemovalRecorded
-            <$> observeKindNodeRemoveResultFor RetryNodeRemoval bootstrap intent identifier held
-        _ -> pure False
+      else
+        if nodeRemovalMayRetry initial
+          then
+            priorNodeRemovalRecorded
+              <$> observeKindNodeRemoveResultFor RetryNodeRemoval bootstrap intent identifier held
+          else pure False
   before <- held
   if not (before && control == NodeRemoveControlMatches && confirmed)
     then pure False

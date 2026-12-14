@@ -159,7 +159,8 @@ scenario selected projection = do
     (_, Left failure) -> writeOutputLine ("scenario entropy refused: " ++ failure) >> pure (ExitFailure 2)
     (Right source, Right randomBytes) -> do
       let second = 1000000000
-          budget = ScenarioBudget (started + 1200 * second) (started + 1500 * second) (1024 * 1048576) 1200000000 0
+          budget =
+            ScenarioBudget (started + 1200 * second) (started + 1500 * second) (1024 * 1048576) 1200000000 0 0
           artifacts =
             [ ("kind.tool", digest (maybe "" artifactDigest (bootstrapKindTool projection)))
             , ("node.archive", digest (maybe "" artifactDigest (bootstrapNodeArtifact projection)))

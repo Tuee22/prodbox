@@ -91,7 +91,14 @@ import ClusterDeleteEntryArm (clusterDeleteEntryArmSuite)
 import Control.Concurrent (threadDelay)
 import Control.Concurrent.Async (concurrently_)
 import Control.Concurrent.MVar (MVar, newEmptyMVar, newMVar, putMVar, takeMVar, withMVar)
-import Control.Exception (AsyncException (UserInterrupt), SomeException, finally, throwIO, try)
+import Control.Exception
+  ( AsyncException (UserInterrupt)
+  , SomeException
+  , bracket
+  , finally
+  , throwIO
+  , try
+  )
 import Control.Monad (forM_, unless, void, when)
 import ControlPlaneAdminActionAuthorityExecutionEndpoint
   ( controlPlaneAdminActionAuthorityExecutionEndpointSuite
@@ -983,6 +990,18 @@ import Prodbox.Config.Tier0
 import Prodbox.Config.Tier0 qualified as Tier0
 import Prodbox.ContainerImage qualified as ContainerImage
 import Prodbox.Control.AwsCredentialFlow qualified as CredentialFlow
+import Prodbox.Control.DiskReservationLedger
+  ( ObservedReservation (..)
+  , observeDiskReservations
+  , renderDiskReservations
+  , withRunDiskReservation
+  )
+import Prodbox.Control.DockerConnectedInfo (DockerNodeContainerRemoveResult (..))
+import Prodbox.Control.KindControllerReceipt
+  ( earlierBootDomain
+  , hostManagerDomain
+  )
+import Prodbox.Control.KindIntent (KindIntentObservation (..))
 import Prodbox.Control.KindKubeconfigYaml
   ( decodeBoundedYamlDocuments
   , matchesPinnedKindKubeadmConfig
@@ -991,6 +1010,10 @@ import Prodbox.Control.KindNodeBootstrap
   ( BootstrapRequest (..)
   , BootstrapStep (..)
   , classifyBootstrapRequest
+  )
+import Prodbox.Control.KindNodeCreateIntent
+  ( KindNodeRemoveResultObservation (..)
+  , nodeRemovalMayRetry
   )
 import Prodbox.Control.ManagementPolicy (managementPolicyDigest, managementPolicyManifest)
 import Prodbox.Control.NetworkEnforcement (EnforcementObservation (..), enforcementProven)
@@ -1007,12 +1030,23 @@ import Prodbox.Control.Reconcile (kindUlaSubnet)
 import Prodbox.Control.RuntimeImagePublication qualified as RuntimeImage
 import Prodbox.Control.ScopeCredentialProvisioning (renderLifecycleProviderTargetVerdict)
 import Prodbox.Control.ScopeVaultAlias qualified as ScopeVaultAlias
+import Prodbox.Control.SharedStoreEviction qualified as SharedStoreEviction
+import Prodbox.Control.TestStorageInventory
+  ( TestRootEntry (..)
+  , inventoryTestStorage
+  , renderTestStorage
+  , retentionBlocksRetirement
+  , writeRetentionRecord
+  )
+import Prodbox.Control.TestStorageInventory qualified as Inventory
+import Prodbox.Control.TreeInventory (sameTreeMount)
 import Prodbox.Control.Unlock
   ( UnlockPolicy (..)
   , VaultState (..)
   , initialisationAllowed
   , unlockPolicyFor
   )
+import Prodbox.Control.WorkloadRemoval (workloadRemovalArguments)
 import Prodbox.ControlPlane.AuthenticatedRuntime qualified as AuthenticatedRuntime
 import Prodbox.ControlPlane.AuthenticationRegistry
   ( controlPlaneSigningKeyInventory
@@ -1222,6 +1256,7 @@ import Prodbox.Http.Client qualified
 import Prodbox.Infra.AwsEksTestStack qualified as AwsEks
 import Prodbox.Infra.AwsSesStack (awsSesProviderIntents)
 import Prodbox.Infra.AwsTestStack qualified as AwsTest
+import Prodbox.Infra.BootstrapImageSourceNative (removeKilledSourceWrites)
 import Prodbox.Infra.LongLivedPulumiBackend
   ( LongLivedBackendError (..)
   , adminCredentialsConfigured
@@ -1641,7 +1676,20 @@ import Prodbox.Test.CascadeQualificationLocal qualified as QualificationLocal
 import Prodbox.Test.GatewayRuntimeStability
   ( GatewayRuntimeStabilityReport (NotStableYet, StableObserved)
   )
+import Prodbox.Test.MutationDependencyRetirement (dependenciesRetirable)
+import Prodbox.Test.Phase06Dependency (isolationVerdict, policyVerdict, quotaBurstVerdict)
+import Prodbox.Test.Phase06DiskReadings
+  ( DiskReadings (readingBefore)
+  , admitEveryFilesystem
+  , foldReading
+  , mountPointFor
+  , withDiskReadings
+  )
+import Prodbox.Test.Phase06Endpoints (loadBalancerAddress, loadVerdict, registryCatalogHolds)
+import Prodbox.Test.Phase06Gateway (gatewayClaimHolds)
+import Prodbox.Test.Phase06ServiceDeletion (ServiceDeletion (..), observeServiceDeletion)
 import Prodbox.Test.Qualification.CascadeCycleIdentity qualified as CycleIdentity
+import Prodbox.Test.RunRegistration (settledRunOperation)
 import Prodbox.TestPlan
   ( NativeSuitePlan (..)
   , NativeValidation (..)
@@ -1918,10 +1966,12 @@ import SupervisionWitness (supervisionWitnessSuite)
 import System.Directory
   ( Permissions (..)
   , copyFile
+  , createDirectory
   , createDirectoryIfMissing
   , doesDirectoryExist
   , doesFileExist
   , getCurrentDirectory
+  , getFileSize
   , getPermissions
   , getTemporaryDirectory
   , listDirectory
@@ -1944,6 +1994,9 @@ import System.IO (readFile')
 import System.IO.Temp (withSystemTempDirectory)
 import System.IO.Unsafe (unsafePerformIO)
 import System.Posix.Files (createNamedPipe, createSymbolicLink, setFileMode)
+import System.Posix.IO qualified as PosixIO
+import System.Posix.User (getEffectiveUserID)
+import System.Process (callProcess)
 import System.Timeout (timeout)
 import TargetCommitSmtp (targetCommitSmtpSuite)
 import TargetIntentPublicKeyStorage (targetIntentPublicKeyStorageSuite)
@@ -7112,6 +7165,434 @@ unitSuite = do
       PlatformRetainedStorage.bookieHasWritableStorage 200 10 `shouldBe` True
       PlatformRetainedStorage.bookieHasWritableStorage 200 201 `shouldBe` False
       PlatformRetainedStorage.bookieHasWritableStorage 0 0 `shouldBe` False
+    it "admits a disk reservation only when it and other reservations leave the write floor" $ do
+      PlatformRetainedStorage.diskReservationAdmits 1000 500 0 450 `shouldBe` True
+      PlatformRetainedStorage.diskReservationAdmits 1000 500 50 400 `shouldBe` True
+      PlatformRetainedStorage.diskReservationAdmits 1000 500 51 400 `shouldBe` False
+      PlatformRetainedStorage.diskReservationAdmits 1000 500 0 451 `shouldBe` False
+      PlatformRetainedStorage.diskReservationAdmits 1000 500 400 400 `shouldBe` False
+      PlatformRetainedStorage.diskReservationAdmits 249792131072 21290516480 0 29460000000
+        `shouldBe` False
+    it "removes foreign or shared-writable entries only inside one offline mounted root" $ do
+      let arguments = workloadRemovalArguments "/run/d.sock" "img:1" "/p/.test-data/run-x" 1000
+          after name = take 1 (drop 1 (dropWhile (/= name) arguments))
+      after "--network" `shouldBe` ["none"]
+      after "--pull" `shouldBe` ["never"]
+      after "--mount"
+        `shouldBe` ["type=bind,source=/p/.test-data/run-x,target=/r,bind-recursive=disabled"]
+      filter (`elem` ["--privileged", "-v", "--cap-add"]) arguments `shouldBe` []
+      take 4 (dropWhile (/= "img:1") arguments) `shouldBe` ["img:1", "/r", "-xdev", "-mindepth"]
+      after "-uid" `shouldBe` ["1000"]
+    it "runs the removal predicates over planted hand-action trees without following links" $
+      withSystemTempDirectory "planted-removal" $ \directory -> do
+        let root = directory </> "root"
+            sentinel = directory </> "sentinel"
+            private = root </> "private"
+            shared = root </> "shared"
+        mapM_ (createDirectoryIfMissing True) [root, shared]
+        writeFile sentinel "outside"
+        writeFile private "kept"
+        writeFile (shared </> "data") "workload"
+        createSymbolicLink sentinel (root </> "link")
+        setFileMode private 0o600
+        setFileMode shared 0o770
+        owner <- getEffectiveUserID
+        -- The container sees the root at /r; here the same predicates run on it.
+        let remove operator =
+              callProcess
+                "/usr/bin/find"
+                ( root
+                    : drop
+                      1
+                      ( dropWhile
+                          (/= "/r")
+                          (workloadRemovalArguments "/run/d.sock" "img:1" root operator)
+                      )
+                )
+        remove (toInteger owner)
+        doesDirectoryExist shared >>= (`shouldBe` False)
+        doesFileExist private >>= (`shouldBe` True)
+        readFile sentinel >>= (`shouldBe` "outside")
+        -- Every entry now counts as foreign, including the link itself.
+        remove (toInteger owner + 1)
+        listDirectory root >>= (`shouldBe` [])
+        readFile sentinel >>= (`shouldBe` "outside")
+    it "never evicts a referenced shared-store entry" $
+      assertMutationInvariant
+        "storage.eviction_preserves_references"
+        ( SharedStoreEviction.planStoreEviction
+            1
+            0
+            [SharedStoreEviction.StoreEntry "r" 40 9 SharedStoreEviction.Referenced]
+            == SharedStoreEviction.RefuseNewContent 39
+        )
+    it "never evicts an entry whose references are unreadable" $
+      assertMutationInvariant
+        "storage.unknown_reference_blocks_eviction"
+        ( SharedStoreEviction.planStoreEviction
+            1
+            0
+            [SharedStoreEviction.StoreEntry "u" 40 9 SharedStoreEviction.ReferencesUnreadable]
+            == SharedStoreEviction.RefuseNewContent 39
+        )
+    it "retries a node removal only after a missing result, a server error or an unconfirmed outcome" $ do
+      nodeRemovalMayRetry NodeRemoveResultMissing `shouldBe` True
+      nodeRemovalMayRetry (NodeRemoveResultObserved DockerNodeContainerRemoveUnconfirmed) `shouldBe` True
+      nodeRemovalMayRetry (NodeRemoveResultObserved (DockerNodeContainerRemoveReply 500)) `shouldBe` True
+      nodeRemovalMayRetry (NodeRemoveResultObserved (DockerNodeContainerRemoveReply 204)) `shouldBe` False
+      nodeRemovalMayRetry (NodeRemoveResultObserved (DockerNodeContainerRemoveReply 404)) `shouldBe` False
+      nodeRemovalMayRetry (NodeRemoveResultObserved (DockerNodeContainerRemoveReply 409)) `shouldBe` False
+      nodeRemovalMayRetry NodeRemoveResultConflict `shouldBe` False
+      nodeRemovalMayRetry NodeRemoveResultInvalid `shouldBe` False
+      nodeRemovalMayRetry NodeRemoveResultUnobservable `shouldBe` False
+    it "never admits a reservation past the filesystem write floor" $
+      assertMutationInvariant
+        "storage.admission_requires_headroom"
+        (not (PlatformRetainedStorage.diskReservationAdmits 1000 500 0 451))
+    it "refuses a stage whose headroom no longer fits above the write floor" $
+      assertMutationInvariant
+        "storage.stage_fence_rechecks_headroom"
+        ( not (PlatformRetainedStorage.stageFenceAdmits 1000000000000 50500000000)
+            && PlatformRetainedStorage.stageFenceAdmits 1000000000000 53000000000
+        )
+    it "counts other admitted runs against available space" $
+      assertMutationInvariant
+        "storage.reservation_counts_concurrent_runs"
+        (not (PlatformRetainedStorage.diskReservationAdmits 1000 500 400 100))
+    it "never follows links out of the removed root" $
+      assertMutationInvariant
+        "storage.workload_removal_stays_in_root"
+        ( all
+            (`notElem` workloadRemovalArguments "/run/d.sock" "img:1" "/p/root" 1000)
+            ["-follow", "-L"]
+        )
+    it "retires the dependency copy only of a settled campaign" $
+      assertMutationInvariant
+        "storage.campaign_retires_dependencies"
+        ( dependenciesRetirable ["dependencies", ".mutation-campaign.json"] [Just True] 0
+            && not (dependenciesRetirable ["dependencies"] [] 0)
+            && not (dependenciesRetirable ["dependencies"] [Just True, Just False] 0)
+            && not (dependenciesRetirable ["dependencies"] [Nothing] 0)
+            && not (dependenciesRetirable ["dependencies", "workspace"] [Just True] 0)
+            && not (dependenciesRetirable ["dependencies"] [Just True] 1)
+        )
+    it "requires a populated registry catalog and one assigned load-balancer address" $ do
+      let refused = either (const True) (const False)
+      registryCatalogHolds "{\"repositories\":[\"prodbox/a\"]}" `shouldBe` Right ()
+      registryCatalogHolds "{\"repositories\":[]}" `shouldSatisfy` refused
+      registryCatalogHolds "not json" `shouldSatisfy` refused
+      loadBalancerAddress "172.18.255.200" `shouldBe` Right "172.18.255.200"
+      mapM_
+        (\output -> loadBalancerAddress output `shouldSatisfy` refused)
+        ["", "<pending>", "172.18.0.1 172.18.0.2", "edge.local"]
+    it "requires dependency refusal, absent removed services and a ready API" $ do
+      let run refuses restores = do
+            selection <-
+              newIORef
+                [PlatformCatalog.PlatformApi, PlatformCatalog.PlatformRedis, PlatformCatalog.PlatformWebsocket]
+            observeServiceDeletion
+              ServiceDeletion
+                { deletionDelete = \name ->
+                    if name == "redis" && refuses
+                      then do
+                        current <- readIORef selection
+                        if PlatformCatalog.PlatformWebsocket `elem` current
+                          then pure False
+                          else writeIORef selection (filter (/= PlatformCatalog.PlatformRedis) current) >> pure True
+                      else do
+                        modifyIORef' selection (filter ((/= name) . PlatformCatalog.componentName))
+                        pure True
+                , deletionReconcile = do
+                    when restores (modifyIORef' selection (PlatformCatalog.PlatformWebsocket :))
+                    pure True
+                , deletionSelected = Just <$> readIORef selection
+                , deletionAccept = \expected -> (== expected) <$> readIORef selection
+                , deletionKubectl = \_ _ -> pure (Right (0, "", ""))
+                , deletionApiReady = pure True
+                }
+      run True False `shouldReturn` Right ()
+      run False False `shouldReturn` Left "redis was removed while websocket still depended on it"
+      run True True
+        `shouldReturn` Left "the repeat reconcile restored a removed service to the selection"
+    it "accepts only an admitted Redis caller and a refused outsider" $ do
+      let verdict admitted control refused = policyVerdict [admitted] [control] [refused]
+      verdict "open" "open" "closed" `shouldBe` Right ()
+      verdict "closed" "open" "closed" `shouldBe` Left "the admitted caller could not reach Redis"
+      verdict "open" "closed" "closed"
+        `shouldBe` Left "the outsider's probe could not report an open port"
+      verdict "open" "open" "open" `shouldBe` Left "an undeclared caller reached Redis"
+    it "treats only another boot of the same user as an earlier boot" $
+      case hostManagerDomain "11111111-1111-1111-1111-111111111111" (replicate 32 'a') ":1.42" 1000 1234 5678 of
+        Nothing -> expectationFailure "domain refused"
+        Just domain -> do
+          earlierBootDomain (Just "22222222-2222-2222-2222-222222222222") 1000 domain `shouldBe` True
+          earlierBootDomain (Just "11111111-1111-1111-1111-111111111111") 1000 domain `shouldBe` False
+          earlierBootDomain (Just "22222222-2222-2222-2222-222222222222") 1001 domain `shouldBe` False
+          earlierBootDomain Nothing 1000 domain `shouldBe` False
+    it "never reuses shared content that fails its checksum" $
+      withSystemTempDirectory "store-identity" $ \directory -> do
+        let digest = "sha256:" ++ replicate 64 'a'
+            identifier = "sha256:" ++ replicate 64 'b'
+            archive = PlatformImages.platformImageArchivePath directory digest
+        writeFile archive "tampered"
+        writeFile (archive ++ ".id") (identifier ++ "\n")
+        writeFile (archive ++ ".sha256") (replicate 64 '0' ++ "\n")
+        observed <- PlatformImages.observeRetainedPlatformImage directory digest
+        assertMutationInvariant "storage.shared_content_requires_identity" (observed == Right Nothing)
+    it "refetches a corrupted store entry and clears only its own killed writes" $
+      withSystemTempDirectory "image-store" $ \directory -> do
+        let digest = "sha256:" ++ replicate 64 'a'
+            identifier = "sha256:" ++ replicate 64 'b'
+            archive = PlatformImages.platformImageArchivePath directory digest
+            own = directory </> ".publish-image-" ++ replicate 64 'a' ++ "-killed"
+            other = directory </> ".publish-image-" ++ replicate 64 'c' ++ "-live"
+            docker _ arguments = case arguments of
+              "image" : "inspect" : _ ->
+                pure (Right (0, identifier ++ " redis@" ++ digest ++ "\n", ""))
+              "image" : "save" : "--output" : path : _ ->
+                writeFile path "image bytes" >> pure (Right (0, "", ""))
+              _ -> pure (Left "unexpected")
+            acquire =
+              PlatformImages.ensurePinnedImageWith
+                docker
+                directory
+                ("docker.io/library/redis:7.4.2", digest)
+        _ <- acquire
+        writeFile archive "corrupted"
+        mapM_ (createDirectoryIfMissing True) [own, other]
+        _ <- acquire
+        readFile archive >>= (`shouldBe` "image bytes")
+        doesDirectoryExist own >>= (`shouldBe` False)
+        doesDirectoryExist other >>= (`shouldBe` True)
+    it "blocks admission over the retained-bytes cap" $
+      assertMutationInvariant
+        "storage.retained_cap_blocks_admission"
+        ( isJust
+            ( Inventory.retainedCapRefusal
+                10
+                "own"
+                [Inventory.TestRootEntry "kept" 11 True False Nothing]
+            )
+        )
+    it "registers only a published passing run for retirement" $ do
+      let owner = replicate 32 'a'
+      settledRunOperation True (KindIntentMatches owner) `shouldBe` Just owner
+      assertMutationInvariant
+        "storage.retirement_requires_settlement"
+        (settledRunOperation False (KindIntentMatches owner) == Nothing)
+      settledRunOperation True KindIntentObservationUnobservable `shouldBe` Nothing
+      settledRunOperation True KindIntentMissing `shouldBe` Nothing
+    it "blocks retirement under a retention record" $
+      withSystemTempDirectory "retention-block" $ \directory -> do
+        writeFile (directory </> "test-run-retention.json") "{}"
+        blocked <- Inventory.retentionBlocksRetirement directory
+        assertMutationInvariant "storage.retention_record_blocks_retirement" blocked
+    it "refuses over the retained-bytes cap, counting only other roots" $
+      withSystemTempDirectory "retained-cap" $ \directory -> do
+        let own = "run-" ++ replicate 32 'a'
+            kept = "run-" ++ replicate 32 'b'
+        mapM_ (createDirectoryIfMissing True . (directory </>)) [own, kept]
+        writeFile (directory </> kept </> "data") (replicate 5000 'x')
+        Inventory.admitRetainedBytes directory own >>= (`shouldBe` Right ())
+        writeFile (directory </> "retained-bytes-cap") "1000000\n"
+        Inventory.admitRetainedBytes directory own >>= (`shouldBe` Right ())
+        writeFile (directory </> "retained-bytes-cap") "1000\n"
+        refused <- Inventory.admitRetainedBytes directory own
+        either (kept `isInfixOf`) (const False) refused `shouldBe` True
+        doesFileExist (directory </> kept </> "data") >>= (`shouldBe` True)
+        writeFile (directory </> "retained-bytes-cap") "twenty"
+        Inventory.admitRetainedBytes directory own >>= (`shouldSatisfy` isLeft)
+    it "removes only killed source-store writes" $
+      withSystemTempDirectory "source-store" $ \directory -> do
+        let recipe = directory </> "recipe"
+        mapM_ (createDirectoryIfMissing True) [recipe, directory </> "bootstrap-job-1"]
+        mapM_
+          (`writeFile` "x")
+          [recipe </> ".bootstrap-partial2", recipe </> "binary", directory </> "build.lock"]
+        removeKilledSourceWrites directory
+        doesDirectoryExist (directory </> "bootstrap-job-1") >>= (`shouldBe` False)
+        doesFileExist (recipe </> ".bootstrap-partial2") >>= (`shouldBe` False)
+        doesFileExist (recipe </> "binary") >>= (`shouldBe` True)
+        doesFileExist (directory </> "build.lock") >>= (`shouldBe` True)
+    it "removes the host staging archive after a node load, whether or not it succeeds" $
+      forM_ [0, 1] $ \copyStatus ->
+        withSystemTempDirectory "node-load" $ \directory -> do
+          let archive = directory </> "platform-load.tar"
+              docker _ arguments _ = case arguments of
+                "image" : "save" : _ -> writeFile archive "image" >> pure (Right (0, "", ""))
+                "cp" : _ -> pure (Right (copyStatus, "", ""))
+                _ -> pure (Right (0, "", ""))
+          _ <- PlatformRegistry.loadImageIntoNode docker "node" archive "source" "reference"
+          doesFileExist archive >>= (`shouldBe` False)
+    it "repeats the disk fence before a stage and names the stage when it refuses" $ do
+      unobservable <- PlatformRetainedStorage.admitStageHeadroom "redis" "/nonexistent-prodbox-path"
+      unobservable
+        `shouldBe` Left "Stage redis: the filesystem holding the run root is unobservable."
+      observed <- PlatformRetainedStorage.admitStageHeadroom "redis" "/tmp"
+      case observed of
+        Right () -> pure ()
+        Left refusal -> do
+          refusal `shouldSatisfy` isInfixOf "Stage redis refused before any effect"
+          refusal `shouldSatisfy` isInfixOf "replay the same operation"
+      PlatformRetainedStorage.stageHeadroomBytes `shouldBe` 1073741824
+    it "drops the per-run registry tag after a push, whether or not it succeeds" $
+      forM_ [0, 1] $ \pushStatus -> do
+        seen <- newIORef []
+        let docker _ arguments _ = do
+              modifyIORef' seen (arguments :)
+              pure (Right (if take 2 arguments == ["image", "push"] then pushStatus else 0, "", ""))
+        _ <- PlatformRegistry.publishImage docker "source" "127.0.0.1:1/prodbox/x:1"
+        commands <- reverse <$> readIORef seen
+        commands
+          `shouldBe` [ ["image", "tag", "source", "127.0.0.1:1/prodbox/x:1"]
+                     , ["image", "push", "127.0.0.1:1/prodbox/x:1"]
+                     , ["image", "rm", "127.0.0.1:1/prodbox/x:1"]
+                     ]
+    it "keeps the lowest disk reading and refuses an unobservable filesystem" $ do
+      foldReading (Just 9) (Just 4) `shouldBe` Just 4
+      foldReading (Just 4) Nothing `shouldBe` Just 4
+      foldReading Nothing (Just 7) `shouldBe` Just 7
+      ((), readings) <- withDiskReadings ["/nonexistent-prodbox-path"] (pure ())
+      map readingBefore readings `shouldBe` [Nothing]
+      let table =
+            unlines
+              [ "29 1 8:2 / / rw - ext4 /dev/sda2 rw"
+              , "40 29 8:17 / /var/lib/docker rw - ext4 /dev/sdb1 rw"
+              , "41 29 0:5 / /var/lib/dock rw - tmpfs none rw"
+              ]
+      mountPointFor table "/var/lib/docker/overlay2" `shouldBe` "/var/lib/docker"
+      mountPointFor table "/var/lib/other" `shouldBe` "/"
+      refused <- PlatformRetainedStorage.admitRunDiskReservation "/nonexistent-prodbox-path" 0 1
+      refused `shouldBe` Left "The filesystem holding the run root is unobservable."
+      let admit path = pure (if path == "/short" then Left "too small" else Right ())
+      admitEveryFilesystem admit ["/root", "/docker"] `shouldReturn` Right ()
+      admitEveryFilesystem admit ["/root", "/short", "/build"]
+        `shouldReturn` Left "/short: too small"
+    it "requires a policy in each application namespace and a closed registry egress" $ do
+      let covered = [("platform-registry", 1), ("platform-minio", 2)]
+      isolationVerdict covered ["open"] ["closed"] `shouldBe` Right ()
+      isolationVerdict [("platform-registry", 0)] ["open"] ["closed"]
+        `shouldBe` Left "no network policy in: platform-registry"
+      isolationVerdict covered ["closed"] ["closed"]
+        `shouldBe` Left "the registry probe could not report an open port"
+      isolationVerdict covered ["open"] ["open"]
+        `shouldBe` Left "the registry Pod opened an outbound connection"
+    it "requires a simultaneous worker burst to be refused at the quota and fully accounted for" $ do
+      quotaBurstVerdict 12 16 11 5 `shouldBe` Right ()
+      quotaBurstVerdict 12 16 16 0 `shouldBe` Left "no transient worker was refused at the quota"
+      quotaBurstVerdict 12 16 13 3
+        `shouldBe` Left "more transient workers were admitted than the quota allows"
+      quotaBurstVerdict 12 16 8 5
+        `shouldBe` Left "a transient worker was neither admitted nor refused for quota"
+    it "accepts only a single active Gateway claim by the selected node" $ do
+      let state owner active members =
+            BS8.pack $
+              "{\"node_id\":\"node-a\",\"gateway_owner\":"
+                ++ owner
+                ++ ",\"has_active_claim\":"
+                ++ active
+                ++ ",\"semantic_member_count\":"
+                ++ members
+                ++ "}"
+      gatewayClaimHolds (state "\"node-a\"" "true" "1") `shouldBe` Right ()
+      mapM_
+        (\bytes -> gatewayClaimHolds bytes `shouldSatisfy` either (const True) (const False))
+        [ state "\"node-b\"" "true" "1"
+        , state "null" "true" "1"
+        , state "\"node-a\"" "false" "1"
+        , state "\"node-a\"" "true" "2"
+        , "not json"
+        ]
+    it "inventories run roots without following links or touching anything" $
+      withSystemTempDirectory "storage-inventory" $ \directory -> do
+        let run = "run-0123456789abcdef0123456789abcdef"
+            outside = directory </> "outside"
+        createDirectory (directory </> run)
+        createDirectory outside
+        writeFile (outside </> "large") (replicate 100000 'x')
+        createSymbolicLink outside (directory </> run </> "link")
+        writeFile (directory </> run </> "test-run-retirement.json") "{}"
+        createDirectory (directory </> "legacy-aggregate")
+        observed <- inventoryTestStorage directory
+        case observed of
+          Right [entry] -> do
+            testRootName entry `shouldBe` run
+            testRootRegistered entry `shouldBe` True
+            testRootRetainedUntil entry `shouldBe` Nothing
+            testRootBytes entry `shouldSatisfy` (< 100000)
+            renderTestStorage [entry] `shouldContain` "roots 1, registered 1"
+          other -> expectationFailure (show other)
+        let root = directory </> run
+        writeRetentionRecord root "phase-06" "PrimaryFailed" (fromGregorian 2026 12 24)
+          `shouldReturn` True
+        writeRetentionRecord root "other" "again" (fromGregorian 2027 1 1) `shouldReturn` False
+        again <- inventoryTestStorage directory
+        fmap (map testRootRetainedUntil) again `shouldBe` Right [Just "2026-12-24"]
+        retentionBlocksRetirement root `shouldReturn` True
+        retentionBlocksRetirement directory `shouldReturn` False
+        readFile (outside </> "large") `shouldReturn` replicate 100000 'x'
+    it "tells a directory on another mount from one on the same mount" $ do
+      let open path =
+            PosixIO.openFd
+              path
+              PosixIO.ReadOnly
+              PosixIO.defaultFileFlags {PosixIO.directory = True}
+      bracket (open "/dev") PosixIO.closeFd $ \dev ->
+        bracket (open "/dev/shm") PosixIO.closeFd $ \shm -> do
+          sameTreeMount dev shm `shouldReturn` False
+          sameTreeMount dev dev `shouldReturn` True
+    it "treats a run named in a retained plan or document as cited" $
+      withSystemTempDirectory "cited-runs" $ \directory -> do
+        let cited = "run-0123456789abcdef0123456789abcdef"
+            other = "run-fedcba9876543210fedcba9876543210"
+        createDirectoryIfMissing True (directory </> "DEVELOPMENT_PLAN")
+        createDirectoryIfMissing True (directory </> "documents" </> "engineering")
+        writeFile (directory </> "documents" </> "engineering" </> "note.md") ("see " ++ cited ++ " here")
+        writeFile (directory </> "DEVELOPMENT_PLAN" </> "plan.md") "a prefix run-fedcba98 only"
+        Inventory.runIsCited directory cited `shouldReturn` True
+        Inventory.runIsCited directory other `shouldReturn` True
+        Inventory.runIsCited directory "run-00000000000000000000000000000000" `shouldReturn` False
+        Inventory.citesRun cited "nothing" `shouldBe` False
+    it "reports held and ended reservations without removing either" $
+      withSystemTempDirectory "reservation-report" $ \directory -> do
+        writeFile (directory </> "ended.reservation") "5"
+        observed <- observeDiskReservations directory
+        observed `shouldBe` Right [ObservedReservation "ended" False (Just 5)]
+        doesFileExist (directory </> "ended.reservation") `shouldReturn` True
+        held <-
+          withRunDiskReservation directory "live" 7 0 (const (pure (Right ()))) $
+            observeDiskReservations directory
+        held `shouldBe` Right (Right [ObservedReservation "live" True (Just 7)])
+        renderDiskReservations (Right []) `shouldBe` "reservations none\n"
+    it "counts live disk reservations and releases them when a run ends" $
+      withSystemTempDirectory "reservations" $ \directory -> do
+        observed <- newIORef []
+        let record reserved = modifyIORef' observed (++ [reserved]) >> pure (Right ())
+        _ <-
+          withRunDiskReservation directory "one" 10 0 record $
+            withRunDiskReservation directory "two" 20 0 record $
+              withRunDiskReservation directory "three" 5 0 record (pure ())
+        _ <- withRunDiskReservation directory "four" 7 0 record (pure ())
+        readIORef observed `shouldReturn` [0, 10, 30, 0]
+        let reserve = directory </> "held.reserve"
+        held <-
+          withRunDiskReservation directory "held" 1 4096 record (getFileSize reserve)
+        held `shouldBe` Right 4096
+        doesFileExist reserve `shouldReturn` False
+    it "evicts only unreferenced shared-store entries, oldest first, and otherwise refuses" $ do
+      let entry name bytes age reference = SharedStoreEviction.StoreEntry name bytes age reference
+          store =
+            [ entry "a" 40 100 SharedStoreEviction.Unreferenced
+            , entry "b" 40 300 SharedStoreEviction.Unreferenced
+            , entry "c" 40 900 SharedStoreEviction.Referenced
+            , entry "d" 40 800 SharedStoreEviction.ReferencesUnreadable
+            , entry "e" 40 700 SharedStoreEviction.DeclaredOrCited
+            ]
+      SharedStoreEviction.planStoreEviction 200 0 store `shouldBe` SharedStoreEviction.WithinCap
+      SharedStoreEviction.planStoreEviction 170 0 store `shouldBe` SharedStoreEviction.Evict ["b"]
+      SharedStoreEviction.planStoreEviction 120 0 store `shouldBe` SharedStoreEviction.Evict ["b", "a"]
+      SharedStoreEviction.planStoreEviction 100 0 store `shouldBe` SharedStoreEviction.RefuseNewContent 20
+      SharedStoreEviction.planStoreEviction 200 50 store `shouldBe` SharedStoreEviction.Evict ["b", "a"]
     it "pins every image of every component and gives each a distinct name and namespace" $ do
       let components = PlatformCatalog.allPlatformComponents
           sources = concatMap PlatformCatalog.componentImageSources components
@@ -7458,6 +7939,40 @@ unitSuite = do
       forM_
         ["namespace: platform-registry", "port: 5000", "egress: []", "policyTypes: [Ingress, Egress]"]
         (\expected -> policy `shouldSatisfy` isInfixOf expected)
+    it "requires every simultaneous registry request to be answered" $ do
+      loadVerdict 2 [Just 200, Just 200] `shouldBe` Right ()
+      loadVerdict 2 [Just 200, Nothing]
+        `shouldBe` Left "the registry refused or dropped a simultaneous request"
+      loadVerdict 3 [Just 200, Just 200]
+        `shouldBe` Left "a load client did not report"
+    it "fits the namespace quota to what the nodes can allocate" $ do
+      PlatformCatalog.parseAllocatable "4 8192Mi\n2 4194304Ki\n" `shouldBe` Just (6000, 12288)
+      PlatformCatalog.parseAllocatable "500m 1Gi\n" `shouldBe` Just (500, 1024)
+      PlatformCatalog.parseAllocatable "x 1Gi\n" `shouldBe` Nothing
+      PlatformCatalog.parseAllocatable "" `shouldBe` Nothing
+      let small = PlatformCatalog.fitNamespaceQuota (Just (2000, 2048))
+      ( PlatformCatalog.quotaCpuRequestsMilli small
+        , PlatformCatalog.quotaMemoryRequestsMiB small
+        , PlatformCatalog.quotaMemoryLimitsMiB small
+        )
+        `shouldBe` (2000, 2048, 2048)
+      let large = PlatformCatalog.fitNamespaceQuota (Just (64000, 262144))
+      PlatformCatalog.quotaCpuRequestsMilli large
+        `shouldBe` PlatformCatalog.quotaCpuRequestsMilli PlatformCatalog.platformNamespaceQuota
+      PlatformCatalog.quotaPods (PlatformCatalog.fitNamespaceQuota Nothing) `shouldBe` 12
+    it "renders an ingress-only control-plane policy that leaves egress open" $ do
+      let policy =
+            BS8.unpack
+              (PlatformCatalog.controlPlaneIngressPolicyManifest "ns" "p" "{}" [1, 2])
+      forM_
+        [ "namespace: ns"
+        , "name: p"
+        , "podSelector: {}"
+        , "policyTypes: [Ingress]"
+        , "port: 1}, {protocol: TCP, port: 2}"
+        ]
+        (\expected -> policy `shouldSatisfy` isInfixOf expected)
+      policy `shouldSatisfy` (not . isInfixOf "Egress")
     it "renders Redis as a cache pulled from the registry reference it is given, in its own namespace" $ do
       let rendered = BS8.unpack (PlatformCatalog.redisManifest "127.0.0.1:30080/prodbox/redis-mirror:7.4.2")
       forM_

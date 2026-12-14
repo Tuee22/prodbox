@@ -3,7 +3,7 @@
 **Status**: Authoritative source
 **Supersedes**: N/A
 **Generated sections**: none
-**Applicability**: Required result schema and availability rules; no result is minted by writing this document.
+**Applicability**: Required result schema and record rules; no result is minted by writing this document.
 
 > **Purpose**: Bind phase closure to actual execution, independent observation, critical assertion failures and terminal cleanup.
 
@@ -25,13 +25,13 @@ use one revision-qualified inline span such as
 Availability alone does not establish that a test ran or that its result
 qualifies the current implementation.
 
-Retain failed results. Do not overwrite them with a later success, reuse a stale result for changed implementation/tests or treat a stored JSON claim as independent observation. The unmodified outer validator requires source/scope bindings and adversarial missing/fabricated/wrong-scope controls. Phase 1 implements the runner; Phase 0 uses existing real tooling without that later dependency.
+Summarize failed results in the owning phase file. Do not overwrite a recorded failure with a later success, reuse a stale result for changed implementation/tests or treat a stored JSON claim as independent observation. The unmodified outer validator requires source/scope bindings and adversarial missing/fabricated/wrong-scope controls. Phase 1 implements the runner; Phase 0 uses existing real tooling without that later dependency.
 
-## Secret handling and availability
+## Secret handling and local results
 
 Never ingest `test-secrets.dhall`, private generated configuration, `.data`/`.test-data` payloads, credentials or plaintext secret material into public manifests or raw hashes. Source allowlists include only non-secret implementation/schema inputs. Secret-dependent identity uses opaque generation/receipt IDs or an approved keyed commitment from the secret owner.
 
-Large local results may live under an owned ignored build/evidence root. The phase's Markdown completion record gives exact location, source/schema identity, an availability check and retention/removal owner. Another checkout cannot assume `.build` exists. Keep required immutable predecessor inputs available until their reproducer is retired through the ledger. Historical code in Git is retrievable by its recorded revision; untracked binaries are not recoverable merely because a filename was written down.
+The durable record of a result is the owning phase file's high-level validation summary, together with the tracked closure records in this directory (operator decision 2026-12-14). A summary states what ran, against which source, binary and non-secret configuration identities, what the independent observers saw, and the primary and cleanup outcomes. Local results under `.test-data` and `.build` are transient working copies: they may be deleted once their run is summarized, pass or fail, and a citation in Markdown never retains them. Another checkout cannot assume they exist. Historical code in Git is retrievable by its recorded revision; untracked binaries and payloads are not, and the summary must not depend on them.
 
 ## Closure
 

@@ -22,9 +22,11 @@ import Data.Text qualified as Text
 import Foreign.C.Error (throwErrnoIfMinus1_)
 import Foreign.C.String (CString, withCString)
 import Foreign.C.Types (CInt (..), CUInt (..))
+import Prodbox.CLI.Output (writeDiagnosticLine)
 import Prodbox.Config.BootstrapProjection
   ( BootstrapProjection
   , bootstrapRootGeneration
+  , bootstrapRuntimeSocket
   , bootstrapScope
   )
 import Prodbox.Config.DeploymentScope
@@ -33,27 +35,44 @@ import Prodbox.Config.DeploymentScope
   , scopeEnvironment
   , scopeIdentifier
   , scopeProjectAnchor
+  , scopeRoot
   , validRootGeneration
   , withScopeRootDescriptor
   )
 import Prodbox.Control.AuthorityJournalClient (admitKindTeardown)
+import Prodbox.Control.BrokerDeploy (ensureHostRuntimeImage, runtimeImageTag)
 import Prodbox.Control.Delete (deleteNewTestIdentity, deleteStepCompleted)
+import Prodbox.Control.KindControllerReceipt
+  ( FamilyLaunchObservation (..)
+  , observeFamilyLaunch
+  , startedInEarlierBoot
+  )
+import Prodbox.Control.KindControllerRequest (kindRequestManagerDomain)
 import Prodbox.Control.KindIntent
   ( KindIntentObservation (KindIntentMatches)
   , observeKindOwnerFamilyIntent
   )
 import Prodbox.Control.KindLease
   ( KindLeaseOutcome (KindLeaseCompleted, KindLeaseRootChanged)
+  , KindOperationOutcome (..)
   , withKindLease
   , withLockedKindScope
+  , withRecoveredKindOperation
   )
 import Prodbox.Control.KindNodeBootstrap
   ( JournalRecordObservation (..)
   , observeJournalRecord
   , writeJournalRecord
   )
+import Prodbox.Control.KindNodeCreateIntent
+  ( KindNodeCreateRecoveryObservation (..)
+  , observeRecordedKindNodeCreateIntent
+  )
+import Prodbox.Control.KindNodeRemovalReadback (observeClusterAbsentAfterRestart)
 import Prodbox.Control.ManagementRestore (managementRestoreIdle)
+import Prodbox.Control.TestStorageInventory (retentionBlocksRetirement, runIsCited)
 import Prodbox.Control.TreeInventory qualified as Tree
+import Prodbox.Control.WorkloadRemoval (removeWorkloadEntries)
 import System.Directory (canonicalizePath)
 import System.FilePath ((</>))
 import System.IO (hClose, hFlush)
@@ -162,7 +181,11 @@ retireSettledTestRun bootstrap run
       pure (Left "the selected config must name this exact test run")
   | otherwise = withCleanupParent (scopeProjectAnchor scope) run $ \parent stable -> do
       recovered <- recoverRetirement parent stable run
+      retained <- retentionBlocksRetirement (scopeRoot scope)
+      cited <- runIsCited (scopeProjectAnchor scope) run
       case recovered of
+        Right False | retained -> pure (Left "the test root is under a retention record")
+        Right False | cited -> pure (Left "the test run is cited by a retained record")
         Right False -> do
           record <- observeJournalRecord bootstrap registrationName
           case record of
@@ -171,9 +194,16 @@ retireSettledTestRun bootstrap run
               , registeredId registered == run
               , registeredGeneration registered == Text.unpack (bootstrapRootGeneration bootstrap) -> do
                   authorized <- observeRegisteredRoot registered
+                  restarted <-
+                    if authorized then absentSinceRestart registered else pure Nothing
                   admission <-
-                    if authorized then admitKindTeardown bootstrap else pure (Left "registered root changed")
+                    if not authorized
+                      then pure (Left "registered root changed")
+                      else
+                        if restarted == Nothing then admitKindTeardown bootstrap else pure (Right ())
                   case admission of
+                    Right () | restarted == Just True -> quarantineAndFinish parent stable registered
+                    Right () | restarted == Just False -> pure (Left "the cluster is not confirmed absent after the restart")
                     Right () -> do
                       removed <- deleteNewTestIdentity bootstrap
                       if not (null removed) && all deleteStepCompleted removed
@@ -184,19 +214,63 @@ retireSettledTestRun bootstrap run
         _ -> pure recovered
  where
   scope = bootstrapScope bootstrap
+  -- 'Nothing' for a run of this boot. A run of an earlier boot cannot replay
+  -- deletion: its published inputs died with the restart. Registration already
+  -- records that removal was read back, so only current absence is checked.
+  absentSinceRestart registered = do
+    let operation = registeredOperation registered
+    observed <- withRecoveredKindOperation bootstrap operation $ \stable -> do
+      launch <- observeFamilyLaunch bootstrap operation stable
+      case launch of
+        FamilyLaunchObserved request -> do
+          earlier <- startedInEarlierBoot (kindRequestManagerDomain request)
+          if not earlier
+            then pure Nothing
+            else do
+              proposal <- observeRecordedKindNodeCreateIntent bootstrap operation stable
+              case proposal of
+                NodeCreateRecoveryRecorded intent ->
+                  Just <$> observeClusterAbsentAfterRestart bootstrap intent stable
+                _ -> pure (Just False)
+        _ -> pure Nothing
+    pure $ case observed of
+      KindOperationCallbackReturned result -> result
+      _ -> Nothing
   observeRegisteredRoot registered = do
     operation <- observeKindOwnerFamilyIntent bootstrap
     observed <- withScopeRootDescriptor scope $ \root stable -> do
       same <- (== registeredRoot registered) <$> rootIdentity root
       (&&) same <$> stable
     pure (observed == Right True && operation == KindIntentMatches (registeredOperation registered))
+  -- Only a tree the host inventory refuses needs the container step, and it
+  -- runs only after supported deletion has settled under the scope lease.
+  clearWorkloadEntries parent registered = do
+    safe <- openDirectory parent run settledTreeAccepted
+    if safe || registeredId registered /= run
+      then pure True
+      else do
+        image <- runtimeImageTag
+        operator <- getEffectiveUserID
+        let socket = bootstrapRuntimeSocket bootstrap
+        outcome <- clearWith socket image operator
+        case outcome of
+          Left reason -> writeDiagnosticLine reason >> pure False
+          Right () -> pure True
+  clearWith socket image operator = do
+    prepared <- ensureHostRuntimeImage socket (scopeRoot scope </> "service-images") image
+    case prepared of
+      Left reason -> pure (Left reason)
+      Right () -> removeWorkloadEntries socket image (scopeRoot scope) (toInteger operator)
   quarantineAndFinish parent parentStable registered = do
     moved <- withKindLease bootstrap $ \stable -> do
       current <- observeRegisteredRoot registered
       idle <- managementRestoreIdle bootstrap
       held <- (&&) <$> stable <*> parentStable
       if current && idle && held
-        then moveRegisteredRoot parent registered
+        then do
+          cleared <- clearWorkloadEntries parent registered
+          still <- observeRegisteredRoot registered
+          if cleared && still then moveRegisteredRoot parent registered else pure False
         else pure False
     case moved of
       Right (KindLeaseRootChanged True) -> recoverRetirement parent parentStable run
@@ -242,7 +316,7 @@ moveRegisteredRoot parent record = openDirectory parent run $ \root -> do
   sameMount <- Tree.sameTreeMount parent root
   prior <- readRecord parent (claimFile run)
   safe <- case treeLimits of
-    Just limits -> isObserved <$> Tree.observeTreeInventory Tree.SettledTestTree limits root
+    Just limits -> isTreeObserved <$> Tree.observeTreeInventory Tree.SettledTestTree limits root
     Nothing -> pure False
   if named /= registeredRoot record || not sameMount || not safe || maybe False (/= record) prior
     then pure False
@@ -261,8 +335,15 @@ moveRegisteredRoot parent record = openDirectory parent run $ \root -> do
               pure True
  where
   run = registeredId record
-  isObserved (Tree.TreeObserved _) = True
-  isObserved _ = False
+
+settledTreeAccepted :: Fd -> IO Bool
+settledTreeAccepted root = case treeLimits of
+  Just limits -> isTreeObserved <$> Tree.observeTreeInventory Tree.SettledTestTree limits root
+  Nothing -> pure False
+
+isTreeObserved :: Tree.TreeObservation -> Bool
+isTreeObserved (Tree.TreeObserved _) = True
+isTreeObserved _ = False
 
 recoverRetirement :: Fd -> IO Bool -> String -> IO (Either String Bool)
 recoverRetirement parent stable run = do

@@ -25,5 +25,6 @@ Each phase delivers its completed public slice and the deletion/recovery path fo
 | Remover of an obsolete path | [Legacy ledger](legacy_tracking_for_deletion.md) |
 | Supported services and local/AWS projection | [Components](system-components.md), [substrates](substrates.md) |
 | Historical source and evidence | [History](../documents/history/README.md), [evidence](evidence/README.md) |
+| Host disk budget, test-root lifecycle, autonomous reclamation and exhaustion handling | [Storage](../documents/engineering/storage.md#host-disk-budget-and-retention), [AGENTS.md](../AGENTS.md#when-host-resources-run-out) |
 
 The target has been adopted in Markdown; its implementation is not implied. The existing binary and checker remain code-owned migration work. Only the queue and phase evidence can establish completion.

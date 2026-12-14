@@ -10,12 +10,13 @@ import Control.Exception (IOException, SomeException, bracket, evaluate, try)
 import Control.Monad (forM_)
 import Data.Aeson qualified as Aeson
 import Data.Aeson.KeyMap qualified as KeyMap
+import Data.Aeson.Types qualified as AesonTypes
 import Data.ByteString.Char8 qualified as BS8
 import Data.ByteString.Lazy qualified as LazyByteString
 import Data.ByteString.Lazy.Char8 qualified as LazyChar8
 import Data.Either (isLeft, isRight)
 import Data.IORef (modifyIORef, newIORef, readIORef, writeIORef)
-import Data.List (isInfixOf)
+import Data.List (isInfixOf, isSuffixOf)
 import Data.Text qualified as Text
 import Data.Text.Encoding qualified as TextEncoding
 import Data.Text.IO qualified as Text
@@ -50,6 +51,7 @@ import Prodbox.Control.KindKubeconfig (kindKubeconfigContext)
 import Prodbox.Control.KindKubeconfigFile
 import Prodbox.Control.KindLease
 import Prodbox.Control.KindNodeVolumeIntent
+import Prodbox.Control.ManagementRestore (managementRestoreIdle)
 import Prodbox.Control.NodeImageIntent
 import Prodbox.Control.PlatformCatalog (PlatformComponent (..), envoyKindEdgeManifest)
 import Prodbox.Control.PlatformRegistryMirror
@@ -650,6 +652,22 @@ deploymentScopeSuite = describe "deployment scope coordinates" $ do
           setFileMode parent 0o777
           prepareFreshScope scope (replicate 32 'a') `shouldReturn` FreshScopeUnobservable
           setFileMode parent 0o700
+
+  it "treats a scope whose root does not exist as free of a retained management restore" $
+    withSystemTempDirectory "prodbox-restore-idle" $ \anchor -> do
+      let generation = replicate 32 'a'
+          selected = anchor </> "selected.dhall"
+      createDirectory (anchor </> ".test-data")
+      writeFile selected (bootstrapDocument anchor "test" generation "26443" "28080")
+      parsed <- readBootstrapProjection selected
+      case parsed of
+        Left failure -> expectationFailure (show failure)
+        Right bootstrap -> do
+          managementRestoreIdle bootstrap `shouldReturn` True
+          prepareFreshScope (bootstrapScope bootstrap) generation `shouldReturn` FreshScopePrepared
+          managementRestoreIdle bootstrap `shouldReturn` True
+          writeFile (scopeRoot (bootstrapScope bootstrap) </> "management-restore-intent.json") "{}"
+          managementRestoreIdle bootstrap `shouldReturn` False
 
   it "records one durable kind intent bound to the selected scope and preserves existing records" $
     withSystemTempDirectory "prodbox-kind-intent" $ \anchor -> do
@@ -1711,6 +1729,32 @@ deploymentScopeSuite = describe "deployment scope coordinates" $ do
       parseNodeObservation name root identifier withoutMounts `shouldSatisfy` isLeft
 
   describe "kind image and publication validation" $ do
+    it "gives each test run its own writable node data mount" $ do
+      let image = "sha256:" ++ replicate 64 'a'
+          tool = "sha256:50030de23cf40a18505f20426f6a8506bedf13c6e509244bd1fa9463721b0f54"
+          dataBinds run = do
+            scope <- either (const Nothing) Just (deploymentScope "/project" Test run 26443)
+            address <- either (const Nothing) Just (mkIpLiteral "127.0.0.1")
+            plan <-
+              either (const Nothing) Just $
+                kindPlan
+                  scope
+                  ("kindest/node@" ++ image)
+                  (PublicationMapping 28080 30080 address)
+                  (PublicationMapping 28443 30443 address)
+            let arguments = kindNodeRunArgumentsFor KindNodeRootful plan image
+                input = KindNodeCreateInput tool image (replicate 64 'b') (replicate 32 'c') (replicate 32 'd') arguments
+            body <- kindNodeCreateBody plan input
+            binds <-
+              AesonTypes.parseMaybe
+                (Aeson.withObject "body" $ \fields -> fields Aeson..: "HostConfig" >>= (Aeson..: "Binds"))
+                body
+            pure (filter (":/var/lib/prodbox" `isSuffixOf`) (binds :: [String]))
+      assertMutationInvariant
+        "storage.writable_state_is_per_run"
+        ( dataBinds "first" == Just ["/project/.test-data/first:/var/lib/prodbox"]
+            && dataBinds "second" == Just ["/project/.test-data/second:/var/lib/prodbox"]
+        )
     it "matches the observed pinned kind node request only for its planned scope" $
       case (deploymentScope "/project" Test "run" 26443, mkIpLiteral "127.0.0.1", mkIpLiteral "::1") of
         (Right scope, Right ipv4, Right ipv6) -> do

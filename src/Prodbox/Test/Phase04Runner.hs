@@ -27,6 +27,7 @@ import Control.Exception
   , throwIO
   , try
   )
+import Control.Monad (when)
 import Data.Bits ((.&.))
 import Data.ByteString qualified as ByteString
 import Data.ByteString.Char8 qualified as ByteString8
@@ -67,12 +68,14 @@ import Prodbox.Control.AwsCredentialFlow
   ( readScopeCredentialLineage
   , reconcileLifecycleProviderCredentialWithFault
   )
+import Prodbox.Control.KindIntent (observeKindOwnerFamilyIntent)
 import Prodbox.Control.ScopeCredentialProvisioning
   ( ScopeProviderInstallFault (..)
   , observeLifecycleProviderTarget
   , observeScopeCompletedLifecycleProviderInstall
   , observeScopeLifecycleProviderInstallState
   )
+import Prodbox.Control.TestRunCleanup (registerSettledTestRun)
 import Prodbox.ControlPlane.AwsAdminProvisionerEndpoint
   ( AwsAdminProvisionerPhase (AwsAdminProvisionerAuthorized, AwsAdminProvisionerCompleted)
   )
@@ -105,6 +108,7 @@ import Prodbox.Test.Phase01Runner
   , scenarioReport
   )
 import Prodbox.Test.Qualification.SourceManifest (captureSourceIdentity)
+import Prodbox.Test.RunRegistration (settledRunOperation)
 import Prodbox.Test.ScenarioEvidence
   ( ScenarioBinding (..)
   , ScenarioBudget (..)
@@ -198,7 +202,8 @@ scenario variant selected projection = do
     (_, Left failure) -> writeOutputLine ("scenario entropy refused: " ++ failure) >> pure (ExitFailure 2)
     (Right source, Right randomBytes) -> do
       let second = 1000000000
-          budget = ScenarioBudget (started + 2400 * second) (started + 3000 * second) (1024 * 1048576) 1200000000 0
+          budget =
+            ScenarioBudget (started + 2400 * second) (started + 3000 * second) (1024 * 1048576) 1200000000 0 0
           artifacts =
             [ ("kind.tool", digest (maybe "" artifactDigest (bootstrapKindTool projection)))
             , ("node.archive", digest (maybe "" artifactDigest (bootstrapNodeArtifact projection)))
@@ -327,6 +332,7 @@ scenario variant selected projection = do
       deletedAgain <- runStep "replay delete" (public ["delete", "--yes"])
       survives <- independentClusterReady (bootstrapRuntimeSocket projection) root cluster
       -- Settle the local runtime through the supported Authority-backed lane.
+      removalOperation <- observeKindOwnerFamilyIntent projection
       controlDelete <- runStep "control delete" (public ["control", "delete", "--yes"])
       absent <- independentAbsence (bootstrapRuntimeSocket projection) cluster
       retained <- independentHostData root generation (bootstrapNodeArtifact projection)
@@ -429,7 +435,13 @@ scenario variant selected projection = do
         )
       reports <- mapM (publishScenario project) cases
       writeOutputLine (unlines (map fst reports))
-      pure (if all snd reports then ExitSuccess else ExitFailure 1)
+      registered <- case settledRunOperation (all snd reports) removalOperation of
+        Just operation ->
+          registerSettledTestRun projection operation (scenarioRunId (bindingFor 1 "credential-lifecycle"))
+        Nothing -> pure False
+      when (all snd reports && not registered) $
+        writeOutputLine "The successful scenario did not register its exact test root for cleanup."
+      pure (if all snd reports && registered then ExitSuccess else ExitFailure 1)
  where
   -- Exit and the known public refusal stage are evidence. Keep arbitrary
   -- subprocess diagnostics out of the scenario output.

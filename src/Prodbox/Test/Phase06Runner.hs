@@ -6,7 +6,7 @@
 module Prodbox.Test.Phase06Runner (runPhase06Scenario) where
 
 import Control.Exception (IOException, try)
-import Control.Monad (forM, unless)
+import Control.Monad (forM, unless, when)
 import Control.Monad.IO.Class (liftIO)
 import Control.Monad.Trans.Except (ExceptT (..), runExceptT, throwE)
 import Data.ByteString qualified as ByteString
@@ -15,6 +15,8 @@ import Data.Char (isAsciiLower, isDigit)
 import Data.IORef (newIORef, readIORef, writeIORef)
 import Data.List (isPrefixOf, nub, sort)
 import Data.Text qualified as Text
+import Data.Time.Calendar (addDays)
+import Data.Time.Clock (getCurrentTime, utctDay)
 import GHC.Clock (getMonotonicTimeNSec)
 import Prodbox.Aws.SigV4 (hexSha256)
 import Prodbox.CLI.Output (writeOutputLine)
@@ -31,11 +33,17 @@ import Prodbox.Config.BootstrapProjection
 import Prodbox.Config.DeploymentScope
   ( DeploymentEnvironment (Test)
   , scopeEnvironment
+  , scopeIdentifier
   , scopeKindName
   , scopeProjectAnchor
   , scopeRoot
   )
-import Prodbox.Config.KindPlan (kindPlanMappings, kindPlanRegistryMapping, renderKindConfig)
+import Prodbox.Config.KindPlan
+  ( PublicationMapping (publicationHostPort)
+  , kindPlanMappings
+  , kindPlanRegistryMapping
+  , renderKindConfig
+  )
 import Prodbox.Config.LocalPlatformSpec
   ( LocalPlatformSpec
   , localPlatformBootstrap
@@ -43,17 +51,30 @@ import Prodbox.Config.LocalPlatformSpec
   , localPlatformComponents
   , readLocalPlatformSpec
   )
+import Prodbox.Control.DiskReservationLedger (cleanupReserveBytes, withRunDiskReservation)
+import Prodbox.Control.KindIntent
+  ( observeKindOwnerFamilyIntent
+  )
 import Prodbox.Control.KindLease (KindLeaseOutcome (KindLeaseCompleted), withKindLease)
 import Prodbox.Control.OperatorInput (readSecretLine)
-import Prodbox.Control.PlatformCatalog (allPlatformComponents, componentName)
+import Prodbox.Control.PlatformCatalog
+  ( PlatformComponent (PlatformApi)
+  , PlatformNamespaceQuota (quotaPods)
+  , allPlatformComponents
+  , componentName
+  , platformNamespaceQuota
+  )
 import Prodbox.Control.PlatformObserve (observeReadyComponentIdentity)
 import Prodbox.Control.PlatformReconcile
   ( ReconcileContext (ctxKubeconfig, ctxScopeCurrent)
   , runPlatformKubectl
   , withScopedPlatformContext
   )
+import Prodbox.Control.PlatformRetainedStorage (admitRunDiskReservation)
 import Prodbox.Control.ScopePlatformAuthority (withScopePlatformAuthority)
 import Prodbox.Control.ServiceSupport (runWithEnvironment)
+import Prodbox.Control.TestRunCleanup (registerSettledTestRun)
+import Prodbox.Control.TestStorageInventory (admitRetainedBytes, writeRetentionRecord)
 import Prodbox.ControlPlane.LocalPlatformOperationClient (submitLocalPlatformOperation)
 import Prodbox.ControlPlane.LocalPlatformOperationProtocol
   ( LocalPlatformOperationRequest (LocalPlatformOperationObserveState)
@@ -72,9 +93,35 @@ import Prodbox.Test.Phase01Runner
   , readRandomBytes
   , scenarioReport
   )
+import Prodbox.Test.Phase06Dependency
+  ( observeApplicationIsolation
+  , observeFittedQuota
+  , observeQuotaBurst
+  , observeRedisPolicy
+  , redisOutage
+  )
+import Prodbox.Test.Phase06DiskReadings
+  ( admitEveryFilesystem
+  , filesystemMountOf
+  , renderDiskReadings
+  , withDiskReadings
+  )
 import Prodbox.Test.Phase06Edge (observeAuthenticatedRoutes, withSelectedLocalEdge)
+import Prodbox.Test.Phase06Endpoints
+  ( observeLoadBalancerEndpoint
+  , observeRegistryEndpoint
+  , observeRegistryLoad
+  )
+import Prodbox.Test.Phase06Gateway (observeGatewayClaim)
 import Prodbox.Test.Phase06Persistence (ApplicationKubernetes, observeApplicationPersistence)
+import Prodbox.Test.Phase06ServiceDeletion
+  ( ServiceDeletion (..)
+  , observeServiceDeletion
+  , observeServiceDiagnostics
+  , reportsRetainedLocalScope
+  )
 import Prodbox.Test.Qualification.SourceManifest (captureSourceIdentity)
+import Prodbox.Test.RunRegistration (settledRunOperation)
 import Prodbox.Test.ScenarioEvidence
   ( ScenarioBinding (..)
   , ScenarioBudget (..)
@@ -132,11 +179,33 @@ runPhase06Scenario selected = do
             independentAbsence (bootstrapRuntimeSocket bootstrap) (scopeKindName scope)
           if pathsVacant && runtimeVacant
             then do
-              unlock <- readSecretLine "Vault operator password for the disposable test deployment: "
-              maybe
-                (refuse "provide the test Vault operator password before starting")
-                (runCatalog absolute spec)
-                unlock
+              outcome <-
+                withRunDiskReservation
+                  (scopeProjectAnchor scope </> ".test-data" </> ".disk-reservations")
+                  (scopeKindName scope)
+                  coldLaunchDrawBytes
+                  cleanupReserveBytes
+                  ( \reserved -> do
+                      retainedCap <-
+                        admitRetainedBytes
+                          (scopeProjectAnchor scope </> ".test-data")
+                          (scopeIdentifier scope)
+                      dockerFilesystem <- filesystemMountOf "/var/lib/docker"
+                      -- The Docker data root may be a filesystem of its own, as
+                      -- may the one holding the shared store and evidence.
+                      written <-
+                        admitEveryFilesystem
+                          (\path -> admitRunDiskReservation path reserved coldLaunchDrawBytes)
+                          [root, dockerFilesystem, scopeProjectAnchor scope </> ".build"]
+                      pure (retainedCap >> written)
+                  )
+                  $ do
+                    unlock <- readSecretLine "Vault operator password for the disposable test deployment: "
+                    maybe
+                      (refuse "provide the test Vault operator password before starting")
+                      (runCatalog absolute spec)
+                      unlock
+              either refuse pure outcome
             else
               refuse
                 "the selected deployment already has runtime or lifecycle records, or absence is unobservable"
@@ -181,7 +250,14 @@ runCatalog selected spec unlock = do
               ( digest
                   "config validate; control reconcile; control services; test broker setup; authority deploy; reconcile --target local; app observations; control delete"
               )
-              (ScenarioBudget (started + 3000 * second) (started + 3300 * second) (1024 * 1048576) 1200000000 0)
+              ( ScenarioBudget
+                  (started + 3000 * second)
+                  (started + 3300 * second)
+                  (1024 * 1048576)
+                  1200000000
+                  0
+                  coldLaunchDrawBytes
+              )
           environment =
             [ ("PATH", "/usr/bin:/bin")
             , ("HOME", "/nonexistent")
@@ -193,6 +269,7 @@ runCatalog selected spec unlock = do
             outcome <- public seconds input arguments
             let succeeded = publicSucceeded outcome
             writePhaseProgress ("phase-06 " ++ label ++ if succeeded then " completed" else " failed")
+            unless succeeded $ writePhaseProgress ("phase-06 " ++ label ++ " detail: " ++ failureDetail outcome)
             pure (if succeeded then Right () else Left label)
           command label seconds = step label seconds ByteString.empty
           password = unlock <> "\n"
@@ -202,9 +279,24 @@ runCatalog selected spec unlock = do
       if not (publicSucceeded validated)
         then writePhaseProgress "phase-06 selected config validation failed" >> pure (ExitFailure 2)
         else do
-          let sameSpecification = do
+          expectedComponents <- newIORef (localPlatformComponents spec)
+          let readComponents = do
                 current <- readLocalPlatformSpec selected
-                pure (either (const False) (== spec) current)
+                pure (either (const Nothing) (Just . localPlatformComponents) current)
+              -- The service-deletion step is the only writer of the
+              -- expected selection, and only after a public delete.
+              sameSpecification = do
+                current <- readLocalPlatformSpec selected
+                expected <- readIORef expectedComponents
+                pure $ either (const False) (matchesExpected expected) current
+              -- Until a public delete the selection must be byte-for-byte the
+              -- original; afterwards the same bootstrap with exactly the
+              -- expected components.
+              matchesExpected expected current
+                | expected == localPlatformComponents spec = current == spec
+                | otherwise =
+                    localPlatformBootstrap current == localPlatformBootstrap spec
+                      && localPlatformComponents current == expected
           recoveryRequired <- newIORef False
           applicationPending <- newIORef False
           let withKubernetes :: ApplicationKubernetes
@@ -243,7 +335,9 @@ runCatalog selected spec unlock = do
                 step "recreated broker baseline" 180 password ["control", "broker-baseline"]
                 command "recreated Authority deploy" 180 ["control", "authority-deploy"]
                 reconcileApplication "recreated local application"
-          attempted <- timeout 3000000000 $ runExceptT $ do
+          -- Run root, Docker data root and evidence location.
+          dockerFilesystem <- filesystemMountOf "/var/lib/docker"
+          (attempted, diskReadings) <- withDiskReadings [root, dockerFilesystem, project </> ".build"] $ timeout 3000000000 $ runExceptT $ do
             command "kind reconcile" 600 ["control", "reconcile"]
             ready <- liftIO (independentClusterReady socket root cluster)
             if ready then pure () else throwE "independent kind observation"
@@ -263,6 +357,43 @@ runCatalog selected spec unlock = do
                           observeReadyComponentIdentity (ctxScopeCurrent context) (ctxKubeconfig context) cache component
                         pure (either (const False) (const True) observed)
                     )
+            gatewayClaim <-
+              liftIO $
+                withKubernetes $ \kubeconfig _ ->
+                  observeGatewayClaim kubeconfig (root </> "platform-kube-cache")
+            liftIO $ writePhaseProgress $ case gatewayClaim of
+              Left failure -> "phase-06 Gateway claim: " ++ failure
+              Right () -> "phase-06 Gateway holds the single active claim"
+            platformEndpoints <- liftIO $ do
+              registry <-
+                case kindPlanRegistryMapping (bootstrapKindPlan bootstrap) of
+                  Just mapping -> do
+                    answered <- observeRegistryEndpoint (publicationHostPort mapping)
+                    either (pure . Left) (const (observeRegistryLoad (publicationHostPort mapping) 64)) answered
+                  Nothing -> pure (Left "no registry publication was selected")
+              balancer <- withKubernetes $ \_ kube -> observeLoadBalancerEndpoint kube
+              pure (registry >> balancer)
+            liftIO $ writePhaseProgress $ case platformEndpoints of
+              Left failure -> "phase-06 platform endpoints: " ++ failure
+              Right () -> "phase-06 registry and load-balancer endpoints answered"
+            redisPolicy <- liftIO (withKubernetes $ \_ kube -> observeRedisPolicy kube)
+            liftIO $ writePhaseProgress $ case redisPolicy of
+              Left failure -> "phase-06 Redis policy: " ++ failure
+              Right () -> "phase-06 Redis admits its caller and refuses another namespace"
+            isolation <- liftIO (withKubernetes $ \_ kube -> observeApplicationIsolation kube)
+            liftIO $ writePhaseProgress $ case isolation of
+              Left failure -> "phase-06 application isolation: " ++ failure
+              Right () -> "phase-06 application namespaces carry policies and the registry has no egress"
+            fitted <- liftIO (withKubernetes $ \_ kube -> observeFittedQuota kube)
+            liftIO $ writePhaseProgress $ case fitted of
+              Left failure -> "phase-06 fitted quota: " ++ failure
+              Right reading -> "phase-06 fitted quota: " ++ reading
+            quotaBurst <-
+              liftIO
+                (withKubernetes $ \_ kube -> observeQuotaBurst kube (fromIntegral (quotaPods platformNamespaceQuota)))
+            liftIO $ writePhaseProgress $ case quotaBurst of
+              Left failure -> "phase-06 transient worker burst: " ++ failure
+              Right () -> "phase-06 simultaneous transient workers were refused at the namespace quota"
             edge <- liftIO $
               withKubernetes $ \_ kube -> runExceptT $ do
                 ca <-
@@ -298,8 +429,16 @@ runCatalog selected spec unlock = do
                     <$> withSelectedLocalEdge
                       https
                       ca
-                      (\manager origin -> observeAuthenticatedRoutes manager origin credentials session)
-            let protocol = either (const False) (const True) edge
+                      ( \manager origin ->
+                          observeAuthenticatedRoutes (redisOutage kube) manager origin credentials session
+                      )
+            let protocol =
+                  either (const False) (const True) edge
+                    && gatewayClaim == Right ()
+                    && platformEndpoints == Right ()
+                    && redisPolicy == Right ()
+                    && isolation == Right ()
+                    && quotaBurst == Right ()
             liftIO $ writePhaseProgress $ case edge of
               Left failure -> "phase-06 authenticated edge: " ++ failure
               Right measured -> "phase-06 authenticated load " ++ show measured
@@ -318,7 +457,77 @@ runCatalog selected spec unlock = do
             liftIO $ case storage of
               Left failure -> writePhaseProgress ("phase-06 persistence observer: " ++ failure)
               Right () -> writePhaseProgress "phase-06 PostgreSQL, MinIO and Pulsar data survived kind recreation"
-            pure (componentObservations, protocol, storage == Right (), fixtureCleanup == Right ())
+            diagnostics <-
+              if storage == Right ()
+                then liftIO $ observeServiceDiagnostics $ \arguments -> do
+                  outcome <- public 600 ByteString.empty (["admin", "services"] ++ arguments)
+                  pure $ case outcome of
+                    Right (_, output, _) | publicSucceeded outcome -> Just output
+                    _ -> Nothing
+                else pure (Left "service diagnostics were not attempted")
+            liftIO $ writePhaseProgress $ case diagnostics of
+              Left failure -> "phase-06 service diagnostics: " ++ failure
+              Right () -> "phase-06 service diagnostics and explicit Registry restart answered"
+            deletion <-
+              if storage == Right ()
+                then liftIO $ do
+                  writeIORef applicationPending True
+                  observeServiceDeletion
+                    ServiceDeletion
+                      { deletionDelete = \name ->
+                          publicSucceeded
+                            <$> public 600 ByteString.empty ["admin", "services", "delete", name, "--yes"]
+                      , deletionReconcile =
+                          either (const False) (const True)
+                            <$> runExceptT (reconcileApplication "repeat reconcile after removal")
+                      , deletionSelected = readComponents
+                      , deletionAccept = \expected -> do
+                          current <- readComponents
+                          let matches = current == Just expected
+                          when matches (writeIORef expectedComponents expected)
+                          pure matches
+                      , deletionKubectl = \arguments input ->
+                          withKubernetes $ \_ kube -> kube arguments input
+                      , deletionApiReady =
+                          either (const False) (const True)
+                            <$> observeLocalScope
+                              bootstrap
+                              project
+                              sameSpecification
+                              ( \context ->
+                                  either (Left . show) (const (Right ()))
+                                    <$> observeReadyComponentIdentity
+                                      (ctxScopeCurrent context)
+                                      (ctxKubeconfig context)
+                                      cache
+                                      PlatformApi
+                              )
+                      }
+                else pure (Left "service removal was not attempted")
+            liftIO $ writePhaseProgress $ case deletion of
+              Left failure -> "phase-06 service removal: " ++ failure
+              Right () -> "phase-06 removed services stayed absent after repeat reconcile"
+            ordinaryDelete <-
+              if deletion == Right ()
+                then liftIO $ do
+                  outcome <- public 600 ByteString.empty ["delete", "--yes"]
+                  stillReady <- independentClusterReady socket root cluster
+                  pure $ case outcome of
+                    Right (_, output, _)
+                      | publicSucceeded outcome && reportsRetainedLocalScope output && stillReady ->
+                          Right ()
+                    _ -> Left "ordinary delete did not report and keep the local scope"
+                else pure (Left "ordinary delete was not attempted")
+            liftIO $ writePhaseProgress $ case ordinaryDelete of
+              Left failure -> "phase-06 ordinary delete: " ++ failure
+              Right () -> "phase-06 ordinary delete reported and kept the local scope"
+            pure
+              ( componentObservations
+              , protocol && diagnostics == Right () && deletion == Right () && ordinaryDelete == Right ()
+              , storage == Right ()
+              , fixtureCleanup == Right ()
+              )
+          mapM_ (writePhaseProgress . ("phase-06 " ++) . renderDiskReadings) diskReadings
           let result = maybe (Left "catalog scenario deadline") id attempted
           primaryEnd <- getMonotonicTimeNSec
           stable <- sameSpecification
@@ -329,6 +538,7 @@ runCatalog selected spec unlock = do
               then observeApplicationQuiescence bootstrap project sameSpecification
               else pure (not applicationUncertain)
           let held = fixturesHeld || not quiescent
+          removalOperation <- observeKindOwnerFamilyIntent bootstrap
           cleanup <-
             if stable && not held
               then public 300 ByteString.empty ["control", "delete", "--yes"]
@@ -373,7 +583,22 @@ runCatalog selected spec unlock = do
                 )
                 (componentObservations ++ [protocolObserved, storageObserved, fixtureRetired, absent, retained])
           writePhaseProgress message
-          pure (if ok then ExitSuccess else ExitFailure 1)
+          registered <- case settledRunOperation ok removalOperation of
+            Just operation -> registerSettledTestRun bootstrap operation (scenarioRunId binding)
+            Nothing -> pure False
+          unless ok $ do
+            today <- utctDay <$> getCurrentTime
+            retentionRecorded <-
+              writeRetentionRecord
+                root
+                "phase-06"
+                (show primary ++ " " ++ show cleanupStatus)
+                (addDays 14 today)
+            unless retentionRecorded $
+              writePhaseProgress "phase-06 could not record why its failed test root is retained"
+          unless (not ok || registered) $
+            writePhaseProgress "phase-06 passed but did not register its exact test root for cleanup"
+          pure (if ok && registered then ExitSuccess else ExitFailure 1)
     _ ->
       writePhaseProgress "phase-06 could not bind the source, executable and test identity"
         >> pure (ExitFailure 2)
@@ -388,6 +613,15 @@ runCatalog selected spec unlock = do
   cache = root </> "platform-kube-cache"
   artifactIdentity :: (BootstrapProjection -> Maybe ArtifactDeclaration) -> String
   artifactIdentity select = maybe "" artifactDigest (select bootstrap)
+
+-- | A bounded, single-line account of a failed public command: its exit code
+-- and the start of its diagnostic stream, never its standard output.
+failureDetail :: Either String (Int, String, String) -> String
+failureDetail result = case result of
+  Right (code, _, diagnostic) -> "exit " ++ show code ++ ": " ++ take 400 (map flatten diagnostic)
+  Left failure -> "unavailable: " ++ take 400 failure
+ where
+  flatten character = if character == '\n' || character == '\r' then ' ' else character
 
 publicSucceeded :: Either String (Int, String, String) -> Bool
 publicSucceeded result = case result of
@@ -450,3 +684,10 @@ scopedRead kube label arguments = ExceptT $ do
   pure $ case value of
     Right (0, output, _) -> Right (BS8.pack output)
     _ -> Left label
+
+-- | The cold full-catalog draw recorded before BookKeeper stalled. Admission
+-- adds BookKeeper's write floor, giving the 29,460,000,000-byte lower bound
+-- recorded in the Phase 6 storage entry. It is a minimum until a complete cold
+-- replay measures the peak (P06-T09).
+coldLaunchDrawBytes :: (Num a) => a
+coldLaunchDrawBytes = 16970000000

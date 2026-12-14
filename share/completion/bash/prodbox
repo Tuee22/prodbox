@@ -151,7 +151,7 @@ _prodbox()
         words="list status logs"
         ;;
       "test")
-        words="list status cleanup init run all lint unit integration"
+        words="list status cleanup storage init run all lint unit integration"
         ;;
       "test integration")
         words="all cli dns-aws aws-eks env gateway-daemon gateway-pods control-plane-counterexample teardown-recovery certificate-scope clean-room-handoff cascade-qualification cascade-qualification-receipt aws-lifecycle-receipt aws-lifecycle ha-rke2-aws lifecycle pulumi eks-volume-rebind charts-storage charts-platform resource-guardrails daemon-bootstrap pulsar-broker charts-vscode charts-api charts-websocket admin-routes public-dns keycloak-invite sealed-vault"

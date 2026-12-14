@@ -42,7 +42,12 @@ import Prodbox.Config.BootstrapProjection
   , bootstrapRootGeneration
   , bootstrapScope
   )
-import Prodbox.Config.DeploymentScope (scopeKindName, validRootGeneration, withScopeRootDescriptor)
+import Prodbox.Config.DeploymentScope
+  ( scopeKindName
+  , scopeRoot
+  , validRootGeneration
+  , withScopeRootDescriptor
+  )
 import Prodbox.Control.KindNodeBootstrap
   ( JournalRecordObservation (..)
   , observeJournalRecord
@@ -129,8 +134,20 @@ matches bootstrap name commitment record =
     && validBackupName name
     && validStage (restoreStage record)
 
+-- | A scope whose root does not exist yet cannot hold an active restore
+-- record, so it is idle. Any other unobservable state is not.
 managementRestoreIdle :: BootstrapProjection -> IO Bool
-managementRestoreIdle bootstrap = (== JournalRecordMissing) <$> observeJournalRecord bootstrap activeRecord
+managementRestoreIdle bootstrap = do
+  observed <- observeJournalRecord bootstrap activeRecord
+  case observed of
+    JournalRecordMissing -> pure True
+    JournalRecordUnobservable -> rootAbsent (scopeRoot (bootstrapScope bootstrap))
+    JournalRecordObserved _ -> pure False
+
+rootAbsent :: FilePath -> IO Bool
+rootAbsent path = do
+  status <- try (Files.getSymbolicLinkStatus path)
+  pure (either isDoesNotExistError (const False) (status :: Either IOException Files.FileStatus))
 
 -- | A secret-free operation identity derived from the exact retained staging
 -- transaction and scope. Show and resume never publish the backup commitment.

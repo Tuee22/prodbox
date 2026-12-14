@@ -29,6 +29,6 @@ The current queue is [Resume Here](../../DEVELOPMENT_PLAN/README.md#resume-here)
 
 ## Non-versioned evidence
 
-Existing `.build/sprint-*` and other operational artifacts may contain inputs needed to reproduce old failures. They are not removed by this Markdown refactor. Before deleting them, L20/B rows require an availability/retention manifest, source/build/contract binding and an explicit remover. Never ingest or hash plaintext secret fixture/data roots to create such a manifest. A missing local artifact is unavailable evidence, not proof of cleanup or migration.
+Local operational artifacts under `.build` and `.test-data` are transient (operator decision 2026-12-14): the phase files' high-level validation summaries and this history are the record, and no reproduction input is retained. Never ingest or hash plaintext secret fixture/data roots. A missing local artifact is neither proof of cleanup nor proof of migration. Current evidence follows [Storage → Host disk budget and retention](../engineering/storage.md#host-disk-budget-and-retention). The `.build/sprint-*` inputs cited by L20 and B001–B012 are absent from the development checkout.
 
 Historical snapshots may quote links, source paths and executable examples that were valid only at their original revision. Keep such quotations separate from active link/command validation; all active documents still require resolving links and honest current/target applicability.

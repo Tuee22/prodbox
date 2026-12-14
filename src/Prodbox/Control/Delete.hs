@@ -153,6 +153,7 @@ import Prodbox.Control.KindNodeCreateIntent
   , KindNodeRemoveResultObservation (..)
   , KindNodeRemoveResultWrite (..)
   , kindNodeCreateDaemon
+  , nodeRemovalMayRetry
   , observeKindNodeCreateAttempt
   , observeKindNodeCreateResult
   , observeKindNodeRemoveControl
@@ -1002,6 +1003,14 @@ deleteNewTestIdentity bootstrap
                               (DockerConnectedInfoCompleted (NodeRemoveActionAttemptRefused NodeRemoveAttemptAlreadyExists))
                             ) ->
                             withRecoveredConnectedKindNodeRemoveGuarded bootstrap operation admitted admitNode
+                        -- A daemon error or unconfirmed reply is not absence: remove
+                        -- the same exact node once more on the retry record.
+                        KindOperationCallbackReturned
+                          ( DockerPeerCompleted
+                              (DockerConnectedInfoCompleted (NodeRemoveActionReturned reply _))
+                            )
+                            | nodeRemovalMayRetry (NodeRemoveResultObserved reply) ->
+                                withRecoveredConnectedKindNodeRemoveGuarded bootstrap operation admitted admitNode
                         _ -> pure first
                       verified <- verifyPriorNode admitted operation intent containerId
                       pure

@@ -129,6 +129,7 @@ data CommandRequest
   | RunTestList
   | RunTestStatus String
   | RunTestCleanup String
+  | RunTestStorage
   | ShowCommands CommandListingFormat
   | ShowHelp [String]
   deriving (Eq, Show)

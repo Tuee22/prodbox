@@ -8,13 +8,13 @@
 > **Purpose**: A cheap real owned cloud family can be created, used, interrupted, recovered and deleted through the same public engine, with observer sensitivity proven independently.
 
 **Phase**: 5
-**State**: Complete
+**State**: Active
 **Prerequisites**: Phase 4 complete; same real account/region and fixed small resource/spend budget. No EKS, SES or public DNS is required.
 **Acceptance**: A05-01, A05-02, A05-03, A05-04, A05-05 in [acceptance_cases.md](acceptance_cases.md).
 **Critical mutations**: M07, M08 in [mutation_cases.md](mutation_cases.md).
 **Owned removals**: L11 and L22 in [legacy_tracking_for_deletion.md](legacy_tracking_for_deletion.md).
 **Inherited removals**: B081 in [legacy_tracking_for_deletion.md](legacy_tracking_for_deletion.md).
-**Evidence**: Two consecutive real AWS cycles passed with exact cleanup. The required isolated mutations, affected earlier cases, canonical gate and owned removals are complete. [Phase 5 validation record](evidence/phase_05_validation_2026_12_07.md).
+**Evidence**: Two consecutive real AWS cycles passed with exact cleanup. The required isolated mutations, affected earlier cases, canonical gate and owned removals are complete. [Phase 5 validation record](evidence/phase_05_validation_2026_12_07.md). Reopened on 2026-12-14 for a rerun under the Phase 1 storage lifecycle; local test artifacts are not retained, and the dated entries are the record.
 
 [Resume from the numerical queue](README.md#resume-here). Follow [development_plan_standards.md](development_plan_standards.md); this file owns its tasks and closure, not another queue.
 
@@ -32,6 +32,7 @@ Only capabilities delivered through this phase may be active in its public comma
 - [x] **P05-T04** — Implement scoped admin AWS policy/quota inspection, configured quota request/status and digest-bound recovery plan/apply for the delivered family. Use the closed native interpreter for C005/C006 and retire the legacy quota prompt and elevated subprocess execution under L22.
 - [x] **P05-T05** — Run actual create/use/delete/repeat and interrupted/corrupt-checkpoint/denied-inventory/residue cases. Complete two consecutive audit-clean cycles under one declared build within the campaign protocol.
 - [x] **P05-T06** — Kill M07/M08 using recorded provider-boundary fixtures and unchanged assertions, then separately run real unmodified provider scenarios. Retire this family’s old provider and harness cleanup dispatch.
+- [ ] **P05-T07** — Revalidate under the lifecycle. Run `test run phase-05` and `test run aws-lifecycle-canary` through admission before creation, with automatic retirement once AWS retirement reads back. Confirm that a failed AWS-reaching root stays held under Phase 4's classification. Rerun the M07 and M08 variants whose bound files changed, and pass the canonical gate.
 
 ## Implementation notes
 
@@ -1011,6 +1012,17 @@ unchanged mutation results, two clean live cycles and all owned
 removals satisfy the phase completion criteria.
 [Validation evidence](evidence/phase_05_validation_2026_12_07.md).
 
+**2026-12-14 — Reopened for a rerun under the storage lifecycle.**
+[Phase 1](phase_01_cli_contexts_kind_and_evidence.md) reopened on 2026-12-14, and Phases 2 to 4 with it, so this phase's
+completion claim now waits on them. Its own work is a rerun.
+
+The 2026-12-07 hand actions had altered its qualifying roots `run-9bafd633…` and
+`run-a032d3fc…`. The 2026-12-14 one-off cleanup retired both after their
+mirrors confirmed AWS retirement. The summaries above are the record of those
+cycles. P04-T08's recoverable unlock also changes
+`src/Prodbox/Test/Phase05Runner.hs`.
+
+
 ## Real acceptance and independent observation
 
 Run the built operator against a fresh, explicitly selected test config through `prodbox test run phase-05`. The runner drives the public lifecycle, quota and digest-bound recovery commands, invokes the accepted credential prerequisites, and checks the adverse controls and independent cleanup.
@@ -1037,7 +1049,9 @@ Dangerous mutants execute offline in an isolated non-secret snapshot. They recei
 
 The exact storage-canary S3 bucket, objects/versions/delete markers, scoped credential generations and quota/recovery requests. The legacy three-EC2 test stack is not created or required by this phase. Clean all introduced families and observe terminal absence; an approved quota request is recorded distinctly from deployed-resource absence.
 
-Keep a bounded primary result and cleanup result separately. Preserve the run/operation ID and necessary credentials/custody on incomplete cleanup. Do not delete the test root to hide residue and do not repair resources by hand to qualify a run.
+Host storage: AWS-bearing test roots follow Phase 4's holds; a passing run's root retires once its AWS retirement reads back ([storage contract](../documents/engineering/storage.md#host-disk-budget-and-retention)).
+
+Keep a bounded primary result and cleanup result separately. On incomplete cleanup the root stays held with its credentials and custody until prodbox settles it; summarize the failure here, and do not repair resources by hand to qualify a run.
 
 ## Documentation and removal obligations
 
@@ -1051,12 +1065,13 @@ Update implemented correspondence and generated references as the active slice c
 
 ## Completion record
 
-- [x] All implementation tasks and owned acceptance cases passed.
-- [x] Source/binary/image/config identity, independent observations, budgets and evidence availability are recorded without secret values.
-- [x] Required source mutations are killed by intended assertions or carry reviewed equivalence evidence; no invalid/inconclusive substitute is counted.
-- [x] Exact resource/credential/worker cleanup and retained-state obligations are terminal for the declared live scopes.
+- [ ] All implementation tasks and owned acceptance cases passed, including the 2026-12-14 rerun under the Phase 1 lifecycle.
+- [ ] Source/binary/image/config identity, independent observations, budgets and the high-level validation summary are recorded without secret values.
+- [ ] Required source mutations are killed by intended assertions or carry reviewed equivalence evidence, including the variants whose bound files changed; no invalid/inconclusive substitute is counted.
+- [ ] Exact resource/credential/worker cleanup and retained-state obligations are terminal for the declared live scopes.
 - [x] Owned legacy removals and documentation/generated-reference updates are complete.
-- [x] Canonical gate and cumulative relevant regressions pass; no hand action is used as qualifying evidence.
+- [ ] Canonical gate and cumulative relevant regressions pass; no hand action is used as qualifying evidence.
+- [ ] Host storage holds: both Phase 5 suites admit before creating anything, a passing run leaves no root, and a failed AWS-reaching root stays held until settled.
 
 Real cloud creation/recovery/deletion and ordinary repeat no-op work with independent inventory and credentials retired. A later EKS adapter neither supplies nor blocks this proof.
 

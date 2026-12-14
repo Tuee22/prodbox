@@ -8,13 +8,13 @@
 > **Purpose**: The real public control/context slice creates and diagnoses isolated kind environments whose host-backed data survives node loss, and a bounded evidence/mutation runner detects fabricated results.
 
 **Phase**: 1
-**State**: Complete
+**State**: Active
 **Prerequisites**: Phase 0 complete; supported Linux host and pinned container-runtime/kind prerequisites. No Vault, cloud account, SES, public domain, or later runtime adapter is required.
-**Acceptance**: A01-01, A01-02, A01-03, A01-04, A01-05, A01-06, A01-07, A01-08 in [acceptance_cases.md](acceptance_cases.md).
-**Critical mutations**: M00, M01, M02 in [mutation_cases.md](mutation_cases.md).
-**Owned removals**: L04, L05 in [legacy_tracking_for_deletion.md](legacy_tracking_for_deletion.md).
+**Acceptance**: A01-01, A01-02, A01-03, A01-04, A01-05, A01-06, A01-07, A01-08, A01-09, A01-10 in [acceptance_cases.md](acceptance_cases.md).
+**Critical mutations**: M00, M01, M02, M16 in [mutation_cases.md](mutation_cases.md).
+**Owned removals**: L04, L05, L23, L26, L27 in [legacy_tracking_for_deletion.md](legacy_tracking_for_deletion.md).
 **Inherited removals**: B020, B021, B039, B055 in [legacy_tracking_for_deletion.md](legacy_tracking_for_deletion.md).
-**Evidence**: [Closure evidence](evidence/phase_01_closure_2026_11_25.md) indexes the current acceptance, mutations and cleanup. [Earlier validation](evidence/phase_01_validation.md) remains attributable to its original builds. L04 and L05 are closed for their new-install scope, and L14, L16 and L18 own the legacy routes.
+**Evidence**: [Closure evidence](evidence/phase_01_closure_2026_11_25.md) indexes the 2026-11-25 acceptance, mutations and cleanup. [Earlier validation](evidence/phase_01_validation.md) remains attributable to its original builds. L04 and L05 are closed for their new-install scope, and L14, L16 and L18 own the legacy routes. The 2026-12-14 reopening and its results are summarized in the dated entries below; local test artifacts are not retained, and the dated entries are the record.
 
 [Resume from the numerical queue](README.md#resume-here). Follow [development_plan_standards.md](development_plan_standards.md); this file owns its tasks and closure, not another queue.
 
@@ -12969,6 +12969,104 @@ documentation check and `git diff --check`. No container or mutant was run.
 
 - [x] **P01-T08** — Provide supported test preparation for the pinned kind executable and node OCI archive, including bounded acquisition, digest/read-back verification and exact scoped import; the public harness prepares its own declared prerequisites without hand-created Docker images. Both clean A01-08 runs verified retained artifacts through recreation and exercised changed, missing and foreign inputs before effects.
 
+**2026-12-14 — Reopened: the test storage lifecycle belongs here.**
+Development stopped again and again because the host disk filled. Since
+2026-11-26 the plan recorded 87 disk stalls, refusals, prunes and hand
+reclamations. On 2026-12-13 an agent then stopped for about 1,900 turns at
+23.6 GB free against a 29.5 GB Phase 6 launch need. The cause was ordering, not
+capacity. This phase introduces test roots, kind node volumes and networks,
+imported node and kind artifacts, scenario evidence, result artifacts and
+mutation campaigns, but their bounded lifecycle was deferred: retiring a
+Phase 1 root needed Phase 3's retirement code, and the 2026-12-08 storage
+policy then placed admission, retirement and reclamation for every phase in
+Phase 6. A later phase therefore owned the cleanup of resources that earlier
+phases create, and earlier phases could not be revalidated without it. The
+[standards](development_plan_standards.md#execution-order-and-authority) say
+a phase must not need later code to validate or close, and that every phase
+cleans up the resource families it introduces. So the generic lifecycle moves
+here. P06-T07, P06-T09 and P06-T10 as written on 2026-12-08 become P01-T09 to
+P01-T11. The reruns that Phase 6 owed for Phases 1 to 5 move into those phases.
+Phases 2 to 5 reopen for their own extensions and reruns, and Phase 6 keeps
+only platform storage.
+
+The operator recorded four decisions on the same day:
+- test results are transient, and the phase files' high-level validation
+  summaries are the record
+  ([AGENTS.md → Autonomous test cleanup](../AGENTS.md#autonomous-test-cleanup));
+- the host stays on its single SSD;
+- agents never touch other tools' data;
+- storage is never a question for the user.
+
+Most of the code this reopening owns already exists from the Phase 6 slices of
+2026-12-08 to 2026-12-12: `src/Prodbox/Control/DiskReservationLedger.hs`,
+`src/Prodbox/Control/TestRunCleanup.hs`,
+`src/Prodbox/Control/WorkloadRemoval.hs`,
+`src/Prodbox/Control/TestStorageInventory.hs`,
+`src/Prodbox/Test/FreshTestRoot.hs`, `src/Prodbox/Test/RunRegistration.hs` and
+`src/Prodbox/Test/MutationDependencyRetirement.hs`. That code is reused,
+corrected where the 2026-12-14 audit found defects, and validated here. One more
+fix belongs to this phase: the kind node-removal retry after a 5xx daemon reply
+(`nodeRemovalMayRetry` in `src/Prodbox/Control/KindNodeCreateIntent.hs`). It
+landed under Phase 6 on 2026-12-12, but it changes this phase's kind adapter, so
+the reruns below revalidate it.
+
+The 2026-12-14 audit found these defects; the tasks below fix them:
+- admission ran only for Phase 6, and only after the root existed, so refusals
+  leaked roots;
+- no runner retired its root after passing, and Phase 1's second scope leaked a
+  root on every run;
+- citations, retention records and manifests could only grow: the code never
+  read a review date and treated any Markdown mention as permanent protection;
+- campaigns with an inconclusive case kept their dependency copies forever;
+- runtime builds and failed runs' node volumes leaked;
+- the agent rules ended in a stop for the operator.
+
+**2026-12-14 — One-off host cleanup (operator-authorized hand action).**
+Available space on `/` rose from 23,516,065,792 to 112,829,120,512 bytes, and
+use fell from 91 to 53 percent.
+
+1. **Keep-tag.** The digest-only base `ubuntu@sha256:9c7f200c…` was tagged
+   `prodbox-keep/ubuntu:9c7f200c07e3` and read back.
+2. **Runtime builds.** Five stale `prodbox-runtime:phase2-*` builds were removed
+   by exact tag, keeping the newest (1,448,124,416 bytes).
+3. **Node volumes.** `control delete --yes` refused on the two failed
+   `phase-02` roots with "node absence needs an owned, recoverable positive
+   control: AbsencePlanMissing", because their nodes had been removed by hand.
+   The two leaked kind node volumes were therefore removed by their exact
+   recorded names after their labels matched (6,389,616,640 bytes).
+4. **`.build`.** Result artifacts were removed: 174 phase directories, 1,427
+   loose files, 46 canary archives, scratch, and the dependency copies and
+   workspaces of 9 campaigns (28,090,187,776 bytes). Build output, the binary,
+   style tools, the image and chart stores, scenario evidence, campaign records
+   and the four held roots' unlock inputs were kept.
+5. **Test roots.** 99 settled test roots were retired (51,921,287,989 bytes)
+   through the amended container step, each in one script invocation with
+   in-container identity recheck:
+   - 23 with neither journal nor credentials;
+   - 14 never admitted;
+   - 3 formerly retained or protected;
+   - 19 whose AWS retirement is confirmed;
+   - 40 config-less husks named by earlier hand actions.
+
+Nineteen held roots (30,705,781,401 bytes) and their 11 networks remain; the
+[Phase 4](phase_04_ephemeral_credentials.md) entry of the same day lists them.
+A metadata-only outer observer showed no change outside this scope.
+
+P01-T10 owns the gap the volume step exposed: `control delete` cannot settle a
+root whose node was removed outside prodbox, so the retirement path must accept
+exact recorded-ID absence for such a root.
+
+- [ ] **P01-T09** — Reserve disk before effects. Every `test run` suite and mutation campaign reserves a measured per-filesystem demand before it creates anything: the run root, the container data root resolved from the daemon's `DockerRootDir`, `.build` and the node-archive staging directory. Demands come from recorded peaks (a per-suite demand module, proposed), never from hand thresholds; later phases add their components' write thresholds to the same reservation. A shortfall first runs reclamation (P01-T11) and re-admits; a refusal creates nothing and names observed, required and reserved bytes per filesystem and the remedy. Concurrent reservations count, and each admitted run holds a physical cleanup reserve until its own cleanup. Extends `src/Prodbox/Control/DiskReservationLedger.hs` into `src/Prodbox/Test/FreshTestRoot.hs` and Phase 1's own preparation. Removes L26.
+- [ ] **P01-T10** — Retire test roots automatically. At the end of `test run`, a passing run registers and retires its roots, second scopes included, through `test cleanup RUN_ID`. Control removal is read back, then the tree is removed. Entries written by workloads under other UIDs are removed through one disposable container that runs a digest-pinned local image kept by a local keep-tag, binds only the exact root and rechecks its identity before acting. A never-started or preparation-failed root retires itself. A failed run's settled root enters the failed-root window (3 days; newest per suite and failure class; 10 GB over window roots; the cap never refuses admission by itself), and the owning phase file summarizes its outcome. A root holding records this phase cannot classify (an Authority journal, custody or credentials) is held until the phase that introduced them classifies it. Removes L23.
+- [ ] **P01-T11** — Reclaim autonomously and keep artifacts transient. Add `prodbox test reclaim [--needed BYTES]` (target; its command-disposition row lands with the leaf). It runs the reclamation order of the [storage contract](../documents/engineering/storage.md#host-disk-budget-and-retention):
+  1. prodbox's own Docker objects by exact ID, keep-tagging digest-only images first, never touching another project's objects and never running `builder`, `system`, `network` or `volume` prune;
+  2. result artifacts and scratch past their age or cap;
+  3. dependency caches of quiescent campaigns, whatever their verdict;
+  4. settled roots, oldest first.
+
+  `test storage` reports every class's bytes, reclaimable bytes and blockers. Every `test run` and campaign ends with a steady-mode reclaim, and a high-water trigger runs it before admission would refuse. Run artifacts go under a product-owned `.build/scratch/` with a checked never-sweep list. Mutation campaigns load the pinned node image through the node-archive path instead of refusing, and A01-08 removes it by exact ID as fixture setup. The mounted-root refusal is exercised without privilege through an unprivileged `snapfuse` mount of a `mksquashfs` image. Removes L27.
+- [ ] **P01-T12** — Revalidate under the lifecycle. Rerun `test run phase-01` (A01-01 to A01-08) and a bounded A01-07 campaign through admission and automatic retirement. Run A01-09 and A01-10, kill M16's variants and pass the canonical gate. Record the measured Phase 1 demand and the host budget (caps, held roots, one admitted run and write thresholds within the filesystem) as a dated summary.
+
 ## Real acceptance and independent observation
 
 After implementing the active slice, run the built operator against explicit owned configs through `prodbox test run phase-01`. This target scenario includes prior accepted cases and the new cases listed below; the runner is delivered in Phase 1. Invoke actual public handlers rather than a second harness-only bring-up/cleanup implementation.
@@ -12983,12 +13081,16 @@ The linked catalog defines the exact real workflow and observer for each case:
 - [x] **A01-06** — the retained ordinary report and the fabricated, missing, stale and wrong-scope controls passed in the clean-runtime run.
 - [x] **A01-07** — Campaign `1783840184764378` supplied 27 intended compiled kills, the survivor and the invalid-build control. Replay `1827568496146719` supplied the typed timeout calibration. Independent read-backs confirmed worker, quota volume and workspace retirement for all 30 qualifying cases.
 - [x] **A01-08** — empty-runtime preparation, exact pinned artifacts, adverse inputs, replacement and independently observed removal passed in clean-runtime evidence `f0d4fa82d6cf765c4407d1bdae6c6e5d`.
+- [ ] **A01-09** — disk admission before any root exists, concurrent reservations, automatic retirement of passing runs including workload-owned data and second scopes, the failed-root window, identity, mount and hold refusals, and interrupted retirement.
+- [ ] **A01-10** — autonomous reclamation in the declared order before refusal, holds and foreign objects untouched under an outer observer, keep-tag protection, the on-demand node image for campaigns, and refusal with the inventory when nothing is reclaimable.
+
+A01-01 to A01-08 keep their 2026-11-25 results; P01-T12 reruns them once under the 2026-12-14 lifecycle before this phase closes again.
 
 A result is incomplete if its independent read-back, scope/source binding, worker settlement, or required cleanup is unavailable. Fixture-only provider behavior, source scans, manifest rendering, process exit and old receipts cannot close a real-system claim. Actual input prerequisites are declared above; no acceptance result depends on an unimplemented larger phase.
 
 ## Critical source mutations
 
-Run M00, M01, M02 for this phase’s implemented source and applicable delivered adapters, plus affected earlier critical cases. A passing unmodified baseline is required. The actual mutated implementation must compile and trigger its designated unchanged assertion; compilation errors are Invalid, unrelated failures/timeouts are Inconclusive, and a surviving non-equivalent critical fault blocks closure. Record reviewed equivalence exclusions rather than silent skips.
+Run M00, M01, M02 and M16 for this phase’s implemented source and applicable delivered adapters, plus affected earlier critical cases. A passing unmodified baseline is required. The actual mutated implementation must compile and trigger its designated unchanged assertion; compilation errors are Invalid, unrelated failures/timeouts are Inconclusive, and a surviving non-equivalent critical fault blocks closure. Record reviewed equivalence exclusions rather than silent skips.
 
 Dangerous mutants execute offline in an isolated non-secret snapshot. They receive no production roots, real AWS credentials, elevated fixture input, current kubeconfig, unrestricted runtime socket or publication capability. Unmodified outer isolation/cleanup verifies any reviewed disposable local fixture. Real AWS/public-edge evidence uses separately identified unmodified code.
 
@@ -13990,7 +14092,9 @@ fixture teardown source SHA-256:
 
 Two real disposable kind environments, owned host volumes, ports/networks and marker Pods. Cleanup uses exact identities; preserve original host markers through node recreation, then remove only the run-owned disposable scope. Mutation children lack production roots, provider credentials, current kubeconfig and unrestricted runtime/publication access.
 
-Keep a bounded primary result and cleanup result separately. Preserve the run/operation ID and necessary credentials/custody on incomplete cleanup. Do not delete the test root to hide residue and do not repair resources by hand to qualify a run.
+Host storage families introduced here: test roots and their second scopes, kind node volumes and networks, imported node and kind artifacts, per-run reservations and their physical cleanup reserves, result artifacts and scratch under `.build`, and mutation campaigns with their dependency caches. Each has a bound and an automatic reclaimer under the [storage contract](../documents/engineering/storage.md#host-disk-budget-and-retention).
+
+Keep a bounded primary result and cleanup result separately. On incomplete cleanup the root stays held with its credentials and custody until it is settled; summarize the failure here, and do not repair resources by hand to qualify a run.
 
 ## Documentation and removal obligations
 
@@ -14000,18 +14104,21 @@ Keep a bounded primary result and cleanup result separately. Preserve the run/op
 - [documents/engineering/configuration.md](../documents/engineering/configuration.md)
 - [documents/engineering/resource_governance.md](../documents/engineering/resource_governance.md)
 - [documents/engineering/testing.md](../documents/engineering/testing.md)
+- [documents/operator/testing.md](../documents/operator/testing.md)
+- [documents/operator/recovery.md](../documents/operator/recovery.md)
 
 Update implemented correspondence and generated references as the active slice changes, while preserving accepted target semantics. Close every owned ledger row only after replacement acceptance and absence of its old active route. Original-install-only residue with a different remover remains explicitly scoped; it cannot serve new ordinary work.
 
 ## Completion record
 
-- [x] All implementation tasks and owned acceptance cases passed.
-- [x] Source/binary/image/config identity, independent observations, budgets and evidence availability are recorded without secret values for the current implementation.
-- [x] Required source mutations are killed by intended assertions or carry reviewed equivalence evidence; no invalid/inconclusive substitute is counted.
-- [x] Exact resource/credential/worker cleanup and retained-state obligations are terminal for the declared scope. The earlier failed-run hand actions and independent read-backs are recorded above.
-- [x] Owned legacy removals and documentation/generated-reference updates are complete.
-- [x] Canonical gate and cumulative relevant regressions pass for the current implementation; no hand action is used as qualifying evidence.
+- [ ] All implementation tasks and owned acceptance cases passed, including the 2026-12-14 storage tasks and the reruns of A01-01 to A01-08 under them.
+- [ ] Source/binary/image/config identity, independent observations, budgets and the high-level validation summary are recorded without secret values for the current implementation.
+- [ ] Required source mutations are killed by intended assertions or carry reviewed equivalence evidence; no invalid/inconclusive substitute is counted.
+- [ ] Exact resource/credential/worker cleanup and retained-state obligations are terminal for the declared scope.
+- [ ] Owned legacy removals and documentation/generated-reference updates are complete.
+- [ ] Canonical gate and cumulative relevant regressions pass for the current implementation; no hand action is used as qualifying evidence.
+- [ ] Host storage holds: passing runs leave no root, failed roots stay within their window, held roots are untouched, every Phase 1 suite admits before creating anything, and the measured budget fits the filesystem with margin.
 
-Closure requires real kind/control/context behavior and all owned evidence and mutation cases. Cloud admission is impossible; storage retention and actual management isolation/capacity must be proven before secret workers are introduced.
+Closure requires real kind/control/context behavior and all owned evidence and mutation cases. Cloud admission is impossible; storage retention, the bounded test storage lifecycle and actual management isolation/capacity must be proven before secret workers are introduced.
 
 Only then change **State** to Complete and update the single README queue with evidence links. If a counterexample appears, preserve it, expand the owned acceptance/mutation case and repair this phase; do not manufacture a future-phase prerequisite or a new decimal queue.

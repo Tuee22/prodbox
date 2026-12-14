@@ -39,6 +39,8 @@ Host, kind node and Pod `127.0.0.1` are different network namespaces. A localhos
 
 Image identity includes platform/manifest digest and build provenance. Build/push/load operations are lifecycle-owned with bounded subprocesses and cleanup. Runtime union images include actual role prerequisites, not builder-only dependencies. [Dependency contract](dependency_management.md)
 
+For test roots, each run imports its own copy of pinned image content, which leaves with its root, and the platform image store keeps only entries the current catalog names. Each run keeps its own registry tags, manifests and writable state. [Storage](storage.md#host-disk-budget-and-retention)
+
 ## Local traffic and storage
 
 Phase 0 fixes MetalLB on the kind network plus explicit host ingress into Envoy. Phase 1 reserves ports; application delivery proves actual Docker-network, Service, host and intended LAN reachability. Keep Kubernetes API private. Do not advertise former RKE2/LAN addresses without a real path.

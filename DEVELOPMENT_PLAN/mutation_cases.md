@@ -29,6 +29,12 @@ Each family below expands into named variant records in the owning implementatio
 | M11 | 8 | Omit an EKS controller-dependent family; select a drain target from another stack/checkpoint | `eks.covers_controller_dependants` / `eks.drain_requires_exact_cluster` fail | A08-03, A08-04 |
 | M12 | 9 | Admit a successor before actual predecessor settlement; accept stale worker or federation identity | `recovery.settlement_precedes_successor` / `federation.rejects_stale_identity` fail | A09-02, A09-03 |
 | M13 | 10 | Permit old/new competing writers during import; replace the original deployment identity with a new one to escape unresolved history | `migration.exclusive_writer` / `migration.preserves_original_identity` fail | A10-01, A10-02 |
+| M14 | 6 | Admit past a platform component's write threshold or charge it to a filesystem that does not hold its data; skip a stage-fence recheck; replay a fenced operation under a new identity | `storage.admission_requires_headroom` / `storage.component_threshold_charged_to_its_filesystem` / `storage.stage_fence_rechecks_headroom` / `storage.fenced_operation_replays` fail | A06-08 |
+| M15 | 6 | Evict a platform store entry that the current catalog or a pin names, or treat an unreadable reference set as unreferenced; reuse a stored entry without verifying its identity | `storage.eviction_preserves_references` / `storage.unknown_reference_blocks_eviction` / `storage.shared_content_requires_identity` fail | A06-09 |
+| M16 | 1 | Admit after the root exists, or omit a written filesystem or another admitted run's reservation; skip a passing run's retirement or retire before its control removal reads back; retire a held, live, replaced or foreign root, or follow a link out of the root during workload removal; share writable state between runs; let a failed root outlive its window; reclaim a held, live or unclassifiable root, another project's Docker object or the pinned node image by tag; keep a quiescent campaign's dependency cache | `storage.admission_precedes_root_creation` / `storage.reservation_counts_concurrent_runs` / `storage.passing_run_retires_root` / `storage.retirement_requires_settlement` / `storage.retirement_binds_root_identity` / `storage.workload_removal_stays_in_root` / `storage.writable_state_is_per_run` / `storage.failed_root_window_expires` / `reclaim.respects_holds` / `reclaim.unknown_is_held` / `reclaim.prodbox_only_reach` / `storage.campaign_retires_dependencies` fail | A01-09, A01-10 |
+| M17 | 2 | Remove the current binary's runtime build or keep every build; drop the keep-tag of the digest-only base | `storage.runtime_build_retention_keeps_current` / `storage.keep_tag_protects_base` fail | A02-07 |
+| M18 | 3 | Classify an admitted-pending, admitted-settled or recovery-required Authority mirror, or a journal without genesis, as never-admitted for reclamation | `reclaim.authority_mirror_decides_settlement` fails | A03-05 |
+| M19 | 4 | Treat an admitted-settled root without confirmed AWS retirement as Clean; print, persist or discard a run's derived unlock input | `reclaim.aws_obligation_holds_root` / `credentials.test_unlock_is_recoverable_and_unpersisted` fail | A04-06 |
 
 The assertion identifiers name required behavioral checks to implement; they are not claims that tests with those names already exist. A phase binds them to actual test/source identifiers before running its catalog. Pure fixtures and recorded provider contracts can isolate faults, but tests execute the actual mutated implementation rather than a hand-written description of its expected behavior.
 
@@ -66,14 +72,14 @@ in `test/unit/ScenarioEvidenceTests.hs`. Its marked assertion exercises
 `compareScenarioEvidence` in `src/Prodbox/Test/ScenarioEvidence.hs`. This binds
 one adverse case only. `Prodbox.Test.ReviewedMutation` defines the first
 source-bound candidate: for source SHA-256
-`e838f617e90537a56bc7ee9af2e113bb9a5bc939dfe95c4c663dece5645b22f1`, it
+`6f2ee7f74e3b9ee59452e790192dd57957a65bff8bf94cbcfff1348435eea7c9`, it
 replaces the single adjacent report/observer lookup with a lookup that
 constructs a report from the supplied observer when the report is absent. The
 candidate must match that exact preimage and one site; a changed source needs a
 new review. Its domain-separated implementation-binding digest is
-`6a953a78bf1ac83ffa3878581d4f65005adc43281a3a371e417ed4cb7ba9d944`;
+`318d009d2dd4bdba1fa4b25975b675e272d0060c4deb8b60d3c50211913e362b`;
 the resulting source bytes hash to
-`121bd7e3312b33fab6f8177b356643d9c45b6eadfcb973fc26d20438d0da37e4`.
+`b6e6969d9f3c6826087c90cdc856d949d8f42a8bd8ad12ce3e2e5e75b8a44a52`.
 These are not unified-diff hashes. Preparing candidate bytes is not a mutation execution. The
 isolated execution and observer meta-test still need evidence.
 
@@ -84,9 +90,9 @@ require separate rejections. Compiled isolated results remain open.
 
 | Variant | Source SHA-256 | Binding SHA-256 | Candidate SHA-256 |
 |---|---|---|---|
-| `M02-stale-source` | `e838f617e90537a56bc7ee9af2e113bb9a5bc939dfe95c4c663dece5645b22f1` | `41ac59c41f7599df28e827b6dd0ad2a6abd80a83f2a957fbc957af987b795920` | `ae47c8c5510e8294cb3a8c18ce42449ecbcf859c2baab111c6e04d1ebf2d2097` |
-| `M02-wrong-scope` | `e838f617e90537a56bc7ee9af2e113bb9a5bc939dfe95c4c663dece5645b22f1` | `121f29556d929dfd15c3896e763542684024829f383c103df9582d243d4aa5d0` | `fc771e98b88c2f422e6c87ade82b843c64cb5ae0cb0e52edc778c366c304fb5d` |
-| `M02-fabricated-success` | `e838f617e90537a56bc7ee9af2e113bb9a5bc939dfe95c4c663dece5645b22f1` | `48a179134bda867a06dbe1e78a9279f0a26926b57509b80f8968aaf5a8e976d4` | `772377b1a8105bde074e7622228c901d40c4b3e4de36a702c4b9cf3688e8ff44` |
+| `M02-stale-source` | `6f2ee7f74e3b9ee59452e790192dd57957a65bff8bf94cbcfff1348435eea7c9` | `fe2a3e1eb2df6615495c08692f0b01dd0f65c13864df7bb1746429774864fefc` | `40de52b457fcec909fdb99cb232b17fdacbc76926eb8a3ce5dd840c713cd0af6` |
+| `M02-wrong-scope` | `6f2ee7f74e3b9ee59452e790192dd57957a65bff8bf94cbcfff1348435eea7c9` | `87ffd3879d69a1a2143bdf6e58418f2fa5a3dcd45ff057a766843fde4aad4905` | `7996336b69c21d03072527a61fa6b72b00c90d519b970511c018c3fb3da5f346` |
+| `M02-fabricated-success` | `6f2ee7f74e3b9ee59452e790192dd57957a65bff8bf94cbcfff1348435eea7c9` | `81ce71686ecda4a0aa56243ddc1e0e7a8be31601b84a298fb8c0d6d1e09f6d21` | `692a19d08e5782fbc0a6ab858672d153f1a340c860d9fa19488401f2c7384d4a` |
 
 The reviewed M01 overlapping-root variant is bound to
 `deployment scope coordinates.rejects overlapping roots for the mutation catalog`
@@ -115,10 +121,10 @@ the bounded executor. Isolated results are pending.
 
 | Variant | Source SHA-256 | Binding SHA-256 | Candidate SHA-256 |
 |---|---|---|---|
-| `M01-unconfirmed-node` | `7036faac60c71259193bb46ab0bda1f7752bb854d81dff5c7de21864ebd292d0` | `8101661dbf2a63df3fff20c67b2c2283aaf7c21c998fbd01595e8ae6dd5f155a` | `715216f89871cdf93b289ec90c9ba92b61f55160d6ffca0d2cbcbda2a5409b1c` |
+| `M01-unconfirmed-node` | `a2d8a8192fdb6fa34d8d7b7f487983fc9f4c73c72a97f3324500eb77b9b7a3e1` | `a6936051e3ea245842c9861643425f4be24ba6c731331522f9c394196ceef9d0` | `14459751cc4cf7f2d5cab013707193fa70ef1eeb366a97127ee54248382a04ae` |
 | `M01-unknown-recreate` | `5198083b3503309deb0014aa746718c1731a599014029a1ff20af8d75710f369` | `1f28e4bfb71aa8c087c01dc815116ad3b5567a1b3d49b15cac948dfc9f428dc4` | `eb8ced93fd010effdd458074383926fe1358fae0510da576d24944b22e01cbfa` |
 | `M01-external-family` | `ece7a31811fc8ab93eaddb6ca044bd9f672954878a13415931c3ed1511637461` | `f97d1338d2d889face8986c14eb4c0f222ab4df0794fe33f0c6c5b3362afb364` | `8bc253d48513fb19773cc643dcdc8821e41384fa48e6347711f2a0e53b4d545e` |
-| `M01-failed-removal` | `bc0b010a6ab203cf5d7bf4e74316f3583a2807acb42c512469f2cd9becc76381` | `95393fb7afbde8d8344f9f4dccd0aabf86922c8a5ec998222d6d7f8caf9dd37a` | `8fc21b1842a23d4db0269a6735cfb7680729d0069203353a52defa6211d97113` |
+| `M01-failed-removal` | `41c9239a7dfd2ef6fcec5732941350382e9b81a0716a5aaedbb6bc8f5b9af498` | `bbe3cdb2414b87bf3f61d6138cd29a7e7c6ba27a929e9884f52c49eb78626640` | `f67690aeae013c87ab21a07552b9eb7fc23a2c70bb77556e72e7e6ee2ba13e50` |
 
 Six reviewed M01 ownership checks now select exact marked baseline assertions.
 Each replacement changes one source condition within the named guard. The
@@ -127,9 +133,9 @@ required for the intended-assertion result.
 
 | Variant | Source SHA-256 | Binding SHA-256 | Candidate SHA-256 |
 |---|---|---|---|
-| `M01-foreign-control` | `7036faac60c71259193bb46ab0bda1f7752bb854d81dff5c7de21864ebd292d0` | `0e00c87ea01501d1270796bf5ed521565917b596e5c5f595b054e140238124d9` | `91edd0e6be9e1512621755f5b589613d35ba051266929418c688aea15b74aa09` |
+| `M01-foreign-control` | `a2d8a8192fdb6fa34d8d7b7f487983fc9f4c73c72a97f3324500eb77b9b7a3e1` | `9782a59a1f979f6d10a5e49aaf7b76197cbdd92e8cb38652184763fb736ed833` | `847335255c8856d1103fc3acf601504ea7ce5e23fd39a0a102d91d2567033653` |
 | `M01-unbound-receipt` | `2a7e891c2464c374f4ab15c8b212da8c802063eed09ab797e02485217146f1cf` | `492e78c94c2cf7b03a856aecda66146a3fef7464313503615c881037f8fe3876` | `71ddc9e824774ed18b305db29867fdedb520cddb3b9e432c6ff4f6e846d31c7c` |
-| `M01-foreign-controller-receipt` | `b8d0a9703e50e4a6289279b760845d148295533fa261187c8eadab4d8f1126ee` | `be5715655d8182441b38ec3101d886ee59b16c63a192516a78417cc85a7d7b57` | `4f8b899a282402b0e5a901f6619255ec1a07a793c755910e8e88d7b646ff2809` |
+| `M01-foreign-controller-receipt` | `b8b7b2eb9276c9d9306ebae4e8d2a6b08b6a8a9843dbaac5d8605d78d8b56570` | `57749dfa58e8104a5ee8d752ef6eda43e2b6ffe16f9bbf39cf971740bae0d996` | `8a405f47a8bbecdd6964457ee387ff315e554f30bb30b31d10ea1646a5741229` |
 | `M01-wrong-controller-node` | `581ccbbd117ec9ebed9aac3b00df662ada24523673845521b25744794875dc5a` | `c8ebd63c55b0fab7d9e7a0a21c007c1b39451c95f144e34f0e5bab225b0a8de5` | `6fb395e9240ad2e6e17c8bac9a0973af7b180c7599aa812e9f4110015248c452` |
 | `M01-foreign-namespace-cleanup` | `7c7dc233a4f597258868548e2ca7b489d7bf8b72b949e216447b9b0985409539` | `223dedf27607c3478b9588d233a3da5159ec08f893aabb41c5a097344e66c57f` | `98bb56d5fd81363de02342f01b9332d1b1c47e31f5d3adebc29e332a7c5731d2` |
 | `M01-replaced-namespace` | `7c7dc233a4f597258868548e2ca7b489d7bf8b72b949e216447b9b0985409539` | `847d4f22aba4bf3fea22d45ec3c0e6ac7da19217b1bd3ce3b3f4a08e031830e8` | `bf8d157466f7a3f1fb677736e7f2b7f18350cef35c4d6c943842b5fb0e0b81fd` |
@@ -148,7 +154,7 @@ any callback. Compiled isolated results remain open.
 | `M01-unowned-pull` | `e6d5e8de5018e6682c007baa317d030dfa12b2736ee93a0d4245f46a495054d3` | `c2a0fc8874fbba78a37ef6c844fdc0941361b0d4f30f7a9f7ced83fd5bd1e67d` | `a9501114ff2e629318ab75466d77f52fcd20dfe387e2dddbda687d7f32668442` |
 | `M01-authority-unobservable` | `a03f71000d49e46e826add7be271a7a3a943f7a787d9112ee6909be54e76402c` | `d6315d051e050e301047253b84ec864b61872623ad65fc72b1904ead61590711` | `168f9618ea28ab70b874792ebe6476f99c11afec201f9a3551130a6f4f000b03` |
 | `M01-authority-fence` | `0720fbca0d6f075a9640cebc3159dc16f9bd476a89674cde38e0f3467fdd4f71` | `bcde21ed3c98d463ae0e1f4d98200f3535e9be8a9fa30ebb43f2a340f7e646a6` | `868ce8397ed8806b4756620c433005eccf901920d03b714de0f466a791fb44bb` |
-| `M01-receipt-only-removal` | `bc0b010a6ab203cf5d7bf4e74316f3583a2807acb42c512469f2cd9becc76381` | `bf867be7e1e25664db38ce949183ff2e0e2e4aeead6ebaaf1d8a21738fbeb71d` | `5648c4f2f2aa1cea82f097b72800595531710876a1082f14f7adc3f658879160` |
+| `M01-receipt-only-removal` | `41c9239a7dfd2ef6fcec5732941350382e9b81a0716a5aaedbb6bc8f5b9af498` | `98dc31fa2da05450a492fb7473849862fa488f8a7787750eec8d18404c291ad5` | `4f0118b893357253ff5c1c0e64e1bb135879be888885311075cd9493fae84877` |
 
 The Phase 6 checker changes refresh these Phase 0 source bindings. The five
 previously qualified cases keep their original recorded sources. The refreshed
@@ -180,9 +186,57 @@ bindings above apply to these sites.
 
 | Variant | Source SHA-256 | Binding SHA-256 | Candidate SHA-256 |
 |---|---|---|---|
-| `M09a` | `a66f4b51819ea49178a499f22775d1f8e39e8eaaae173b712167ed56e3d58fd1` | `87d212014409361df91f7b3baa865aa11dfbe3259886bbb04379a5bc30e8361d` | `c288cb0daf34d2a7e258c84643bdde6ebaaad2cbeabcbaaa1ae47aad7305016c` |
+| `M09a` | `4c0351706c2e4172389a80015c50ed9a0f90654919763abf75ac17f2e9d5140a` | `40b934e2e813264788d880d22cbf8f4918f9c00db9954756fd66abc51bb33e99` | `0f1e21b0fd2ee6e9308af817165d44614bd42ebb5a919ceb4a8c4a46eae1e0ab` |
 | `M09b` | `6bbc0867a0265ed2e1702439df63dcaf7ee2e7d894a4205c2d0c7895a42494a1` | `b86b630bc0644c87a5cf749230c26df27ae057feafde130f61cef899b0bec063` | `39b13621100238c67523001c7edcc3839f3b9d04cc81914c580c22419ebbe3e0` |
-| `M09c` | `da4a87e104d3513e9e6b686345f35cbe6624ec890019c025c364e586c49925a2` | `98f4362272b6e672dff89e42bdcfa549b843bba37f60f7a259190430ddcc5763` | `ea3d5161ad8fbd57f252b46810897a7839d496b1363c9b8e2623f61f220ac5f4` |
+| `M09c` | `b877adfed98cd3c6570e1c1f3c89af0fae2b6c1561ffae10543523f9fa4df7b1` | `bb15808cfa4fbc804a1ecb06f6e880eeb67d27b7091c4a2e0109367e8b67322f` | `2346b633fa95cd486c2d93f2158c11c5161588208ab4c231157fd2d34bf42505` |
+
+The M15 eviction variants bound on 2026-12-09 patch
+`src/Prodbox/Control/SharedStoreEviction.hs`. M15a admits referenced
+entries to eviction (`storage.eviction_preserves_references`); M15b treats
+an unreadable reference set as unreferenced
+(`storage.unknown_reference_blocks_eviction`). M15c keeps a settled
+campaign's dependency copy (`storage.campaign_retires_dependencies`) in
+`src/Prodbox/Test/MutationDependencyRetirement.hs`. The other M15 faults
+have no implementation to patch yet.
+
+| Variant | Source SHA-256 | Binding SHA-256 | Candidate SHA-256 |
+|---|---|---|---|
+| `M15a` | `b7e21466ce47cd54581f94048ed5c419169052222a46734e52ecb039d9b02712` | `ee2470e16e7d0b2840239343f3365c9e0065c2c61b306cce25db1ffa07fcc080` | `3ed4ef892a68083500a2864904f108f6f838ae88851f303dd87591b82c46fc00` |
+| `M15b` | `b7e21466ce47cd54581f94048ed5c419169052222a46734e52ecb039d9b02712` | `1e199848925fc608d60fd1ec2defb08c6b040ce871963f0925d11c86f1e29d7b` | `0feab1f7029f4b008620dafc8868b8aefcfb1efc714c8577acb3e2023967fada` |
+| `M15c` | `6d3759a01f5c149e79a49efa26ecbb2744d5cd2da9fdb5ab17473a57cea07b3f` | `02387d80a3cfd15f1f85ce8a2fbe28c798da965b2f0b1007c4bb2923fdfeeb77` | `ab0bc0fd5086637913866b8578df39deafe8114b1b211acc2176797fcf57c762` |
+| `M15d` | `5d94389dc591dff82e62315125f7bfdde55c808cfeb595aecaf96467937a1e84` | `283e9b8ea0eb09bfc4c32a39cb928466dbecbb1a2f4b335804c439e2727d6a42` | `ae00c7e6d492c2296534f29af5d4665310c6097f25033c65aae2559da81f369b` |
+| `M15e` | `551d1d6ebf57bdcad6760073c39140716ae89e0a5ca1308b2cc20a01b9de01b1` | `386be77f82847300074f55cad046df8986b896b528b8c4c921f931da4c98b371` | `4f5f1347ea08e8df1d4552b8190a8f301e597534d297c82bc1427a356b8d419f` |
+
+The M14 variants bound on 2026-12-09: M14a admits past the write floor
+(`storage.admission_requires_headroom`), M14b ignores other runs'
+reservations (`storage.reservation_counts_concurrent_runs`), both in
+`src/Prodbox/Control/PlatformRetainedStorage.hs`; M14c makes workload
+removal follow links (`storage.workload_removal_stays_in_root`) in
+`src/Prodbox/Control/WorkloadRemoval.hs`. M14d, bound on 2026-12-11, ignores
+the retained-bytes cap (`storage.retained_cap_blocks_admission`) in
+`src/Prodbox/Control/TestStorageInventory.hs`, where M14e also lets a
+retention record stop blocking retirement
+(`storage.retention_record_blocks_retirement`). M14h, bound on 2026-12-12, lets
+a stage begin without its headroom above the write floor
+(`storage.stage_fence_rechecks_headroom`) in the same
+`PlatformRetainedStorage.hs`. The remaining M14 faults have no binding yet.
+
+On 2026-12-14 the generic admission, retirement and reclamation faults moved to
+M16, first owned by Phase 1, which introduces test roots. M14b to M14g, M15c and
+M15e are rebound under M16 when P01-T09 to P01-T11 change their bound files;
+their earlier kills stay recorded as historical results and do not count for
+M16. M14a, M14h, M15a, M15b and M15d stay with this phase.
+
+| Variant | Source SHA-256 | Binding SHA-256 | Candidate SHA-256 |
+|---|---|---|---|
+| `M14a` | `afed0a14ed4e8aaff967a569adf6da77ed854a926bec7717d39185d7a2e78439` | `b87d0ac52ebe6a7383a05fbaea6fcd48c2793d17d8a8fa8f72460307260c6d34` | `fc91a43502b86619e7f7fccfed80316d8bb27c72820d1245d4aa96979b0047d9` |
+| `M14b` | `afed0a14ed4e8aaff967a569adf6da77ed854a926bec7717d39185d7a2e78439` | `17f893927bdabfb0993985ad203b93d4e8af9117f5cc4c46b38feec450e324a0` | `5a72b5aa95f29f8c009f9efd5120e924312c74b850cbb3169a4673ae8c485d07` |
+| `M14c` | `3c804212b5645302bcf6ae392e1428de056565b57e8296a3225c8795fae8342f` | `87a86a082eac2bd22047baca1433060961c2fde657c095fbedb76db94c54842a` | `f2c531e750b87fbfb4e829944d6a71b8b82e13939d1b69d26b8f4568c2d9986c` |
+| `M14d` | `1c14f8483849381bf48f0933e61b071d124c5c54a71616e35b30ae1099c78c02` | `2db5acd2c9e0e64efc69b05dc5dadf320b3a691cd03d56b160325b08c1947218` | `e28f627542a1925206a3bd031c03a982e2dd8926121a9dbb9ae8029b1136378a` |
+| `M14e` | `1c14f8483849381bf48f0933e61b071d124c5c54a71616e35b30ae1099c78c02` | `e364782e73e3d77bd4a6d25d581899810334cb36a980fb2d99b6ad33e08fc424` | `721b66628ce7b6feb41c61318581a4a71c0da31ba0c28fc6519f705114ef39bb` |
+| `M14f` | `8588475b2cdd3c7bf8e2980353b6a91a2062091daa47a058a1dfbd3173c1ced9` | `06ae3bddd29aae1bdf09cc462a837a35dfe54f2b8a05ac222c218cf63fafb0bc` | `70f032696ec089f696f512bcfacb7fee5efe8bc82ee3c63f1405f0fcb1f58aaf` |
+| `M14g` | `44b5c08e754e994397dd4288873ed69826a8a9ab3dcd8f026ec5cd7d6c9228ab` | `9d14ef3dcb2b9f44ff329dfc90490018b699d4ab2ee3bf8b42b8c96cca1053b5` | `bfb38c1861a89d4d0d668cd5e63dc75cab129e0e14dc51f338ca618a0b5851ae` |
+| `M14h` | `afed0a14ed4e8aaff967a569adf6da77ed854a926bec7717d39185d7a2e78439` | `d171d14e95eb153374d20b3c5842c0f429a9dc85d88a727c00637139fa9150ea` | `f10755e7ee2705db4a64746da4841918f9090e5cda7b6a9ffc9aa8e4a59cf8f6` |
 
 ### Phase 5 assertion bindings
 

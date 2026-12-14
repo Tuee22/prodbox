@@ -52,7 +52,7 @@ Top-level `delete --yes` means absence of all AWS resources created/adopted by t
 
 A zero provider exit or disappeared stack record is insufficient. Completion requires all required read-backs, credential retirement and exact state disposition. `NoChange`/`Completed` are successful goals; `NeedsInput`, `Incomplete` and `Failed` remain distinguishable structured results. [CLI results](cli_command_surface.md#results-and-recovery)
 
-Local application services/data and kind are outside ordinary cloud deletion. Report their retained scope. Removing kind first requires proved-clean or NeverAdmitted cloud obligations and preserves host roots. Purging local data additionally requires no mounted consumers, exact root identity and explicit operator confirmation. [Storage](storage.md#retention-and-destruction)
+Local application services/data and kind are outside ordinary cloud deletion. Report their retained scope. Removing kind first requires proved-clean or NeverAdmitted cloud obligations and preserves host roots. A test root then retires through registered cleanup under [Storage](storage.md#host-disk-budget-and-retention). Purging local data additionally requires no mounted consumers, exact root identity and explicit operator confirmation. [Storage](storage.md#retention-and-destruction)
 
 ## Resource catalog and shared ownership
 

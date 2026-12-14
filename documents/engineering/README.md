@@ -15,7 +15,7 @@ The Markdown contracts describe the adopted kind-based architecture. The [genera
 | Target CLI, visibility, command outcomes and remedies | [CLI command surface](cli_command_surface.md) |
 | One journal/engine, resource observations, complete AWS delete | [Lifecycle](lifecycle.md) |
 | kind bootstrap, physical dependencies and management recovery | [Control plane](control_plane.md) |
-| `.data`/`.test-data`, mounts, PV/EBS, backup and destruction | [Storage](storage.md) |
+| `.data`/`.test-data`, mounts, PV/EBS, backup, destruction, host disk budget, test-root lifecycle and reclamation | [Storage](storage.md) |
 | Dhall, explicit contexts, authored spec and capability prerequisites | [Configuration](configuration.md) |
 | Vault/unlock, ephemeral elevated input, operational credentials and redaction | [Security and credentials](security_and_credentials.md) |
 | Canonical microservices, charts, registry and substrate adapters | [Platform and services](platform_and_services.md) |

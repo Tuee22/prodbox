@@ -190,6 +190,7 @@ Disposition `Preserved` retains capability with the common context/engine. `Repl
 | C169 | `prodbox operations show` | `prodbox operations show ID` | Preserved | 3 | Operator | `--verbose`, `--version`, `--config` | — |
 | C170 | `prodbox operations resume` | `prodbox operations resume ID` | Preserved | 3 | Operator | `--verbose`, `--version`, `--config` | — |
 | C171 | `prodbox operations cancel` | `prodbox operations cancel ID` | Preserved | 3 | Operator | `--verbose`, `--version`, `--config` | — |
+| C202 | `prodbox test storage` | `prodbox test storage` | Preserved | 1 | Developer | `--verbose`, `--version`, `--config` | — |
 | C172 | `prodbox admin vault pki status` | `prodbox admin vault pki status` | Preserved | 3 | Operator | `--verbose`, `--version`, `--config` | — |
 | C173 | `prodbox admin vault pki issue-test-cert` | `prodbox admin vault pki issue-test-cert` | Preserved | 3 | Operator | `--verbose`, `--version`, `--config` | — |
 | C174 | `prodbox admin vault status` | `prodbox admin vault status` | Preserved | 3 | Maintenance | `--verbose`, `--version`, `--config` | — |
@@ -330,13 +331,18 @@ The captured registry JSON does not serialize positional operand metadata. `CLI.
 | Help command path | Registry-derived path with explicit visibility | 1 |
 | Stack/repair family operands | Declared family plus exact recorded scope, never arbitrary AWS identifiers granting ownership | 5–8 |
 
-New paths with no baseline leaf are explicitly owned: `plan reconcile/delete`, `operations list/show/resume/cancel`, `control delete` and aggregate `status` in Phase 3; initial `control reconcile/status` in Phase 1 then management services in Phase 2; `test list/status/cleanup` and bounded mutation execution in Phase 1 (cloud cleanup extends with introduced families); `services logs` in Phase 6; credential status in Phase 4; federation status in Phase 9. Real cloud/application reconcile becomes available only in its owning phase.
+New paths with no baseline leaf are explicitly owned: `plan reconcile/delete`, `operations list/show/resume/cancel`, `control delete` and aggregate `status` in Phase 3; initial `control reconcile/status` in Phase 1 then management services in Phase 2; `test list/status/cleanup` and bounded mutation execution in Phase 1 (cloud cleanup extends with introduced families); `services logs` in Phase 6; credential status in Phase 4; federation status in Phase 9; the read-only `test storage` inventory and the target `test reclaim` leaf in Phase 1, whose command-disposition row lands with the leaf. Real cloud/application reconcile becomes available only in its owning phase.
 
 `test status RUN_ID` supports read-only inspection of retained local
 mutation-campaign records and reports the actual scope of that read.
 `test cleanup RUN_ID` retains the numeric mutation campaign path from Phase
-1. Phase 3 adds retirement of a registered disposable test root through the
-selected context, including exact control read-back and retained receipts.
+1. Phase 3 added retirement of a registered disposable test root through the
+selected context, including exact control read-back and receipts. Since the
+2026-12-14 reordering, Phase 1 owns the generic lifecycle: `test run` retires a
+passing run's roots automatically, including data written by workloads, and
+`test storage` reports every storage class. Phase 3 classifies roots that
+carry an Authority journal, and Phase 4 holds roots with AWS obligations until
+prodbox settles them.
 
 C093 moved from `test integration aws-iam` to
 `test run aws-iam` in Phase 4. The new route requires an explicit freshly

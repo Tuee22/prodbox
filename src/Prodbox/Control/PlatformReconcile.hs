@@ -67,7 +67,7 @@ import Prodbox.Control.PlatformRegistry
   , verifyStoredPlatformImage
   )
 import Prodbox.Control.PlatformRegistryMirror (configurePlatformRegistryMirror)
-import Prodbox.Control.PlatformRetainedStorage (admitLocalPulsarStorage)
+import Prodbox.Control.PlatformRetainedStorage (admitLocalPulsarStorage, admitStageHeadroom)
 import Prodbox.Control.PlatformSelection (SelectionError, validateComponentSelection)
 import Prodbox.Control.RuntimeImagePublication
   ( PublishedRuntimeImage (publishedManifestDigest)
@@ -377,8 +377,23 @@ helmInstall ctx component chartReference release values = case publicChartPinFor
 reconcileComponent :: ReconcileContext -> PlatformComponent -> IO (Either String ())
 reconcileComponent ctx component =
   sequenceEffects
-    [ apply ctx (name ++ " namespace") (namespaceManifest namespace)
-    , apply ctx (name ++ " governance") (governanceManifest namespace)
+    [ admitStageHeadroom name (ctxScopeRoot ctx)
+    , apply ctx (name ++ " namespace") (namespaceManifest namespace)
+    , do
+        nodes <-
+          runPlatformKubectl
+            ctx
+            45
+            [ "get"
+            , "nodes"
+            , "-o"
+            , "jsonpath={range .items[*]}{.status.allocatable.cpu} {.status.allocatable.memory}{\"\\n\"}{end}"
+            ]
+            ByteString.empty
+        let allocatable = case nodes of
+              Right (0, output, _) -> parseAllocatable output
+              _ -> Nothing
+        apply ctx (name ++ " governance") (governanceManifestFor (fitNamespaceQuota allocatable) namespace)
     , awaitNamespaceQuota ctx namespace
     , reconcileComponentEffects ctx component
     ]
@@ -427,6 +442,7 @@ reconcileComponentEffects ctx component = case component of
               sequenceEffects
                 [ apply ctx "registry" (platformRegistryManifest nodeRef)
                 , rollout ctx "platform-registry" "deployment/registry"
+                , apply ctx "registry network policy" registryNetworkPolicyManifest
                 , case ctxRegistryMirrorNode ctx of
                     Nothing -> pure (Right ())
                     Just node -> configurePlatformRegistryMirror (docker ctx) node (ctxDockerNetwork ctx)
@@ -438,10 +454,31 @@ reconcileComponentEffects ctx component = case component of
       , rollout ctx (componentNamespace component) "deployment/redis"
       , apply ctx "Redis network policy" redisNetworkPolicyManifest
       ]
-  PlatformCertManager -> viaHelm
+  PlatformCertManager ->
+    sequenceEffects
+      [ viaHelm
+      , apply
+          ctx
+          "cert-manager network policy"
+          ( controlPlaneIngressPolicyManifest
+              (componentNamespace component)
+              "cert-manager-isolation"
+              "{}"
+              [9402, 10250]
+          )
+      ]
   PlatformEnvoyGateway ->
     sequenceEffects
       [ viaHelm
+      , apply
+          ctx
+          "Envoy Gateway network policy"
+          ( controlPlaneIngressPolicyManifest
+              (componentNamespace component)
+              "envoy-gateway-control-isolation"
+              "{matchLabels: {control-plane: envoy-gateway}}"
+              [8081, 9443, 18000, 18001, 18002, 19001]
+          )
       , case ctxKindIngress ctx of
           Nothing -> pure (Right ())
           Just (http, https) -> reconcileKindEdge ctx http https
@@ -454,6 +491,15 @@ reconcileComponentEffects ctx component = case component of
       Right range ->
         sequenceEffects
           [ viaHelm
+          , apply
+              ctx
+              "MetalLB network policy"
+              ( controlPlaneIngressPolicyManifest
+                  (componentNamespace component)
+                  "metallb-controller-isolation"
+                  "{matchLabels: {app.kubernetes.io/component: controller}}"
+                  [7472, 9443]
+              )
           , poolApplied range
           ]
   PlatformPulsar ->

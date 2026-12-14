@@ -31,7 +31,7 @@ Generate runtime heap settings and Kubernetes limits from one validated profile;
 
 ## Storage and elasticity
 
-No topic/store is implicitly infinite. Retention, partitions, offload and copies consume finite byte capacity with independently observed quotas. An autoscaling claim requires a real supported expansion mechanism, finite maximum and explicit spend/quota admission, not the word unlimited.
+No topic/store is implicitly infinite. Retention, partitions, offload and copies consume finite byte capacity with independently observed quotas. An autoscaling claim requires a real supported expansion mechanism, finite maximum and explicit spend/quota admission, not the word unlimited. Host disk is admitted per live run on every filesystem it writes; [Storage → Host disk budget and retention](storage.md#host-disk-budget-and-retention) owns the reservation, retention and exhaustion rules.
 
 Prodbox computes desired supported node/workload changes through registered lifecycle operations. Preserve implemented scaling/resource-governance objectives identified by the inventory; do not make generic future ML/cache scenarios mandatory service prerequisites. Local fixed capacity and EKS elasticity are explicit target policy differences, not hidden HPA fallback.
 
@@ -53,6 +53,6 @@ Phase 9 retains useful trust-tree/leader-preservation constraints with real fede
 
 ## Implemented through Phase 1
 
-The kind controller envelope (64 MiB heap, 768 MiB container limit) is compiled against the observed host before any effect; under a one-CPU affinity the real command refused with `milli_cpu 1000 2000` and changed nothing. Measured during a real reconcile: slice memory peak about 248.5 MiB of the 768 MiB limit and 35 of 88 tasks. Real Pods with explicit memory limits complete under the limit and are `OOMKilled` over it, and a namespace `ResourceQuota` admits a Pod within it, refuses one over it and accounts the admitted request. The funded simultaneous secret-worker envelope is Phase 2. Evidence: [Phase 1 validation](../../DEVELOPMENT_PLAN/evidence/phase_01_validation.md).
+The kind controller envelope (64 MiB heap, 768 MiB container limit) is compiled against the observed host before any effect; under a one-CPU affinity the real command refused with `milli_cpu 1000 2000` and changed nothing. That envelope compares declared storage demand with total filesystem capacity; it does not reserve free disk. Measured during a real reconcile: slice memory peak about 248.5 MiB of the 768 MiB limit and 35 of 88 tasks. Real Pods with explicit memory limits complete under the limit and are `OOMKilled` over it, and a namespace `ResourceQuota` admits a Pod within it, refuses one over it and accounts the admitted request. The funded simultaneous secret-worker envelope is Phase 2. Evidence: [Phase 1 validation](../../DEVELOPMENT_PLAN/evidence/phase_01_validation.md).
 
 On the credential lifecycle path, each one-shot Provisioner and Target worker has a 250m CPU limit, a 256 MiB memory limit and a 256 MiB ephemeral-storage limit. The Phase 4 case observes resource draw and worker settlement while the actual management roles remain active, including during interrupted credential recovery. [Phase 4 worker evidence](../../DEVELOPMENT_PLAN/phase_04_ephemeral_credentials.md#real-acceptance-and-independent-observation)

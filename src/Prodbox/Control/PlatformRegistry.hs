@@ -23,7 +23,7 @@ module Prodbox.Control.PlatformRegistry
   , verifyStoredPlatformImage
   ) where
 
-import Control.Exception (try)
+import Control.Exception (IOException, try)
 import Control.Monad (forM_, unless, when)
 import Control.Monad.IO.Class (liftIO)
 import Control.Monad.Trans.Except (ExceptT (..), except, runExceptT, throwE)
@@ -51,6 +51,7 @@ import Prodbox.Control.NodeRegistryManifest
   )
 import Prodbox.Control.ServiceSupport (ServiceStep (..))
 import Prodbox.PublicImagePins (isImageDigest)
+import System.Directory (removeFile)
 import System.Timeout (timeout)
 
 platformRegistryNamespace :: String
@@ -170,6 +171,8 @@ loadImageIntoNode docker node stagingPath sourceReference nodeReference = do
         Right (_, _, err) -> pure (Left ("copy into the node failed: " ++ take 200 err))
         Left failure -> pure (Left failure)
       _ <- docker 60 ["exec", node, "rm", "-f", "/root/platform-image.tar"] ByteString.empty
+      -- The host copy is only a transfer buffer; it is removed on every outcome.
+      _ <- try (removeFile stagingPath) :: IO (Either IOException ())
       case imported of
         Right (0, _, _) -> do
           after <- listNode
@@ -195,7 +198,8 @@ loadImageIntoNode docker node stagingPath sourceReference nodeReference = do
   failed detail = ServiceStep ("image " ++ nodeReference) False detail
 
 -- | Publish the local image @sourceReference@ to a registry reachable from this
--- host as @targetReference@ (@127.0.0.1:PORT/prodbox/NAME:TAG@): tag, then push.
+-- host as @targetReference@ (@127.0.0.1:PORT/prodbox/NAME:TAG@): tag, push, then
+-- drop the per-run tag.
 -- The registry's own acceptance is read back by the caller; Docker's exit status
 -- alone is not evidence of storage.
 publishImage
@@ -208,6 +212,9 @@ publishImage docker sourceReference targetReference = do
   case tagged of
     Right (0, _, _) -> do
       pushed <- docker 900 ["image", "push", targetReference] ByteString.empty
+      -- The tag names this run's own registry port and has no further use once the
+      -- push has settled; removing it untags only, the source reference stays.
+      _ <- docker 60 ["image", "rm", targetReference] ByteString.empty
       pure $ case pushed of
         Right (0, _, _) -> ServiceStep ("publish " ++ targetReference) True "pushed"
         Right (_, _, err) -> ServiceStep ("publish " ++ targetReference) False ("push failed: " ++ take 200 err)

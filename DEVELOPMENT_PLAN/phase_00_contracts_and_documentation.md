@@ -14,7 +14,7 @@
 **Critical mutations**: M00 in [mutation_cases.md](mutation_cases.md).
 **Owned removals**: L01, L02, L03 in [legacy_tracking_for_deletion.md](legacy_tracking_for_deletion.md).
 **Inherited removals**: B071, B072, B073 in [legacy_tracking_for_deletion.md](legacy_tracking_for_deletion.md).
-**Evidence**: [Phase 0 validation](evidence/phase_00_validation.md); historical results remain revision-bound regression inputs.
+**Evidence**: [Phase 0 validation](evidence/phase_00_validation.md); historical results remain revision-bound regression inputs. Local test artifacts are not retained (operator decision 2026-12-14); the validation record and the dated entries are the record.
 
 [Resume from the numerical queue](README.md#resume-here). Follow [development_plan_standards.md](development_plan_standards.md); this file owns its tasks and closure, not another queue.
 

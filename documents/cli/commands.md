@@ -159,6 +159,7 @@ The generated payload below remains unchanged. It describes actual old command n
 | `prodbox test list` | List locally registered test suites |
 | `prodbox test status` | Inspect a retained test campaign |
 | `prodbox test cleanup` | Retire a registered test run |
+| `prodbox test storage` | List retained test roots |
 | `prodbox test init` | Create prodbox.test.dhall |
 | `prodbox test run` | Run a named test suite |
 | `prodbox test all` | Run the full test suite |
